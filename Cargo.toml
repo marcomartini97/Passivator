@@ -1,0 +1,27 @@
+[package]
+name = "passivator"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+# Register integration tests explicitly below.
+autotests = false
+
+[features]
+# Builds without the cuda backend, also where it could be built.
+cpu = []
+portable-simd = []
+
+[dependencies]
+
+[[test]]
+name = "kv_cache"
+path = "tests/kv_cache.rs"
+
+[[test]]
+name = "decoding"
+path = "tests/decoding.rs"
+
+[[test]]
+name = "gpu_ops"
+path = "tests/gpu_ops.rs"

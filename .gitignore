@@ -1,0 +1,8 @@
+/target
+AGENTS.md
+/.agents/
+/.aws/
+/.codex/
+/codex-session-*.md
+/run_chonk.sh
+/tools/repair_nemochonk_derisked.py
