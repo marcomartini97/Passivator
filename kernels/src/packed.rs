@@ -73,7 +73,9 @@ unsafe fn scaled(p: *const u8, w: usize, c: u32, high: u32) -> [f32; 8] {
     let mut v = [0.; 8];
     each!(H < 2, {
         let g = w / 8 * 2 + H;
-        let (d, m) = (half(p) * coefficient(p.add(4), g, 0), half(p.add(2)) * coefficient(p.add(4), g, 1));
+        let read = |device::Offset(i)| device::Offset(*p.add(4 + i) as usize);
+        let coef = |min| blocks::coefficient(read, device::Offset(g), min);
+        let (d, m) = (half(p) * coef(0), half(p.add(2)) * coef(1));
         let (c, high) = (c >> (4 * H), high >> g);
         each!(I < 4, { v[4 * H + I] = d * (((c >> (8 * I)) & 15) | ((high >> (8 * I)) & 1) << 4) as f32 - m; });
     });

@@ -2,7 +2,7 @@
 use super::{
     latent,
     matrix::Matrix,
-    ops::{dot_f32, rms_norm, sigmoid, silu, swiglu_in_place},
+    ops::{dot_f32, rms_norm, sigmoid, silu},
     recurrent::{Delta, DeltaMemory, History, Taps, softplus},
     sparse::{self, Cache},
 };
@@ -167,13 +167,11 @@ impl Compute for Cpu {
         }))
     }
     fn add(&self, a: &Vec<f32>, b: &Vec<f32>) -> Result<Vec<f32>> {
-        Ok(a.iter().zip(b).map(|(a, b)| a + b).collect())
+        Ok(pairs(a, b, |a, b| a + b))
     }
 
     fn swiglu(&self, gate: &Vec<f32>, up: &Vec<f32>) -> Result<Vec<f32>> {
-        let mut y = gate.clone();
-        swiglu_in_place(&mut y, up);
-        Ok(y)
+        Ok(pairs(gate, up, |gate, up| silu(gate) * up))
     }
 
     fn gate(&self, factors: &[f32]) -> Result<Vec<f32>> {
@@ -292,24 +290,23 @@ impl Compute for Cpu {
         if a.len() != b.len() {
             return Err(bad("factors of different sizes"));
         }
-        Ok(a.iter().zip(b).map(|(a, b)| a * b).collect())
+        Ok(pairs(a, b, |a, b| a * b))
     }
     fn activate(&self, x: &Vec<f32>, a: Activation) -> Result<Vec<f32>> {
         let f = |x: f32| a.scale * if a.sigmoid { sigmoid(x * a.share) } else { silu(x * a.share) };
-        Ok(x.iter().map(|&x| f(x)).collect())
+        Ok(values(x.len(), |i| f(x[i])))
     }
     fn gated(&self, x: &Vec<f32>, gate: &Vec<f32>, rows: usize) -> Result<Vec<f32>> {
         let each = x.len() / gate.len().max(1);
         if !gate.len().is_multiple_of(rows) || gate.len() * each != x.len() {
             return Err(bad("gate does not fit"));
         }
-        Ok(x.iter().enumerate().map(|(i, x)| x * sigmoid(gate[i / each])).collect())
+        let factors = values(gate.len(), |i| sigmoid(gate[i]));
+        Ok(values(x.len(), |i| x[i] * factors[i / each]))
     }
     fn rotate(&self, x: &Vec<f32>, width: usize, rope: Rope, at: &[[u32; 3]]) -> Result<Vec<f32>> {
         let (per, mut y) = (x.len() / at.len(), x.clone());
-        for (row, &place) in y.chunks_exact_mut(per).zip(at) {
-            row.chunks_exact_mut(width).for_each(|v| sparse::rotate(v, rope, place));
-        }
+        parallel::chunks(&mut y, per, |i, row| row.chunks_exact_mut(width).for_each(|v| sparse::rotate(v, rope, at[i])));
         Ok(y)
     }
 
@@ -495,6 +492,19 @@ impl Streams {
     fn row(&self, stream: usize, row: usize, width: usize) -> &[f32] {
         &self.x[stream * (self.x.len() / self.n) + row * width..][..width]
     }
+}
+
+/// The values `f(i)`, on all threads where there are many.
+fn values(n: usize, f: impl Fn(usize) -> f32 + Sync) -> Vec<f32> {
+    const PART: usize = 4096;
+    let mut out = vec![0.0; n];
+    parallel::chunks(&mut out, PART, |i, out| out.iter_mut().enumerate().for_each(|(j, o)| *o = f(i * PART + j)));
+    out
+}
+fn pairs(a: &[f32], b: &[f32], f: impl Fn(f32, f32) -> f32 + Sync) -> Vec<f32> {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    values(n, |i| f(a[i], b[i]))
 }
 
 /// Gives `x` the length `to`.

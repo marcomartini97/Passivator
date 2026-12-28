@@ -1,8 +1,10 @@
-//! Attention over latents on the GPU: the cache of a text and the choice of its index.
+//! Attention over latents on the GPU, shared by CUDA and Vulkan over [`Device`]:
+//! the cache of a text, sliding window, shelving, and sparse index pooling.
 use super::{
-    Engine, Vector,
-    ops::{LATENT, Op},
-    rows::{Choice, Search, State, Stored},
+    DefaultDevice,
+    device::Device,
+    standard::{Engine, Vector},
+    state::{State, Stored},
 };
 use crate::{
     cpu::kv::Format,
@@ -19,54 +21,80 @@ fn bad(why: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, why)
 }
 
-pub struct LatentCache {
+pub struct LatentCache<D: Device = DefaultDevice> {
     shape: LatentShape,
     /// Pieces as long as the turned part, which is the last one of a token.
-    rows: Stored,
-    keys: Option<State>,
+    rows: Stored<D>,
+    keys: Option<State<D>>,
     capacity: u32,
     /// From the oldest row on, as everything here.
     tokens: u32,
     slide: Slide,
     /// Values and gates of the rows from token `base` on, while they wait for the others of their key.
-    parts: Option<[State; 2]>,
+    parts: Option<[State<D>; 2]>,
     base: u32,
 }
-impl LatentCache {
+impl<D: Device> LatentCache<D> {
     /// For a text of `tokens`.
-    pub fn new(e: &Engine, s: &LatentShape, tokens: u32) -> io::Result<Self> {
+    pub fn new(e: &Engine<D>, s: &LatentShape, tokens: u32) -> io::Result<Self> {
         if tokens == 0 || !s.fits() {
             return Err(bad("no cache for latents of this shape"));
         }
         let slide = Slide::new(s.window, tokens);
         Self::with(e, s, slide.limit, slide)
     }
-    fn with(e: &Engine, s: &LatentShape, capacity: u32, slide: Slide) -> io::Result<Self> {
-        if capacity == 0 || !s.fits() || (s.latent, s.turned) != (LATENT, 64) || !s.heads.is_multiple_of(4) {
+    fn with(e: &Engine<D>, s: &LatentShape, capacity: u32, slide: Slide) -> io::Result<Self> {
+        if capacity == 0 || !s.fits() {
             return Err(bad("no kernel for latents of this shape"));
         }
+        D::check_latent(s)?;
         if let Format::Turbo(_) = s.format {
             return Err(bad("latents cannot be kept in a turbo format. Use --kv f32, f16, q8, q5, q4 or q2"));
         }
-        let pieces = (capacity as usize).checked_mul((s.width() / s.turned) as usize).ok_or_else(|| bad("K/V capacity overflow"))?;
-        let keys = s.index.map(|i| e.0.allocate(4 * i.width as usize * capacity.div_ceil(i.ratio) as usize, false).map(State::from)).transpose()?;
-        Ok(Self { shape: *s, rows: Stored::new(e, s.format, s.turned, pieces)?, keys, capacity, tokens: 0, slide, parts: None, base: 0 })
+        let pieces = (capacity as usize)
+            .checked_mul((s.width() / s.turned) as usize)
+            .ok_or_else(|| bad("K/V capacity overflow"))?;
+        let keys = s
+            .index
+            .map(|i| {
+                e.0.allocate(4 * i.width as usize * capacity.div_ceil(i.ratio) as usize, false)
+                    .map(State::new)
+            })
+            .transpose()?;
+        Ok(Self {
+            shape: *s,
+            rows: Stored::new(e, s.format, s.turned, pieces)?,
+            keys,
+            capacity,
+            tokens: 0,
+            slide,
+            parts: None,
+            base: 0,
+        })
     }
     fn pieces(&self) -> u32 {
         self.shape.width() / self.shape.turned
     }
     /// Memory for a text of `tokens`.
-    pub fn grow(&mut self, e: &Engine, tokens: u32) -> io::Result<()> {
+    pub fn grow(&mut self, e: &Engine<D>, tokens: u32) -> io::Result<()> {
         let capacity = self.slide.grow(tokens);
-        if capacity <= self.capacity { Ok(()) } else { self.resize(e, 0, capacity) }
+        if capacity <= self.capacity {
+            Ok(())
+        } else {
+            self.resize(e, 0, capacity)
+        }
     }
     /// The rows from `from` on, so many, become the first of `to`.
-    fn copy_rows(&self, e: &Engine, to: &Self, from: u32, rows: u32) -> io::Result<()> {
+    fn copy_rows(&self, e: &Engine<D>, to: &Self, from: u32, rows: u32) -> io::Result<()> {
         let each = self.pieces() as usize * self.rows.stride();
-        if rows == 0 { Ok(()) } else { e.0.copy_part(&to.rows.data, 0, &self.rows.data, from as usize * each, rows as usize * each) }
+        if rows == 0 {
+            Ok(())
+        } else {
+            e.0.copy_part(&to.rows.data, 0, &self.rows.data, from as usize * each, rows as usize * each)
+        }
     }
     /// What a mark needs of a cache that forgets.
-    pub fn copy(&self, e: &Engine) -> io::Result<Option<Self>> {
+    pub fn copy(&self, e: &Engine<D>) -> io::Result<Option<Self>> {
         let Some((rows, slide)) = self.slide.copy(self.tokens) else { return Ok(None) };
         let mut new = Self::with(e, &self.shape, rows.max(1), slide)?;
         self.copy_rows(e, &new, self.tokens - rows, rows)?;
@@ -78,15 +106,20 @@ impl LatentCache {
         let (ratio, w) = self.shape.index.map_or((1, 0), |i| (i.ratio, 4 * i.width as usize));
         [(at.rows * self.pieces()) as usize * self.rows.stride(), (at.rows / ratio) as usize * w, (at.rows - at.base) as usize * w]
     }
-    pub fn save(&self, e: &Engine) -> io::Result<Kept> {
+    pub fn save(&self, e: &Engine<D>) -> io::Result<Kept> {
         let at = shelf::Rows { rows: self.tokens, base: self.base, gone: self.slide.gone() };
         let [rows, keys, n] = self.sizes(at);
-        let some = |s: Option<&State>, n| s.map_or(Ok(Bytes::Ram(vec![])), |s| e.save_part(s.buffer(), n));
+        let some = |s: Option<&State<D>>, n| s.map_or(Ok(Bytes::Ram(vec![])), |s| e.save_part(s.buffer(), n));
         let [a, b] = [0, 1].map(|i| some(self.parts.as_ref().map(|p| &p[i]), n));
-        Ok(Kept { numbers: at.numbers(), parts: vec![e.save_part(&self.rows.data, rows)?, some(self.keys.as_ref(), keys)?, a?, b?] })
+        Ok(Kept {
+            numbers: at.numbers(),
+            parts: vec![e.save_part(&self.rows.data, rows)?, some(self.keys.as_ref(), keys)?, a?, b?],
+        })
     }
-    pub fn load(&mut self, e: &Engine, p: &Kept, tokens: u32) -> io::Result<()> {
-        let (at, [rows, keys, a, b]) = (shelf::Rows::until(p, tokens)?, &p.parts[..]) else { return Err(bad("not a saved cache of latents")) };
+    pub fn load(&mut self, e: &Engine<D>, p: &Kept, tokens: u32) -> io::Result<()> {
+        let (at, [rows, keys, a, b]) = (shelf::Rows::until(p, tokens)?, &p.parts[..]) else {
+            return Err(bad("not a saved cache of latents"));
+        };
         if at.rows > self.capacity {
             *self = Self::with(e, &self.shape, at.rows, self.slide)?;
         }
@@ -98,7 +131,7 @@ impl LatentCache {
         self.parts = None;
         if n > 0 {
             let part = |x: &Bytes| {
-                let new = State::from(e.0.allocate(n.next_power_of_two(), false)?);
+                let new = State::new(e.0.allocate(n.next_power_of_two(), false)?);
                 e.load_part(new.buffer(), x, n).map(|()| new)
             };
             self.parts = Some([part(a)?, part(b)?]);
@@ -108,7 +141,7 @@ impl LatentCache {
         Ok(())
     }
     /// Moves to new memory, without the first `drop` rows.
-    fn resize(&mut self, e: &Engine, drop: u32, capacity: u32) -> io::Result<()> {
+    fn resize(&mut self, e: &Engine<D>, drop: u32, capacity: u32) -> io::Result<()> {
         let new = Self::with(e, &self.shape, capacity, self.slide)?;
         self.copy_rows(e, &new, drop, self.tokens - drop)?;
         if let (Some(to), Some(from), Some(i)) = (&new.keys, &self.keys, self.shape.index) {
@@ -125,7 +158,7 @@ impl LatentCache {
         self.tokens -= rows;
         self.slide.dropped(rows);
     }
-    fn room(&mut self, e: &Engine, more: u32) -> io::Result<()> {
+    fn room(&mut self, e: &Engine<D>, more: u32) -> io::Result<()> {
         match self.slide.room(self.tokens, more, self.capacity)? {
             Room::Enough => {}
             Room::Shift(drop) => {
@@ -137,13 +170,12 @@ impl LatentCache {
         Ok(())
     }
     /// Forgets the parts of keys that are complete.
-    pub fn begin(&mut self, e: &Engine) -> io::Result<()> {
+    pub fn begin(&mut self, e: &Engine<D>) -> io::Result<()> {
         self.slide.begin(self.tokens);
         let Some(i) = self.shape.index else { return Ok(()) };
         let full = (self.tokens - self.base) / i.ratio * i.ratio;
         let (w, rest) = (4 * i.width as usize, self.tokens - self.base - full);
         if let Some(parts) = self.parts.as_ref().filter(|_| full > 0 && rest > 0) {
-            // They cannot overlap: fewer than `ratio` rows move by at least as many.
             for p in parts {
                 e.0.copy_part(p.buffer(), 0, p.buffer(), full as usize * w, rest as usize * w)?;
             }
@@ -163,10 +195,16 @@ impl LatentCache {
         Ok(())
     }
     /// Stores the rows of `span`. `angles`: those of the groups from one on, so many.
-    fn append(&mut self, e: &Engine, span: Span, x: &Latents<Vector>, angles: &dyn Fn(u32, u32) -> io::Result<Vector>) -> io::Result<()> {
+    fn append(
+        &mut self,
+        e: &Engine<D>,
+        span: Span,
+        x: &Latents<Vector<D>>,
+        angles: &dyn Fn(u32, u32) -> io::Result<Vector<D>>,
+    ) -> io::Result<()> {
         self.room(e, span.rows)?;
         let (start, n) = (self.tokens, self.pieces());
-        e.0.run(Op::KvStore { x: &x.rows.0, from: span.at * n, out: &self.rows, to: start * n, rows: span.rows * n })?;
+        D::kv_store(e, &x.rows, span.at * n, &self.rows, start * n, span.rows * n)?;
         self.tokens += span.rows;
         let (Some(i), Some(keys)) = (self.shape.index, &self.keys) else { return Ok(()) };
         let k = x.index.as_ref().ok_or_else(|| bad("an index without keys"))?;
@@ -175,7 +213,7 @@ impl LatentCache {
         let parts = match self.parts.take() {
             Some(p) if p[0].elements() >= need => p,
             old => {
-                let new = || e.0.allocate(4 * need.next_power_of_two(), false).map(State::from);
+                let new = || e.0.allocate(4 * need.next_power_of_two(), false).map(State::new);
                 let new = [new()?, new()?];
                 if let Some(old) = old.filter(|_| start > self.base) {
                     for (to, from) in new.iter().zip(&old) {
@@ -190,52 +228,44 @@ impl LatentCache {
         }
         let (first, end) = (start / i.ratio, self.tokens / i.ratio);
         if end > first {
-            e.0.run(Op::GatedPool {
-                x: parts[0].buffer(), gates: parts[1].buffer(), from: first * i.ratio - self.base, bias: &k.pool.bias.0, gain: &k.pool.gain.0,
-                angles: &angles(first, end - first)?.0, out: keys.buffer(), to: first, count: end - first, width: i.width, still: i.still,
-                ratio: i.ratio, eps: k.pool.eps,
-            })?;
+            let group_angles = angles(first, end - first)?;
+            D::gated_pool(
+                e,
+                parts[0].buffer(),
+                parts[1].buffer(),
+                first * i.ratio - self.base,
+                &k.pool.bias,
+                &k.pool.gain,
+                &group_angles,
+                keys.buffer(),
+                first,
+                end - first,
+                i.width,
+                i.still,
+                i.ratio,
+                k.pool.eps,
+            )?;
         }
         self.parts = Some(parts);
         Ok(())
     }
     /// What the heads of the rows of `span` find, which it stores first, to the same rows of `out`. `turns`: the angles of the rows.
-    pub(crate) fn attend(&mut self, e: &Engine, span: Span, x: &Latents<Vector>, turns: &Vector, angles: &dyn Fn(u32, u32) -> io::Result<Vector>, out: &Vector) -> io::Result<()> {
-        let s = self.shape;
+    pub(crate) fn attend(
+        &mut self,
+        e: &Engine<D>,
+        span: Span,
+        x: &Latents<Vector<D>>,
+        turns: &Vector<D>,
+        angles: &dyn Fn(u32, u32) -> io::Result<Vector<D>>,
+        out: &Vector<D>,
+    ) -> io::Result<()> {
         self.append(e, span, x, angles)?;
         let start = self.tokens - span.rows;
-        for (from, end, indexed) in s.runs(start, self.tokens) {
-            let (at, rows) = (span.at + from - start, end - from);
-            let choice = match (s.index, &x.index, &self.keys) {
-                (Some(i), Some(k), Some(keys)) if indexed => {
-                    // The group of a token itself is read anyway, so its key does not count, even when it is complete.
-                    let search = Search {
-                        q: &k.q, weights: Some(&k.weights), keys, heads: i.heads, width: i.width, top: i.top, ratio: i.ratio, apart: true,
-                    };
-                    if search.listed(from, end) {
-                        let (indices, top) = search.list(e, Span { at, rows }, from)?;
-                        Some(Choice::List { indices, top })
-                    } else {
-                        let count = (end - 1) / i.ratio;
-                        let (scores, cuts) = (e.output(rows as usize * count as usize)?, e.output(2 * rows as usize)?);
-                        search.scores(e, None, &scores, (at, from, rows, count))?;
-                        e.0.run(Op::IndexCut { scores: &scores.0, out: &cuts.0, tokens: count, top: i.top, rows })?;
-                        Some(Choice::Scores { scores, cuts, count })
-                    }
-                }
-                _ => None,
-            };
-            let sparse = choice.as_ref().map(|c| c.keys(s.index.map_or(1, |i| i.ratio), false));
-            e.0.run(Op::LatentAttend {
-                q: &x.q.0, near: &x.near.0, angles: &turns.0, cache: &self.rows, sinks: &x.sinks.0, sparse, out: &out.0,
-                heads: s.heads, apart: s.head, at, start: from, rows, window: s.window,
-            })?;
-        }
-        Ok(())
+        D::latent_attend(e, &self.shape, x, turns, &self.rows, self.keys.as_ref(), span, start, out)
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, backend = "cuda"))]
 mod tests {
     use crate::{
         cpu::{compute::Cpu, kv::Format},

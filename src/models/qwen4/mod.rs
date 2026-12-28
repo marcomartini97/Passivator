@@ -534,6 +534,10 @@ impl<C: Compute> Decoder<C> for Qwen4<C> {
         }
         o.stream_rows(&x, c.width)
     }
+    fn features(&self, hidden: &C::Row) -> Result<C::Row> {
+        let (o, c) = (&self.compute, &self.config);
+        Ok(self.head.read(o, &o.from_rows(hidden, c.streams, c.width)?)?.0)
+    }
     fn scores(&self, hidden: &C::Row, row: usize, n: usize) -> Result<C::Row> {
         self.scores_by(&self.head, hidden, row, n)
     }

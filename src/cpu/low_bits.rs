@@ -1,4 +1,5 @@
 //! GGUF blocks with two-bit planes or nonlinear four-bit codes.
+#[cfg(test)]
 use super::quant::read_f16;
 use crate::quant::blocks;
 
@@ -31,7 +32,18 @@ impl Encoding {
         }
     }
 
-    fn decode(self, b: &[u8], out: &mut [f32]) {
+    /// The number of the type.
+    pub(super) const fn id(self) -> u32 {
+        match self {
+            Self::Q2K => 10,
+            Self::Q3K => 11,
+            Self::Other(k) => k,
+        }
+    }
+
+    /// One block, a weight at a time: what the decoders are tested against.
+    #[cfg(test)]
+    pub(super) fn decode(self, b: &[u8], out: &mut [f32]) {
         if let Self::Other(k) = self {
             return blocks::decode(k, b, out);
         }
@@ -68,23 +80,8 @@ impl Encoding {
             ));
         }
         let mut out = vec![0.; data.len() / bytes * width];
-        for (b, dst) in data.chunks_exact(bytes).zip(out.chunks_exact_mut(width)) {
-            self.decode(b, dst);
-        }
+        super::decode::floats(super::quant::WeightKind::Low(self), data, &mut out);
         Ok(out)
-    }
-
-    pub(super) fn dot(self, data: &[u8], x: &[f32]) -> f32 {
-        let (bytes, width) = self.layout();
-        let mut scratch = [0.; 256];
-        let w = &mut scratch[..width];
-        data.chunks_exact(bytes)
-            .zip(x.chunks_exact(width))
-            .map(|(b, x)| {
-                self.decode(b, w);
-                super::ops::dot_f32(w, x)
-            })
-            .sum()
     }
 }
 

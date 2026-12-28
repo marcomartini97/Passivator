@@ -6,7 +6,6 @@ use super::{
     ops::{self, Op, Pending},
 };
 use crate::{
-    cpu::kv::{Format, levels},
     engine::{
         compute::{Activation, Attention, AttentionShape, Index},
         latent::Mixing,
@@ -46,24 +45,20 @@ impl Table {
     }
 }
 
-/// Device memory that kernels change in place: recurrent state, caches and residual streams.
-pub struct State(Buffer);
-impl From<Buffer> for State {
-    fn from(b: Buffer) -> Self {
-        Self(b)
-    }
-}
-impl State {
-    pub(super) fn buffer(&self) -> &Buffer {
-        &self.0
-    }
-    pub fn elements(&self) -> usize {
-        self.0.size() / 4
-    }
-}
+pub type State = crate::gpu::state::State<super::Device>;
+pub type StreamGate = crate::gpu::state::StreamGate<super::Device>;
+pub type Undo<X> = crate::gpu::state::Undo<X, super::Device>;
+pub(crate) type Stored = crate::gpu::state::Stored<super::Device>;
 
-/// Per-stream write and retention factors, and read factors.
-pub struct StreamGate(Vector);
+impl Stored {
+    /// The address of a row that `check` found inside.
+    pub(super) fn at(&self, row: u32) -> u64 {
+        self.data.ptr + row as u64 * self.stride() as u64
+    }
+    pub(super) fn levels(&self) -> u64 {
+        self.levels.as_ref().map_or(0, |l| l.0.ptr)
+    }
+}
 
 impl Engine {
     pub(super) fn matmul(&self, w: &Weight, x: &Vector, rows: u32) -> io::Result<Vector> {
@@ -99,17 +94,6 @@ impl Engine {
         self.0.run(Op::Capped { x: &x.0, n, cap })?;
         Ok(x)
     }
-    /// Room for `n` values, which hold anything until a kernel writes them.
-    pub(crate) fn vector(&self, n: usize) -> io::Result<Vector> {
-        self.output(n)
-    }
-    /// Values `from..from + n`.
-    pub fn part(&self, x: &Vector, from: usize, n: usize) -> io::Result<Vector> {
-        self.check(&x.0)?;
-        let out = self.output(n)?;
-        self.0.copy_part(&out.0, 0, &x.0, from * 4, n * 4)?;
-        Ok(out)
-    }
     /// Queues a copy to the host. Work queued after it does not wait.
     pub(crate) fn read_later(&self, x: &Vector) -> io::Result<Pending> {
         self.0.read_later(&x.0).map(Pending)
@@ -140,41 +124,21 @@ impl Engine {
         self.0.run(Op::Gather { x: &x.0, pairs, base: &base.0, out: &out.0, width })?;
         Ok(out)
     }
-    pub fn layer_norm(&self, x: &Vector, gain: &Vector, bias: &Vector, eps: f32) -> io::Result<Vector> {
-        let width = gain.elements();
-        let rows = super::rows(x.elements(), width)?;
-        let out = self.output(x.elements())?;
-        self.0.run(Op::LayerNorm { x: &x.0, gain: &gain.0, bias: &bias.0, out: &out.0, width: width as u32, rows, eps })?;
-        Ok(out)
-    }
-
     /// Zeroed memory of `n` values.
     pub fn state(&self, n: usize) -> io::Result<State> {
         let bytes = n.checked_mul(4).ok_or_else(|| io::Error::other("state size overflow"))?;
         let mut zeros = io::Read::take(io::repeat(0), bytes as u64);
-        Ok(State(self.0.upload(&mut zeros, bytes, false)?))
+        Ok(State::new(self.0.upload(&mut zeros, bytes, false)?))
     }
     pub fn clear(&self, s: &State) -> io::Result<()> {
         let bytes = s.0.size();
         self.0.write(&s.0, 0, &mut io::Read::take(io::repeat(0), bytes as u64), bytes)
-    }
-    /// Memory of the same size with the same content.
-    pub fn duplicate(&self, s: &State) -> io::Result<State> {
-        let to = self.0.allocate(s.0.size(), false)?;
-        self.0.copy(&to, 0, &s.0)?;
-        Ok(State(to))
     }
     /// Overwrites values `at..` with `x`.
     pub fn store(&self, s: &State, at: usize, x: &Vector) -> io::Result<()> {
         self.check(&s.0)?;
         self.check(&x.0)?;
         self.0.copy(&s.0, at * 4, &x.0)
-    }
-    /// Copies values `from..from + n` of `x` to `at..`.
-    pub fn store_part(&self, s: &State, at: usize, x: &Vector, from: usize, n: usize) -> io::Result<()> {
-        self.check(&s.0)?;
-        self.check(&x.0)?;
-        self.0.copy_part(&s.0, at * 4, &x.0, from * 4, n * 4)
     }
 
     /// `streams` copies of `x`.
@@ -184,11 +148,11 @@ impl Engine {
         for i in 0..streams {
             self.0.copy(&s, i * x.0.size(), &x.0)?;
         }
-        Ok(State(s))
+        Ok(State::new(s))
     }
     /// A read gate, or a write gate as the write factors and then the retention factors.
     pub fn stream_gate(&self, factors: &[f32]) -> io::Result<StreamGate> {
-        self.upload(factors).map(StreamGate)
+        self.upload(factors).map(crate::gpu::state::StreamGate)
     }
     pub fn read_streams(&self, s: &State, gate: &StreamGate) -> io::Result<Vector> {
         let streams = gate.0.elements();
@@ -285,141 +249,6 @@ impl DeltaProduct {
 
 /// State that kernels move on, and what it takes to go back inside the last pass: a copy from before it, and the
 /// inputs since, which run again up to the wanted row.
-pub struct Undo<X> {
-    now: Vec<State>,
-    before: Vec<State>,
-    saved: bool,
-    passes: Vec<(X, Span, u32)>,
-}
-impl<X> Undo<X> {
-    pub fn new(now: Vec<State>) -> Self {
-        Self { now, before: vec![], saved: false, passes: vec![] }
-    }
-    pub fn now(&self) -> &[State] {
-        &self.now
-    }
-    pub fn duplicate(&self, e: &Engine) -> io::Result<Self> {
-        Ok(Self::new(self.now.iter().map(|s| e.duplicate(s)).collect::<io::Result<_>>()?))
-    }
-    pub fn begin(&mut self, e: &Engine, undoable: bool) -> io::Result<()> {
-        self.passes.clear();
-        self.saved = undoable;
-        if undoable && self.before.is_empty() {
-            self.before = self.duplicate(e)?.now;
-        } else if undoable {
-            for (to, from) in self.before.iter().zip(&self.now) {
-                e.0.copy(&to.0, 0, &from.0)?;
-            }
-        }
-        Ok(())
-    }
-    /// Remembers a pass of `n` rows, of which `span` are for this state.
-    pub fn record(&mut self, x: impl FnOnce() -> X, span: Span, n: u32) {
-        if self.saved {
-            self.passes.push((x(), span, n));
-        }
-    }
-    /// Goes back to the first `keep` rows since `begin`.
-    pub fn undo(&mut self, e: &Engine, mut keep: u32, run: impl Fn(&X, u32, Span, &[State]) -> io::Result<()>) -> io::Result<()> {
-        if !self.saved {
-            return Err(io::Error::other("nothing was kept to go back to"));
-        }
-        for (to, from) in self.now.iter().zip(&self.before) {
-            e.0.copy(&to.0, 0, &from.0)?;
-        }
-        for (x, span, n) in &mut self.passes {
-            span.rows = span.rows.min(keep);
-            keep -= span.rows;
-            if span.rows > 0 {
-                run(x, *n, *span, &self.now)?;
-            }
-        }
-        self.passes.retain(|p| p.1.rows > 0);
-        Ok(())
-    }
-}
-
-impl Engine {
-    /// The first `n` bytes of a buffer.
-    pub(super) fn save_part(&self, b: &Buffer, n: usize) -> io::Result<Bytes> {
-        let mut out = Vec::with_capacity(n);
-        self.0.read_part(b, 0, n, |x| out.extend_from_slice(x))?;
-        Ok(Bytes::Ram(out))
-    }
-    pub(super) fn load_part(&self, b: &Buffer, x: &Bytes, n: usize) -> io::Result<()> {
-        if n == 0 { Ok(()) } else { self.0.write(b, 0, &mut x.reader(n)?, n) }
-    }
-}
-impl<X> Undo<X> {
-    pub fn save(&self, e: &Engine) -> io::Result<Kept> {
-        let parts = self.now.iter().map(|s| e.save_part(&s.0, s.0.size())).collect::<io::Result<_>>()?;
-        Ok(Kept { numbers: vec![], parts })
-    }
-    /// For a state that no pass has changed yet.
-    pub fn load(&self, e: &Engine, p: &Kept) -> io::Result<()> {
-        if p.parts.len() != self.now.len() || p.parts.iter().zip(&self.now).any(|(b, s)| b.len() != s.0.size()) {
-            return Err(io::Error::other("a saved state of another layer"));
-        }
-        self.now.iter().zip(&p.parts).try_for_each(|(s, b)| e.load_part(&s.0, b, b.len()))
-    }
-}
-
-/// Rows in one of the K/V formats, laid out as `cpu::kv` has them.
-pub(crate) struct Stored {
-    pub(super) data: Buffer,
-    pub(super) width: u32,
-    format: Format,
-    levels: Option<Vector>,
-}
-impl Stored {
-    pub(super) fn new(e: &Engine, format: Format, width: u32, rows: usize) -> io::Result<Self> {
-        let fits = match format {
-            Format::F32 => width > 0,
-            Format::Turbo(bits) => (1..=4).contains(&bits) && width.is_power_of_two() && width >= 32,
-            Format::Uniform(bits) => (2..=8).contains(&bits) && width.is_multiple_of(32),
-            Format::F16 => width.is_multiple_of(32),
-        };
-        if !fits || width == 0 || width > 256 {
-            return Err(io::Error::other(format!("no kernel for K/V format {format:?} and heads of {width}")));
-        }
-        let bytes = format.bytes(width as usize).checked_mul(rows).ok_or_else(|| io::Error::other("KV capacity overflow"))?;
-        let levels = match format {
-            Format::Turbo(bits) => Some(e.keep(levels(bits))?),
-            _ => None,
-        };
-        Ok(Self { data: e.0.allocate(bytes, false)?, width, format, levels })
-    }
-    pub(super) fn stride(&self) -> usize {
-        self.format.bytes(self.width as usize)
-    }
-    /// The address of a row that `check` found inside.
-    pub(super) fn at(&self, row: u32) -> u64 {
-        self.data.ptr + row as u64 * self.stride() as u64
-    }
-    pub(super) fn levels(&self) -> u64 {
-        self.levels.as_ref().map_or(0, |l| l.0.ptr)
-    }
-    /// The format as the kernels know it.
-    pub(super) fn code(&self) -> u32 {
-        match self.format {
-            Format::F32 => 0,
-            Format::F16 => 1,
-            Format::Uniform(b) => 2 | b << 8,
-            Format::Turbo(b) => 3 | b << 8,
-        }
-    }
-    /// It belongs to `d` and has room for `rows`.
-    pub(super) fn check(&self, d: &Rc<super::Device>, rows: u32) -> io::Result<()> {
-        if !self.data.belongs(d) || (rows as usize).checked_mul(self.stride()).is_none_or(|n| n > self.data.size()) {
-            return Err(io::Error::other("KV rows outside their cache"));
-        }
-        Ok(())
-    }
-    fn turns(&self) -> bool {
-        matches!(self.format, Format::Turbo(_))
-    }
-}
-
 /// Keys and values of a sequence, and the index keys that choose which of them are read.
 pub struct RowCache {
     shape: AttentionShape,
@@ -538,7 +367,7 @@ impl RowCache {
             shape: *s,
             keys: Stored::new(e, s.formats.0, s.head, rows)?,
             values: Stored::new(e, s.formats.1, s.head, rows)?,
-            index: State(e.0.allocate(index.max(4), false)?),
+            index: State::new(e.0.allocate(index.max(4), false)?),
             capacity,
             tokens: 0,
             slide,
@@ -596,7 +425,7 @@ impl RowCache {
         e.load_part(&self.index.0, index, i)?;
         self.parts = None;
         if n > 0 {
-            let new = State(e.0.allocate(n.next_power_of_two(), false)?);
+            let new = State::new(e.0.allocate(n.next_power_of_two(), false)?);
             e.load_part(&new.0, parts, n)?;
             self.parts = Some(new);
         }
@@ -692,7 +521,7 @@ impl RowCache {
         let parts = match old {
             Some(p) if p.elements() >= need => p,
             old => {
-                let new = State(e.0.allocate(4 * need.next_power_of_two(), false)?);
+                let new = State::new(e.0.allocate(4 * need.next_power_of_two(), false)?);
                 if let Some(old) = old.filter(|_| start > self.base) {
                     e.0.copy_part(&new.0, 0, &old.0, 0, 4 * (start - self.base) as usize * w)?;
                 }
@@ -894,7 +723,7 @@ impl RowCache {
         let turn = |x: &State, y: &Vector, mode| {
             e.0.run(Op::StreamsRows { x: &x.0, y: &y.0, width: row as u32, rows: span.rows, streams: s.kv_heads, mode })
         };
-        let apart = State(e.0.allocate(4 * whole, true)?);
+        let apart = State::new(e.0.allocate(4 * whole, true)?);
         turn(&apart, &mine, 1)?;
         let most = (SCORES / (sharing * cols)).min(together).clamp(1, span.rows);
         let part = e.output(most as usize * row)?;
@@ -941,7 +770,7 @@ impl RowCache {
         let (s, tokens) = (self.shape, start + span.rows);
         let (sharing, whole) = (s.heads / s.kv_heads, (span.rows * s.heads * s.head) as usize);
         let (from, row) = (4 * (span.at * s.heads * s.head) as usize, (sharing * s.head) as usize);
-        let (mine, apart) = (e.output(whole)?, State(e.0.allocate(4 * whole, true)?));
+        let (mine, apart) = (e.output(whole)?, State::new(e.0.allocate(4 * whole, true)?));
         e.0.copy_part(&mine.0, 0, &q.0, from, 4 * whole)?;
         let turn = |mode| e.0.run(Op::StreamsRows { x: &apart.0, y: &mine.0, width: row as u32, rows: span.rows, streams: s.kv_heads, mode });
         turn(1)?;
@@ -1028,7 +857,7 @@ impl Engine {
         for (u, on) in jobs {
             let mut at = [0; 3];
             for (i, kind) in kinds.into_iter().enumerate() {
-                let known = crate::gpu::readable(kind) && u.at[i].is_multiple_of(4);
+                let known = super::readable(kind) && u.at[i].is_multiple_of(4);
                 at[i] = u.block.address(self, u.at[i], sizes[i]).filter(|_| known).ok_or_else(|| io::Error::other("invalid gated unit"))?;
             }
             for run in on.chunks(super::ops::MANY as usize) {
@@ -1089,10 +918,10 @@ impl Engine {
             let (gate, up) = (self.output(n)?, self.output(n)?);
             let jobs = [(0, &gate), (1, &up)].map(|(which, y)| Job { w: None, which, kind: t.kinds[which], height: t.rows, y: &y.0 });
             self.0.run(Op::Products { jobs: &jobs, parts: Some(t), x: &x.0, cols: t.cols, rows: x_rows })?;
-            return product(2, &self.transform(&gate, &up, n, 2, cap)?, t.cols);
+            return product(2, &self.transform(&gate, &up, n, super::standard::Map::SwiGlu { cap })?, t.cols);
         }
         let up = product(1, x, t.rows)?;
-        let mid = if gated { self.transform(&product(0, x, t.rows)?, &up, up.elements(), 2, cap)? } else { self.capped(up, cap)? };
+        let mid = if gated { self.transform(&product(0, x, t.rows)?, &up, up.elements(), super::standard::Map::SwiGlu { cap })? } else { self.capped(up, cap)? };
         product(2, &mid, t.cols)
     }
 
@@ -1102,27 +931,6 @@ impl Engine {
         let out = self.output(x.elements())?;
         let dims = (angles.elements() / rows) as u32;
         self.0.run(Op::Rotate { x: &x.0, angles: &angles.0, out: &out.0, width: width as u32, each, rows: rows as u32, dims })?;
-        Ok(out)
-    }
-    pub(crate) fn activate(&self, x: &Vector, sigmoid: bool, share: f32, scale: f32) -> io::Result<Vector> {
-        let out = self.output(x.elements())?;
-        self.0.run(Op::Activate { x: &x.0, out: &out.0, n: x.elements() as u32, sigmoid, share, scale })?;
-        Ok(out)
-    }
-    /// The product value by value.
-    pub(crate) fn hadamard(&self, x: &Vector, y: &Vector) -> io::Result<Vector> {
-        if x.elements() != y.elements() {
-            return Err(io::Error::other("factors of different sizes"));
-        }
-        let out = self.output(x.elements())?;
-        self.0.run(Op::Times { x: &x.0, y: &y.0, out: &out.0, n: x.elements() as u32 })?;
-        Ok(out)
-    }
-    /// `x * sigmoid(gate)`, a value of `gate` for as many of `x` as there are more of them. Plus `base`, if any.
-    pub(crate) fn gated(&self, base: Option<&Vector>, x: &Vector, gate: &Vector) -> io::Result<Vector> {
-        let each = super::rows(x.elements(), gate.elements())?;
-        let out = self.output(x.elements())?;
-        self.0.run(Op::Gated { base: base.map(|b| &*b.0), x: &x.0, gate: &gate.0, out: &out.0, n: x.elements() as u32, each })?;
         Ok(out)
     }
 }
@@ -1149,7 +957,7 @@ impl Streams {
     pub fn state(&self, e: &Engine) -> io::Result<&State> {
         if let Some(w) = self.pending.take() {
             let rows = w.strengths.elements() as u32 / self.n;
-            let strengths = e.activate(&w.strengths, w.how.sigmoid, w.how.share, w.how.scale)?;
+            let strengths = e.activate(&w.strengths, w.how)?;
             let width = (w.update.elements() / rows as usize) as u32;
             e.0.run(Op::WriteEach { x: &self.x.0, strengths: &strengths.0, update: &w.update.0, width, rows, streams: self.n })?;
         }
@@ -1198,7 +1006,7 @@ impl Streams {
         e.0.run(Op::StreamsRows { x: &self.state(e)?.0, y: &y.0, width: width as u32, rows, streams: self.n, mode })
     }
     pub fn from_rows(e: &Engine, x: &Vector, n: usize, width: usize) -> io::Result<Self> {
-        let s = Self { x: State(e.0.allocate(x.0.size(), true)?), n: n as u32, pending: RefCell::default(), plain: RefCell::default() };
+        let s = Self { x: State::new(e.0.allocate(x.0.size(), true)?), n: n as u32, pending: RefCell::default(), plain: RefCell::default() };
         s.swap(e, x, width, 1)?;
         Ok(s)
     }

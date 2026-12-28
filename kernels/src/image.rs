@@ -6,7 +6,7 @@
 #![feature(f16)]
 #![allow(unsafe_op_in_unsafe_fn, clippy::too_many_arguments)]
 use common::*;
-use cuda_device::{float::*, thread, warp, wmma::mma_m16n8k8_f32_f16};
+use crate::common::device::{float::*, local_id, group_id, subgroup, wmma::mma_m16n8k8_f32_f16};
 mod common;
 
 /// Two half floats.
@@ -33,7 +33,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_image_heads(
     groups: u32,
     near: u32,
 ) {
-    let (block, lane) = (thread::blockIdx_x(), thread::threadIdx_x() as usize);
+    let (block, lane) = (group_id(), local_id() as usize);
     let (head, panel) = ((block / panels) as usize, (block % panels) as usize);
     let (size, width, half) = (size as usize, (heads * size) as usize, size as usize / 2);
     let (g, l) = (lane / 4, lane % 4);
@@ -78,14 +78,14 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_image_heads(
 /// `x[lane]` of the other lanes that hold the same two rows, put together by `join`.
 #[inline(always)]
 fn along(x: f32, lane: u32, join: impl Fn(f32, f32) -> f32) -> f32 {
-    let x = join(x, warp::shuffle_f32_sync(u32::MAX, x, lane ^ 1));
-    join(x, warp::shuffle_f32_sync(u32::MAX, x, lane ^ 2))
+    let x = join(x, subgroup::shuffle(x, lane ^ 1));
+    join(x, subgroup::shuffle(x, lane ^ 2))
 }
 /// Each warp takes 16 queries past all keys, 64 at a time. The softmax goes along: when a higher score comes, all sums so far
 /// shrink by as much.
 #[inline(always)]
 unsafe fn attend<const G: usize>(q: *const u32, k: *const u32, v: *const u32, out: *mut f32, heads: u32, size: u32, patches: u32, panels: u32) {
-    let (id, block) = (thread::threadIdx_x(), thread::blockIdx_x());
+    let (id, block) = (local_id(), group_id());
     let (lane, per) = (id % 32, panels.div_ceil(16));
     let (head, first) = ((block / per) as usize, ((block % per) * 128 + id / 32 * 16) as usize);
     let (n, size) = (patches as usize, size as usize);
@@ -178,9 +178,9 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_image_unit(
     how: u32,
     scale: f32,
 ) {
-    let row = thread::blockIdx_x() as usize;
+    let row = group_id() as usize;
     let x = x.add(row * size as usize * if how == 3 { 2 } else { 1 });
-    let mut i = thread::threadIdx_x() as usize;
+    let mut i = local_id() as usize;
     while i < wide as usize {
         let at = row * wide as usize + i;
         let mut y = 0.;

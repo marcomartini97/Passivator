@@ -1,21 +1,29 @@
 //! Commands for models on the shared path (`engine::text`). They take their options as `--name value`.
+pub mod flags;
+use self::flags::{Flags, architecture};
 use passivator::{
+    cpu::compute::Cpu,
     flame::{Frame, Tone},
     api::{self, See},
     cpu::{kv, memory},
-    engine::{Model, compute::{Compute, Decoder, highest as best}, flash, helper::Helper, ngram::{Passages, step_best}, shelf::Limits, text::{self, Part, Text}},
-    gpu::{Filters, Sampling, Team, compute::Cuda},
-    gpu::{Spent, Work, profile::{self, By}},
+    engine::{Model, compute::{Decoder, highest as best}, flash, gpu::{Gpu, Split}, helper::Helper, ngram::{Passages, step_best}, shelf::Limits, text::{self, Part, Text}},
+    gpu::{Filters, Registry, Sampling},
+    profile::{self, By, Spent, Work},
     models::{hy41::{self, resident::Resident}, lfm3::Lfm3, open_directory, nemochonk::Nemo, qwen4::{self, Qwen4}},
     shards,
     tokenizer::{Message, PICTURE, Talk, Tokenizer},
     vision::view::{Picture, Viewer, lay},
 };
-use std::{cell::RefCell, collections::HashMap, fs, io::{self, Result, Write}, path::Path, rc::Rc, str::FromStr, time::Instant};
+use std::{cell::RefCell, fs, io::{self, Result, Write}, path::Path, rc::Rc, time::Instant};
 
-pub const HELP: &str = "Models on the shared decoder path (GGUF, Basalt or a safetensors directory):
-passivator run <model> <prompt>                 a reply to plain text
+pub const HELP: &str = "passivator run <model> <prompt>                 a reply to plain text
+passivator serve <model> [address] [name]       an OpenAI-compatible server (default 127.0.0.1:8080)
 passivator bench <model>                        speed of reading and writing
+passivator generate <model> <new-tokens> <id,id,...> [temperature seed]   the same as run with token numbers
+passivator devices                              the GPUs of this computer
+passivator inspect <model.gguf>                 what is in a file
+passivator advanced                             tools for tests and development
+A model is a GGUF file, a Basalt pack or a folder with safetensors. All commands that run one take these options:
   --parallel <n>                most replies that are written at the same time (serve, default 4). For bench: how many
   --kv <format or keys,values>  f16, q8, q5, q4, q2, turbo4, turbo3, turbo2 (default f16)
   --ctx <tokens>                (default 4096)     --chunk <tokens per pass> (default 4096)
@@ -26,9 +34,15 @@ passivator bench <model>                        speed of reading and writing
   --copy <most tokens>          copied from earlier text as a guess, while that saves time (default 8, 0 for bench)
   --draft-text <file>           text that replies may quote, such as source code. It is copied from like earlier text
   --ram-mib, --experts-mib      most memory for experts in RAM and in the VRAM of each GPU
-  --gpus <number,number,...>    GPUs that share the large matrices and the experts (default 0). The first one does all the rest. 0,0 is one GPU
-                                that acts as two, sharing its memory equally, for tests
-  --tensor-split <a,b,...>      how much of those matrices each of them gets, such as 3,1 (default: the same)
+  --cpu                         runs all on the CPU, whatever --gpus says. The default if there is no GPU
+  --gpus <gpu,gpu,...>          0:cuda or 0:vulkan, as `passivator devices` lists them (default 0). A number alone means CUDA if there is
+                                such a card, otherwise Vulkan, and after the first GPU the same as that one. Several share the large
+                                matrices and experts, also across backends (0:cuda,1:vulkan). 0,0 splits one GPU in two for tests.
+                                0:cuda=6000 uses at most 6000 MiB of its VRAM, without what the driver itself takes. Two backends on
+                                one card need that, such as 0:cuda=5000,0:vulkan=2300
+  --split <what[:a,b,...]>      what those GPUs share: the rows of large matrices (matrices), the layers of experts (experts) or both
+                                (all, the default). experts writes faster, but the first GPU then needs room for all matrices.
+                                Numbers say how much of the matrices each gets, such as all:3,1
   --tokens <new tokens>         (default 128)      --pp <prompt tokens,...>, --reps <n>, --prompt-file <text>, --prompt-ids <file of id,id,...>, --warm <seconds to fill RAM first> (bench)
   --mmproj <file.gguf>          the image projector of the model, for images as input
   --image <file,file,...>       PNG or JPEG images before the prompt, which is then a question in a chat (run), or to measure (bench). A server gets them in its requests
@@ -40,50 +54,15 @@ passivator bench <model>                        speed of reading and writing
   --chats-disk-mib <n>          most space for them there (default 8192)
   --api-key-file <file>         holds a key that clients must send (serve). Without it, no key is asked for
   --oecp-socket <path>          where other programs can drive a text token by token (serve), as in API.md. Only this user can open it
-  --weights-mib <n>             most memory for weights in VRAM (only for qwen3 and qwen3moe, and their only option besides --api-key-file)
   --profile <parts or kernels>  where the time goes, by component of the model or by kernel: below each line of statistics (serve), or after
-                                reading and writing (run, bench). Measuring makes them slower
-  --flame <file.svg>            the same as a flame graph, for a browser (bench)";
+                                reading and writing (run, bench). Measuring makes them slower.
+  --flame <file.svg>            the same as a flame graph, for a browser (bench).";
 
 fn bad(why: impl Into<String>) -> io::Error {
     io::Error::other(why.into())
 }
 
-pub struct Flags(HashMap<String, String>);
 impl Flags {
-    /// The plain arguments, and the options.
-    pub fn split(args: &[String]) -> Result<(Vec<&str>, Self)> {
-        const KNOWN: [&str; 30] =
-            ["kv", "ctx", "chunk", "drafts", "draft-model", "draft-head", "draft-text", "copy", "ram-mib", "experts-mib", "tokens", "pp", "reps", "prompt-file", "prompt-ids", "warm", "profile", "flame", "mmproj", "image", "image-tokens", "parallel", "gpus", "tensor-split", "api-key-file", "weights-mib", "chats-mib", "chats-dir", "chats-disk-mib", "oecp-socket"];
-        let (mut plain, mut flags, mut args) = (vec![], HashMap::new(), args.iter());
-        while let Some(a) = args.next() {
-            let Some(name) = a.strip_prefix("--") else {
-                plain.push(a.as_str());
-                continue;
-            };
-            if !KNOWN.contains(&name) {
-                return Err(bad(format!("unknown option --{name}")));
-            }
-            let value = args.next().ok_or_else(|| bad(format!("--{name} needs a value")))?;
-            flags.insert(name.to_string(), value.clone());
-        }
-        Ok((plain, Self(flags)))
-    }
-    fn get<T: FromStr>(&self, name: &str, or: T) -> Result<T> {
-        match self.0.get(name) {
-            Some(v) => v.parse().map_err(|_| bad(format!("invalid --{name}"))),
-            None => Ok(or),
-        }
-    }
-    /// Fails if there is an option that is not one of `names`.
-    pub fn only(&self, names: &[&str]) -> Result<()> {
-        self.0.keys().find(|k| !names.contains(&k.as_str())).map_or(Ok(()), |k| Err(bad(format!("--{k} does not work here"))))
-    }
-    /// The key that clients of a server must send. It is in a file, since all users of a computer can see arguments.
-    pub fn key(&self) -> Result<Option<String>> {
-        let read = |path: &String| fs::read_to_string(path).map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")));
-        Ok(self.0.get("api-key-file").map(read).transpose()?.map(|key| key.trim_end_matches(['\r', '\n']).to_string()))
-    }
     fn profile(&self) -> Result<Option<By>> {
         self.0.get("profile").map(|p| p.parse().map_err(|()| bad("--profile takes parts or kernels"))).transpose()
     }
@@ -99,32 +78,41 @@ impl Flags {
         let ram = (2 * chat as u64).min(free).max(1 << 30);
         Ok(Limits { ram: self.mib("chats-mib", ram)?, files })
     }
-    pub fn mib(&self, name: &str, or: u64) -> Result<usize> {
-        let limit = match self.0.get(name) {
-            Some(_) => self.get::<u64>(name, 0)?.checked_mul(1 << 20).ok_or_else(|| bad(format!("invalid --{name}")))?,
-            None => or,
-        };
-        Ok(usize::try_from(limit).unwrap_or(usize::MAX))
-    }
 }
 
-fn gpus(f: &Flags) -> Result<Team> {
-    fn list<T: FromStr>(f: &Flags, name: &str) -> Result<Vec<T>> {
-        let of = |s: &str| s.trim().parse().map_err(|_| bad(format!("invalid --{name}")));
-        f.0.get(name).map_or(Ok(vec![]), |v| v.split(',').map(of).collect())
+fn gpus<C: Gpu>(f: &Flags) -> Result<C::Team> {
+    if C::HOST {
+        return C::open(&[], &[]);
     }
-    let (mut gpus, shares) = (list(f, "gpus")?, list(f, "tensor-split")?);
-    if gpus.is_empty() {
-        gpus.push(0);
+    let specs = f.specs()?;
+    if specs.len() == 1 && f.0.contains_key("split") {
+        return Err(bad("--split needs several GPUs in --gpus, such as 0:cuda,1:cuda"));
     }
-    Team::open(&gpus, &shares)
+    C::open_specs(&specs, &f.0.get("split").map_or(Ok(Split::default()), |s| s.parse())?)
+}
+/// The RAM for experts. Other programs keep an eighth of what is free, and on the CPU the dense weights and the texts need some too.
+fn ram<C: Gpu>(f: &Flags) -> Result<usize> {
+    let free = memory::available_ram().unwrap_or(0);
+    f.mib("ram-mib", if C::HOST { free / 2 } else { free - free / 8 })
+}
+/// Says how long it took to open a model, and what is in VRAM.
+fn opened<C: Gpu>(start: Instant, compute: &C, experts: bool) {
+    let what = if C::HOST {
+        ", all of it on the CPU".into()
+    } else if experts {
+        format!(", experts in VRAM (count, bytes) {:?}", compute.resident())
+    } else {
+        format!(", {} MiB in VRAM", compute.taken() >> 20)
+    };
+    eprintln!("opened in {:.1} s{what}", start.elapsed().as_secs_f64());
+    show_gpus(compute);
 }
 /// What each of several GPUs has.
-fn show_gpus(compute: &Cuda) {
-    let used = compute.team().used();
+fn show_gpus<C: Gpu>(compute: &C) {
+    let used = compute.used();
     if used.len() > 1 {
-        let mib = |bytes: Vec<usize>| bytes.iter().map(|b| b >> 20).collect::<Vec<_>>();
-        eprintln!("MiB in use on each GPU: {:?}, for experts {:?}", mib(used), mib(compute.slots()));
+        let mib = |which: usize| used.iter().map(|b| b[which] >> 20).collect::<Vec<_>>();
+        eprintln!("MiB in use on each GPU: {:?}, for experts {:?}", mib(0), mib(1));
     }
 }
 /// A model, and the most tokens that it reads.
@@ -140,14 +128,17 @@ struct Aids {
     helper: Option<(Rc<RefCell<dyn Helper>>, usize)>,
     passages: Option<Rc<Passages>>,
 }
-impl<M: Decoder<Cuda>> Loaded<M> {
+impl<M> Loaded<M> {
     fn new(model: M, context: u32) -> Self {
         Self { model: Rc::new(model), context, aids: Aids::default() }
     }
     fn with(self, aids: &Aids) -> Self {
         Self { aids: aids.clone(), ..self }
     }
-    fn aid(&self, mut text: Text<Cuda, M>) -> Text<Cuda, M> {
+    fn aid<C: Gpu>(&self, mut text: Text<C, M>) -> Text<C, M>
+    where
+        M: Decoder<C>,
+    {
         if let Some((helper, most)) = &self.aids.helper {
             text = text.helped(helper.clone(), *most);
         }
@@ -159,7 +150,7 @@ impl<M: Decoder<Cuda>> Loaded<M> {
 }
 /// The model of `--draft-model` and the text of `--draft-text`. To be opened before the model that they help, which then takes
 /// what is left of the memory.
-fn aids(f: &Flags, team: &Team, tokenizer: &dyn Fn() -> Result<Tokenizer>) -> Result<Aids> {
+fn aids<C: Gpu>(f: &Flags, team: &C::Team, tokenizer: &dyn Fn() -> Result<Tokenizer>) -> Result<Aids> {
     let mut aids = Aids::default();
     if let Some(path) = f.0.get("draft-text") {
         let text = fs::read_to_string(path).map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))?;
@@ -178,16 +169,16 @@ fn aids(f: &Flags, team: &Team, tokenizer: &dyn Fn() -> Result<Tokenizer>) -> Re
     }
     let mut own = Flags(f.0.iter().filter(|(k, _)| ["kv", "ctx", "chunk"].contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect());
     // If it has experts, most of the memory for them still goes to the larger model.
-    own.0.insert("experts-mib".into(), (team.available_bytes()? >> 22).to_string());
+    own.0.insert("experts-mib".into(), (C::free(team)?[0] >> 22).to_string());
     own.0.insert("ram-mib".into(), (memory::available_ram().unwrap_or(0) >> 22).to_string());
-    fn ready<M: Decoder<Cuda> + 'static>(m: Loaded<M>, f: &Flags) -> Result<Rc<RefCell<dyn Helper>>> {
+    fn ready<C: Gpu, M: Decoder<C> + 'static>(m: Loaded<M>, f: &Flags) -> Result<Rc<RefCell<dyn Helper>>> {
         Ok(Rc::new(RefCell::new(text(&m, f, 1)?)))
     }
     eprintln!("draft model {path}:");
     let helper = match kind(path)? {
-        Some(Kind::Lfm3) => ready(open_lfm3(path, team.clone(), &own)?, &own)?,
-        Some(Kind::Nemo) => ready(open_nemochonk(path, team.clone(), &own)?, &own)?,
-        Some(Kind::Qwen4) => ready(open(path, team.clone(), &own)?, &own)?,
+        Some(Kind::Lfm3) => ready(open_lfm3::<C>(path, team.clone(), &own)?, &own)?,
+        Some(Kind::Nemo) => ready(open_nemochonk::<C>(path, team.clone(), &own)?, &own)?,
+        Some(Kind::Qwen4) => ready(open::<C>(path, team.clone(), &own)?, &own)?,
         _ => return Err(bad(format!("{path} cannot be a draft model"))),
     };
     aids.helper = Some((helper, most));
@@ -200,10 +191,6 @@ enum Kind {
     Lfm3,
     /// In a folder that `open_directory` reads.
     Folder,
-}
-/// The name of its kind in the file.
-pub fn architecture(path: &str) -> Result<String> {
-    if path.ends_with(".basalt") { Ok("nemochonk".into()) } else { Ok(shards::architecture(path)?.unwrap_or_default()) }
 }
 /// The model in a file or a folder, if all commands for it are here.
 fn kind(path: &str) -> Result<Option<Kind>> {
@@ -220,69 +207,57 @@ fn kind(path: &str) -> Result<Option<Kind>> {
         _ => Ok(None),
     }
 }
-/// Whether the shared path has it.
-pub fn shared(path: &str) -> Result<bool> {
-    Ok(kind(path)?.is_some())
-}
 fn formats(f: &Flags) -> Result<(kv::Format, kv::Format)> {
     kv::pair(f.0.get("kv").map_or("f16", String::as_str))
 }
-fn open_lfm3(path: &str, team: Team, f: &Flags) -> Result<Loaded<Lfm3<Cuda>>> {
+fn open_lfm3<C: Gpu>(path: &str, team: C::Team, f: &Flags) -> Result<Loaded<Lfm3<C>>> {
     let start = Instant::now();
-    let model = Lfm3::open(path, Cuda::on(team, 0), formats(f)?)?;
-    model.compute.engine().synchronize()?;
-    eprintln!("opened in {:.1} s, {} MiB in VRAM", start.elapsed().as_secs_f64(), model.compute.taken() >> 20);
-    show_gpus(&model.compute);
+    let model = Lfm3::open(path, C::on(team, 0), formats(f)?)?;
+    model.compute.finish()?;
+    opened(start, &model.compute, false);
     let context = model.config.context;
     Ok(Loaded::new(model, context))
 }
-fn open_nemochonk(path: &str, team: Team, f: &Flags) -> Result<Loaded<Nemo<Cuda>>> {
+fn open_nemochonk<C: Gpu>(path: &str, team: C::Team, f: &Flags) -> Result<Loaded<Nemo<C>>> {
     let start = Instant::now();
-    let free = memory::available_ram().unwrap_or(0);
-    let compute = Cuda::on(team, f.mib("experts-mib", u64::MAX)?);
+    let compute = C::on(team, f.mib("experts-mib", u64::MAX)?);
     let head = f.0.get("draft-head").map(Path::new);
-    let model = Nemo::with_head(path, head, compute, f.mib("ram-mib", free - free / 8)?, f.get("drafts", 0usize)? > 0, formats(f)?)?;
-    eprintln!("opened in {:.1} s, experts in VRAM (count, bytes) {:?}", start.elapsed().as_secs_f64(), model.compute.resident());
-    show_gpus(&model.compute);
+    let model = Nemo::with_head(path, head, compute, ram::<C>(f)?, f.get("drafts", 0usize)? > 0, formats(f)?)?;
+    opened(start, &model.compute, true);
     let context = model.config.context;
     Ok(Loaded::new(model, context))
 }
-fn open(path: &str, team: Team, f: &Flags) -> Result<Loaded<Qwen4<Cuda>>> {
+fn open<C: Gpu>(path: &str, team: C::Team, f: &Flags) -> Result<Loaded<Qwen4<C>>> {
     let start = Instant::now();
-    // Other programs keep an eighth of the free RAM.
-    let free = memory::available_ram().unwrap_or(0);
     let options = qwen4::Options {
-        ram: f.mib("ram-mib", free - free / 8)?,
+        ram: ram::<C>(f)?,
         formats: formats(f)?,
         smaller: true,
         head: f.0.get("draft-head").map(Into::into),
     };
-    let compute = Cuda::on(team, f.mib("experts-mib", u64::MAX)?);
+    let compute = C::on(team, f.mib("experts-mib", u64::MAX)?);
     let model = Qwen4::open(path, compute, options)?;
-    eprintln!("opened in {:.1} s, experts in VRAM (count, bytes) {:?}", start.elapsed().as_secs_f64(), model.compute().resident());
-    show_gpus(model.compute());
+    opened(start, model.compute(), true);
     let context = model.config.context;
     Ok(Loaded::new(model, context))
 }
 /// What passes need beside the dense weights and a text.
 const SPARE: usize = 420 << 20;
-fn open_hy41(path: &str, team: Team, f: &Flags) -> Result<Loaded<Resident<Cuda>>> {
+fn open_hy41<C: Gpu>(path: &str, team: C::Team, f: &Flags) -> Result<Loaded<Resident<C>>> {
     let start = Instant::now();
-    let free = memory::available_ram().unwrap_or(0);
-    let compute = Cuda::on(team, f.mib("experts-mib", u64::MAX)?);
-    let model = Resident::open(path, compute, f.mib("ram-mib", free - free / 8)?, formats(f)?)?;
-    eprintln!("opened in {:.1} s, experts in VRAM (count, bytes) {:?}", start.elapsed().as_secs_f64(), model.compute().resident());
-    show_gpus(model.compute());
+    let compute = C::on(team, f.mib("experts-mib", u64::MAX)?);
+    let model = Resident::open(path, compute, ram::<C>(f)?, formats(f)?)?;
+    opened(start, model.compute(), true);
     Ok(Loaded::new(model, hy41::CONTEXT))
 }
-fn text<M: Decoder<Cuda>>(m: &Loaded<M>, f: &Flags, least: usize) -> Result<Text<Cuda, M>> {
+fn text<C: Gpu, M: Decoder<C>>(m: &Loaded<M>, f: &Flags, least: usize) -> Result<Text<C, M>> {
     let context = f.get("ctx", 4096u32)?.max(least as u32).min(m.context);
     let options = text::Options { context, chunk: f.get("chunk", 4096)?, drafts: f.get("drafts", 0)?, copies: f.get("copy", 0)? };
     Ok(m.aid(Text::new(m.model.clone(), options)?))
 }
 /// Texts that share the memory for keys and values: at most half of what experts have in VRAM. Without experts, half of what
 /// is free.
-fn texts<M: Decoder<Cuda>>(m: &Loaded<M>, f: &Flags, least: usize, or: usize) -> Result<Vec<Text<Cuda, M>>> {
+fn texts<C: Gpu, M: Decoder<C>>(m: &Loaded<M>, f: &Flags, least: usize, or: usize) -> Result<Vec<Text<C, M>>> {
     let n = f.get("parallel", or)?;
     if !(1..=64).contains(&n) {
         return Err(bad("--parallel takes 1 to 64"));
@@ -290,7 +265,9 @@ fn texts<M: Decoder<Cuda>>(m: &Loaded<M>, f: &Flags, least: usize, or: usize) ->
     let context = f.get("ctx", 4096u32)?.max(least as u32).min(m.context);
     let options = text::Options { context, chunk: f.get("chunk", 4096)?, drafts: f.get("drafts", 0)?, copies: f.get("copy", 0)? };
     let none = m.model.experts().is_none();
-    let limit = if none { m.model.compute().engine().available_bytes()? as usize } else { m.model.compute().resident().1 } / 2;
+    let free = || m.model.compute().space().map(|s| s[1] as usize);
+    // On the CPU, experts will still fill their RAM, which leaves little of what is free now.
+    let limit = if none { free()? / 2 } else if C::HOST { free()? / 8 } else { m.model.compute().resident().1 / 2 };
     eprintln!("{n} replies at a time, contexts of {context} tokens, up to {} MiB of keys and values", limit.max(m.model.sequence_bytes(context)) >> 20);
     Ok(Text::group(m.model.clone(), options, n, limit)?.into_iter().map(|t| m.aid(t)).collect())
 }
@@ -302,7 +279,7 @@ fn images(f: &Flags) -> Result<Vec<Vec<u8>>> {
 /// More tokens than the projector of NemoChonk makes of any image (3025), and as many as others give to Qwen's.
 const IMAGE: usize = 4096;
 /// `or`: the most tokens of an image, unless `--image-tokens` says so.
-fn viewer<M: Decoder<Cuda>>(m: &Loaded<M>, f: &Flags, or: usize) -> Result<Option<Viewer<Cuda>>> {
+fn viewer<C: Gpu, M: Decoder<C>>(m: &Loaded<M>, f: &Flags, or: usize) -> Result<Option<Viewer<C>>> {
     let most = f.get("image-tokens", or)?;
     match f.0.get("mmproj") {
         Some(path) => Viewer::open(path, &*m.model, most).map(Some),
@@ -310,7 +287,7 @@ fn viewer<M: Decoder<Cuda>>(m: &Loaded<M>, f: &Flags, or: usize) -> Result<Optio
     }
 }
 /// `ids` with all the tokens of its images.
-fn look<M: Decoder<Cuda>>(m: &Loaded<M>, viewer: Option<&Viewer<Cuda>>, ids: &[u32], files: &[Vec<u8>]) -> Result<(Vec<u32>, Vec<Picture>)> {
+fn look<C: Gpu, M: Decoder<C>>(m: &Loaded<M>, viewer: Option<&Viewer<C>>, ids: &[u32], files: &[Vec<u8>]) -> Result<(Vec<u32>, Vec<Picture>)> {
     let (viewer, start) = (viewer.ok_or_else(|| bad("--image needs the projector file of the model: --mmproj FILE"))?, Instant::now());
     let cutter = viewer.cutter();
     let images = files.iter().map(|f| cutter.cut(f)).collect::<Result<Vec<_>>>()?;
@@ -321,7 +298,7 @@ fn look<M: Decoder<Cuda>>(m: &Loaded<M>, viewer: Option<&Viewer<Cuda>>, ids: &[u
 }
 
 /// Writes up to `limit` tokens after `last`, the most likely one each time. The passes that it took.
-fn reply<M: Decoder<Cuda>>(t: &mut Text<Cuda, M>, last: u32, limit: usize, mut each: impl FnMut(u32) -> bool) -> Result<(usize, usize)> {
+fn reply<C: Gpu, M: Decoder<C>>(t: &mut Text<C, M>, last: u32, limit: usize, mut each: impl FnMut(u32) -> bool) -> Result<(usize, usize)> {
     let (mut last, mut count, mut passes) = (last, 0, 0);
     while count < limit {
         let (new, _) = step_best(t, last, |_| false)?;
@@ -339,6 +316,7 @@ fn reply<M: Decoder<Cuda>>(t: &mut Text<Cuda, M>, last: u32, limit: usize, mut e
 
 pub fn run(command: &str, args: &[String]) -> Result<()> {
     let (plain, f) = Flags::split(args)?;
+    let specs = if f.cpu() { vec![] } else { f.specs()? };
     let (Some(&path), rest) = (plain.first(), plain.get(1..).unwrap_or_default()) else {
         return Err(bad(HELP));
     };
@@ -353,7 +331,34 @@ pub fn run(command: &str, args: &[String]) -> Result<()> {
     if f.0.contains_key("draft-text") && f.0.get("copy").is_some_and(|n| n == "0") {
         return Err(bad("--draft-text needs --copy, which says how much is copied at once"));
     }
-    let mut f = f;
+    if f.cpu() {
+        return on::<Cpu>(command, path, rest, kind, f);
+    }
+    let gpus = Registry::discover();
+    let discovered = gpus.devices();
+    if discovered.is_empty() && !f.0.contains_key("gpus") {
+        eprintln!("no GPU was found, so all runs on the CPU");
+        return on::<Cpu>(command, path, rest, kind, f);
+    }
+    if !discovered.is_empty() {
+        eprintln!("discovered {} GPU device(s):", discovered.len());
+        for d in discovered {
+            eprintln!("  {d}");
+        }
+    }
+    match gpus.choose(&specs)? {
+        #[cfg(backend = "cuda")]
+        passivator::gpu::BackendKind::Cuda => on::<passivator::gpu::cuda::compute::Cuda>(command, path, rest, kind, f),
+        #[cfg(backend = "vulkan")]
+        passivator::gpu::BackendKind::Vulkan => on::<passivator::gpu::vulkan::compute::Vulkan>(command, path, rest, kind, f),
+        other => Err(bad(format!("this program was built without {other}"))),
+    }
+}
+fn on<C: Gpu>(command: &str, path: &str, rest: &[&str], kind: Kind, mut f: Flags) -> Result<()> {
+    if !C::TIMED && (f.0.contains_key("profile") || f.0.contains_key("flame")) {
+        return Err(bad(format!("--profile and --flame need a GPU that can time its work, and {} cannot", C::NAME)));
+    }
+    let tokenizer = || Tokenizer::open(path);
     if f.0.contains_key("draft-head") {
         if !matches!(kind, Kind::Nemo | Kind::Qwen4) {
             return Err(bad("models of this kind have no place for a --draft-head. NemoChonk and Qwen 4 do"));
@@ -370,20 +375,20 @@ pub fn run(command: &str, args: &[String]) -> Result<()> {
         }
         f.0.entry("drafts".into()).or_insert_with(|| block.map_or(2, |n| n.min(flash::USUAL)).to_string());
     }
-    let team = gpus(&f)?;
-    let (aids, mut f) = (aids(&f, &team, &tokenizer)?, f);
+    let team = gpus::<C>(&f)?;
+    let (aids, mut f) = (aids::<C>(&f, &team, &tokenizer)?, f);
     if aids.helper.is_some() {
         // The model's own network would only take memory.
         f.0.insert("drafts".into(), "0".into());
     }
     match kind {
-        Kind::Lfm3 => with(command, path, rest, &open_lfm3(path, team, &f)?.with(&aids), &f, &tokenizer),
+        Kind::Lfm3 => with(command, path, rest, &open_lfm3::<C>(path, team, &f)?.with(&aids), &f, &tokenizer),
         Kind::Folder => {
             if Path::new(path).is_file() {
                 let (context, format) = (f.get("ctx", 4096u32)?.min(hy41::CONTEXT), formats(&f)?.0);
-                let left = team.unused()?.saturating_sub(hy41::resident::size(path)? + SPARE);
+                let left = (C::free(&team)?.iter().sum::<u64>() as usize).saturating_sub(hy41::resident::size(path)? + SPARE);
                 if hy41::resident::kept(context, format) <= left {
-                    return with(command, path, rest, &open_hy41(path, team, &f)?.with(&aids), &f, &tokenizer);
+                    return with(command, path, rest, &open_hy41::<C>(path, team, &f)?.with(&aids), &f, &tokenizer);
                 }
                 let most = |format| (1..=hy41::CONTEXT / 1024).take_while(|k| hy41::resident::kept(k * 1024, format) <= left).last().unwrap_or(0) * 1024;
                 eprintln!("Too little free VRAM for the dense weights and a context of {context} tokens, so this runs many times slower than it could.");
@@ -393,31 +398,26 @@ pub fn run(command: &str, args: &[String]) -> Result<()> {
                 }
             }
             let (ram, vram) = if Path::new(path).is_file() {
-                (memory::available_ram().unwrap_or(0) / 4, team.available_bytes()?.saturating_sub(1 << 30))
+                (memory::available_ram().unwrap_or(0) / 4, C::free(&team)?[0].saturating_sub(1 << 30))
             } else {
                 (0, 0)
             };
             let limit = f.mib("experts-mib", vram)?;
-            let (model, context) = open_directory(Path::new(path), Cuda::on(team, limit), f.mib("ram-mib", ram)?, limit, formats(&f)?)?;
+            let (model, context) = open_directory(Path::new(path), C::on(team, limit), f.mib("ram-mib", ram)?, limit, formats(&f)?)?;
             show_gpus(model.compute());
             with(command, path, rest, &Loaded::new(model, context).with(&aids), &f, &tokenizer)
         }
-        Kind::Nemo => with(command, path, rest, &open_nemochonk(path, team, &f)?.with(&aids), &f, &tokenizer),
-        Kind::Qwen4 => with(command, path, rest, &open(path, team, &f)?.with(&aids), &f, &tokenizer),
+        Kind::Nemo => with(command, path, rest, &open_nemochonk::<C>(path, team, &f)?.with(&aids), &f, &tokenizer),
+        Kind::Qwen4 => with(command, path, rest, &open::<C>(path, team, &f)?.with(&aids), &f, &tokenizer),
     }
 }
-fn with<M: Decoder<Cuda>>(command: &str, path: &str, rest: &[&str], m: &Loaded<M>, f: &Flags, tokenizer: &dyn Fn() -> Result<Tokenizer>) -> Result<()> {
+fn with<C: Gpu, M: Decoder<C>>(command: &str, path: &str, rest: &[&str], m: &Loaded<M>, f: &Flags, tokenizer: &dyn Fn() -> Result<Tokenizer>) -> Result<()> {
     let limit = f.get("tokens", 128usize)?;
     let (mut f, quotes) = (Flags(f.0.clone()), f.0.contains_key("draft-text"));
     // A bench repeats its prompt, which would make copies look too good.
     f.0.entry("copy".into()).or_insert_with(|| if command == "bench" && !quotes { "0" } else { "8" }.into());
     let f = &f;
     match (command, rest) {
-        ("text", [n, prompt]) => {
-            let mut f = Flags(f.0.clone());
-            f.0.insert("tokens".into(), n.to_string());
-            with("run", path, &[prompt], m, &f, tokenizer)?;
-        }
         ("run", [prompt]) => {
             let tokenizer = tokenizer()?;
             let files = images(f)?;
@@ -435,8 +435,8 @@ fn with<M: Decoder<Cuda>>(command: &str, path: &str, rest: &[&str], m: &Loaded<M
                 (ids, pictures) = look(m, viewer.as_ref(), &ids, &files)?;
             }
             let (t, mut out) = (text(m, f, ids.len() + limit)?, io::stdout().lock());
-            let (team, timed, mut unused) = (m.model.compute().team(), f.profile()?.is_some(), Frame::new(""));
-            team.timelines(timed)?;
+            let (o, timed, mut unused) = (m.model.compute(), f.profile()?.is_some(), Frame::new(""));
+            o.timelines(timed)?;
             let (n, mut start, mut first, mut count, mut shown) = (ids.len(), Instant::now(), true, 0, Ok(()));
             let greedy = (Sampling::default(), &Filters::default());
             api::reply(t, ids, pictures, limit, greedy, |id| {
@@ -444,7 +444,7 @@ fn with<M: Decoder<Cuda>>(command: &str, path: &str, rest: &[&str], m: &Loaded<M
                     let seconds = start.elapsed().as_secs_f64();
                     eprintln!("{n} tokens read in {seconds:.3} s ({:.1} tok/s)", n as f64 / seconds);
                     if timed {
-                        shown = show(f, ("reading", ""), start, n, team, true, &mut unused);
+                        shown = show(f, ("reading", ""), start, n, o, true, &mut unused);
                     }
                     start = Instant::now();
                 } else {
@@ -459,7 +459,7 @@ fn with<M: Decoder<Cuda>>(command: &str, path: &str, rest: &[&str], m: &Loaded<M
                 eprintln!("{count} tokens after the first in {seconds:.3} s ({:.1} tok/s)", count as f64 / seconds);
             }
             if timed && count > 0 {
-                show(f, ("writing", ""), start, count, team, false, &mut unused)?;
+                show(f, ("writing", ""), start, count, o, false, &mut unused)?;
             }
         }
         ("score", [ids]) => {
@@ -491,16 +491,18 @@ fn with<M: Decoder<Cuda>>(command: &str, path: &str, rest: &[&str], m: &Loaded<M
                 kv: f.0.get("kv").map_or("f16", String::as_str).to_owned(),
                 socket: f.0.get("oecp-socket").map(Into::into),
                 profile: f.profile()?,
+                accelerator: C::NAME,
+                device: m.model.compute().device(),
             };
             // Half of a context at most, so that there is room for the question and the reply.
             let eyes = viewer(m, f, IMAGE.min(f.get("ctx", 4096usize)? / 2))?.map(|v| {
-                let see = |v: Viewer<Cuda>| -> See<Text<Cuda, M>> { Box::new(move |t, areas, images| v.see(t.model(), areas, images)) };
+                let see = |v: Viewer<C>| -> See<Text<C, M>> { Box::new(move |t, areas, images| v.see(t.model(), areas, images)) };
                 (v.cutter().clone(), see(v))
             });
             let texts = texts(m, f, 1, 4)?;
             let shelf = f.shelf(texts.first().map_or(0, Text::most_saved))?;
             eprintln!("up to {} MiB of RAM for chats that leave the VRAM", shelf.ram >> 20);
-            m.model.compute().team().timelines(about.profile.is_some())?;
+            m.model.compute().timelines(about.profile.is_some())?;
             api::serve(texts, tokenizer, chat, rest.get(1).unwrap_or(&"passivator").to_string(), at, eyes, f.key()?, shelf, about)?;
         }
         ("generate", [limit, ids, options @ ..]) if options.is_empty() || options.len() == 2 => {
@@ -528,7 +530,7 @@ fn with<M: Decoder<Cuda>>(command: &str, path: &str, rest: &[&str], m: &Loaded<M
 }
 
 /// Reads the images of `--image` again and again, each time as if they were new.
-fn bench_images<M: Decoder<Cuda>>(m: &Loaded<M>, f: &Flags) -> Result<()> {
+fn bench_images<C: Gpu, M: Decoder<C>>(m: &Loaded<M>, f: &Flags) -> Result<()> {
     let (files, viewer) = (images(f)?, viewer(m, f, IMAGE)?);
     let marks = m.model.chat().images.ok_or_else(|| bad("this model reads no images"))?;
     std::thread::sleep(std::time::Duration::from_secs(f.get("warm", 0)?));
@@ -541,15 +543,15 @@ fn bench_images<M: Decoder<Cuda>>(m: &Loaded<M>, f: &Flags) -> Result<()> {
             let file = [&file[..], &[turn]].concat();
             let ids: Vec<u32> = marks.short().collect();
             let (before, profile) = (o.resident(), f.0.contains_key("profile") || f.0.contains_key("flame"));
-            o.team().timelines(profile)?;
+            o.timelines(profile)?;
             let start = Instant::now();
             let (ids, pictures) = look(m, viewer.as_ref(), &ids, &[file])?;
             let seen = start.elapsed().as_secs_f64();
-            show(f, ("the image", "an image"), start, ids.len(), o.team(), profile, &mut flame)?;
+            show(f, ("the image", "an image"), start, ids.len(), o, profile, &mut flame)?;
             let (during, start) = (o.resident(), Instant::now());
             t.reset();
             t.look(&ids, &pictures)?;
-            o.engine().synchronize()?;
+            o.finish()?;
             println!(
                 "{} tokens: image {:.3} s, text model {:.3} s. Experts in VRAM: {} before, {} after the image, {} after the text",
                 ids.len(), seen, start.elapsed().as_secs_f64(), before.0, during.0, o.resident().0
@@ -575,9 +577,9 @@ fn stack(flame: &mut Frame, what: &str, all: f64, spent: &[Spent]) {
     }
     flame.add(&[what, "before and after the GPU"], Tone::Idle, 0, rest);
 }
-fn show(f: &Flags, (what, place): (&str, &str), start: Instant, tokens: usize, team: &Team, on: bool, flame: &mut Frame) -> Result<()> {
+fn show<C: Gpu>(f: &Flags, (what, place): (&str, &str), start: Instant, tokens: usize, o: &C, on: bool, flame: &mut Frame) -> Result<()> {
     let all = start.elapsed().as_secs_f64();
-    let each = team.timelines(on)?;
+    let each = o.timelines(on)?;
     for (i, spent) in each.iter().enumerate() {
         // Several GPUs work side by side, so each has the whole time.
         let name = |s: &str| if each.len() > 1 { format!("GPU {} of the list, {s}", i + 1) } else { s.to_string() };
@@ -593,7 +595,7 @@ fn show(f: &Flags, (what, place): (&str, &str), start: Instant, tokens: usize, t
 }
 
 /// The speed of several replies in the same passes, for every number of them up to `--parallel`, doubling it.
-fn together<M: Decoder<Cuda>>(m: &Loaded<M>, f: &Flags, ids: &[u32], sizes: &[usize], limit: usize) -> Result<()> {
+fn together<C: Gpu, M: Decoder<C>>(m: &Loaded<M>, f: &Flags, ids: &[u32], sizes: &[usize], limit: usize) -> Result<()> {
     let mut all = texts(m, f, sizes.iter().max().copied().unwrap_or(0) + limit, 1)?;
     let most = all.len();
     for &size in sizes {
@@ -605,7 +607,7 @@ fn together<M: Decoder<Cuda>>(m: &Loaded<M>, f: &Flags, ids: &[u32], sizes: &[us
             let prompts: Vec<Vec<u32>> = (0..n).map(|i| ids.iter().copied().cycle().skip(i * 37).take(size).collect()).collect();
             let o = m.model.compute();
             let start = Instant::now();
-            let pass = |on: &mut [Text<Cuda, M>], ids: &[&[u32]]| -> Result<Vec<u32>> {
+            let pass = |on: &mut [Text<C, M>], ids: &[&[u32]]| -> Result<Vec<u32>> {
                 for (t, ids) in on.iter_mut().zip(ids) {
                     if !t.room(t.toks().len() + ids.len())? {
                         return Err(bad("no room for so many texts"));
@@ -613,7 +615,7 @@ fn together<M: Decoder<Cuda>>(m: &Loaded<M>, f: &Flags, ids: &[u32], sizes: &[us
                 }
                 let mut parts: Vec<_> = on.iter_mut().zip(ids).map(|(text, ids)| Part { text, ids, scores: 1 }).collect();
                 let scores = Text::read_together(&mut parts)?;
-                scores.into_iter().flatten().map(|s| o.engine().sample(&s, Sampling::default())).collect()
+                scores.into_iter().flatten().map(|s| o.best(&s)).collect()
             };
             let mut last = vec![0; n];
             let each = (f.get("chunk", 4096)?.min(o.most()) / n).max(1);
@@ -625,18 +627,18 @@ fn together<M: Decoder<Cuda>>(m: &Loaded<M>, f: &Flags, ids: &[u32], sizes: &[us
             // What the prompt moved comes back first.
             let settle = limit / 4;
             let mut start = Instant::now();
-            o.team().timelines(f.0.contains_key("profile"))?;
+            o.timelines(f.0.contains_key("profile"))?;
             for i in 0..limit {
                 if i == settle {
                     start = Instant::now();
-                    o.team().timelines(f.0.contains_key("profile"))?;
+                    o.timelines(f.0.contains_key("profile"))?;
                 }
                 let parts: Vec<_> = last.iter().map(std::slice::from_ref).collect();
                 last = pass(on, &parts)?;
             }
             let (count, time) = (n * (limit - settle), start.elapsed().as_secs_f64());
             println!("{n} x {size} tokens: read {read:.1} tok/s, write {:.1} tok/s, {:.1} each, VRAM {:?}", count as f64 / time, count as f64 / time / n as f64, o.resident());
-            show(f, ("writing", ""), start, limit - settle, o.team(), false, &mut Frame::new(""))?;
+            show(f, ("writing", ""), start, limit - settle, o, false, &mut Frame::new(""))?;
             if n == most {
                 break;
             }
@@ -646,7 +648,7 @@ fn together<M: Decoder<Cuda>>(m: &Loaded<M>, f: &Flags, ids: &[u32], sizes: &[us
     Ok(())
 }
 
-fn bench<M: Decoder<Cuda>>(m: &Loaded<M>, f: &Flags, tokenizer: impl Fn() -> Result<Tokenizer>, limit: usize) -> Result<()> {
+fn bench<C: Gpu, M: Decoder<C>>(m: &Loaded<M>, f: &Flags, tokenizer: impl Fn() -> Result<Tokenizer>, limit: usize) -> Result<()> {
     let plain = "A river does not hurry, yet it reaches the sea. Along its banks people built mills, bridges and small \
         towns, and each of them kept a record of floods and dry summers. ";
     let prose = match f.0.get("prompt-file") {
@@ -677,17 +679,17 @@ fn bench<M: Decoder<Cuda>>(m: &Loaded<M>, f: &Flags, tokenizer: impl Fn() -> Res
         for _ in 0..f.get("reps", 3usize)? {
             t.reset();
             let profile = f.0.contains_key("profile") || f.0.contains_key("flame");
-            let team = m.model.compute().team();
-            team.timelines(profile)?;
+            let o = m.model.compute();
+            o.timelines(profile)?;
             let before = profile.then(|| m.model.expert_traffic()).flatten();
             let start = Instant::now();
             let first = best(&t.read(&prompt)?);
             reads.push(n as f64 / start.elapsed().as_secs_f64());
-            show(f, ("reading", &format!("reading {n} tokens")), start, n, team, profile, &mut flame)?;
+            show(f, ("reading", &format!("reading {n} tokens")), start, n, o, profile, &mut flame)?;
             let start = Instant::now();
             let (count, passes) = reply(&mut t, first, limit, |_| true)?;
             writes.push(count as f64 / start.elapsed().as_secs_f64());
-            show(f, ("writing", &format!("writing after {n} tokens")), start, count, team, false, &mut flame)?;
+            show(f, ("writing", &format!("writing after {n} tokens")), start, count, o, false, &mut flame)?;
             if let Some((a,b,c,_)) = before && let Some((bytes,hits,misses,direct)) = m.model.expert_traffic() {
                 let mode = if direct { "direct" } else { "buffered" };
                 eprintln!("expert cache: {:.1} MiB read ({mode}), {} matrix hits, {} misses", (bytes-a) as f64 / 1048576., hits-b, misses-c);

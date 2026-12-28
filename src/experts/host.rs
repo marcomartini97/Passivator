@@ -33,9 +33,12 @@ pub struct Matrix {
 
 struct Source {
     len: u64,
-    direct: Option<File>,
-    file: File,
+    /// The file for reads past the page cache, if the system allows them, and the one for others. Each read thread takes its
+    /// own where the system lets only one at a time read through the same.
+    open: Vec<(Option<File>, File)>,
 }
+/// How often each file is open.
+const HANDLES: usize = if cfg!(windows) { THREADS } else { 1 };
 
 /// The LRU of one pool: slot links, most recent at `head`.
 struct Lru {
@@ -168,12 +171,12 @@ pub struct Cache {
 }
 
 impl Cache {
-    fn run(&self) {
+    fn run(&self, thread: usize) {
         // Direct reads need whole pages of memory. Zeroed pages take none until a read touches them.
         let mut pages = vec![0u8; STEP + PAGE];
         let at = pages.as_ptr().addr().next_multiple_of(PAGE) - pages.as_ptr().addr();
         while let Some((c, awaited)) = self.next() {
-            self.fill(c, &mut pages[at..][..STEP]);
+            self.fill(thread, c, &mut pages[at..][..STEP]);
             if awaited {
                 let mut q = self.queue.lock().unwrap();
                 q.awaited -= 1;
@@ -225,20 +228,21 @@ impl Cache {
 
     /// Reads into this thread's `buffer`, then copies to the slot. A part whose read fails is dropped unfinished, which
     /// fails the slot.
-    fn fill(&self, c: Chunk, buffer: &mut [u8]) {
+    fn fill(&self, thread: usize, c: Chunk, buffer: &mut [u8]) {
         let buffer = &mut buffer[..c.part.size()];
         let src = &self.sources[c.src];
         // The file may end inside the last page.
         let want = buffer
             .len()
             .min((src.len - c.off).min(usize::MAX as u64) as usize);
-        let direct = src.direct.as_ref().filter(|_| self.direct.load(Relaxed));
+        let (direct, file) = &src.open[thread % src.open.len()];
+        let direct = direct.as_ref().filter(|_| self.direct.load(Relaxed));
         let mut done = direct.is_some_and(|f| read_all(f, buffer, c.off, want).is_ok());
         if !done {
             if direct.is_some() {
                 self.direct.store(false, Relaxed);
             }
-            done = read_all(&src.file, buffer, c.off, want).is_ok();
+            done = read_all(file, buffer, c.off, want).is_ok();
         }
         if done {
             self.read.fetch_add(want as u64, Relaxed);
@@ -261,7 +265,7 @@ impl Cache {
 
     /// Whether reads bypass the page cache.
     pub fn direct(&self) -> bool {
-        self.direct.load(Relaxed) && self.sources.iter().all(|s| s.direct.is_some())
+        self.direct.load(Relaxed) && self.sources.iter().all(|s| s.open.iter().all(|o| o.0.is_some()))
     }
 
     /// Bytes read, hits and misses so far.
@@ -447,12 +451,8 @@ impl HostCache {
         let sources = files
             .iter()
             .map(|path| {
-                let file = File::open(path)?;
-                Ok(Source {
-                    len: file.metadata()?.len(),
-                    direct: open_direct(path),
-                    file,
-                })
+                let open = (0..HANDLES).map(|_| Ok((open_direct(path), File::open(path)?))).collect::<io::Result<Vec<_>>>()?;
+                Ok(Source { len: open[0].1.metadata()?.len(), open })
             })
             .collect::<io::Result<Vec<_>>>()?;
         let mut classes = BTreeMap::<usize, usize>::new();
@@ -500,7 +500,7 @@ impl HostCache {
             all.threads.push(
                 std::thread::Builder::new()
                     .name(format!("passivator-read-{i}"))
-                    .spawn(move || cache.run())?,
+                    .spawn(move || cache.run(i))?,
             );
         }
         Ok(Some(all))
@@ -548,7 +548,13 @@ fn open_direct(path: &Path) -> Option<File> {
         .open(path)
         .ok()
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn open_direct(path: &Path) -> Option<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_FLAG_NO_BUFFERING. Like Linux, it wants whole pages of the file in whole pages of memory.
+    std::fs::OpenOptions::new().read(true).custom_flags(0x2000_0000).open(path).ok()
+}
+#[cfg(not(any(target_os = "linux", windows)))]
 fn open_direct(_: &Path) -> Option<File> {
     None
 }

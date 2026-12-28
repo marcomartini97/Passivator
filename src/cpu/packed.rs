@@ -6,7 +6,7 @@
 //! scales. Each activation super-block (`BlockQ8K`) is read once and reused
 //! across all 8 rows of a tile (and across all tokens in a `matmul` batch).
 
-use crate::cpu::{planes, smalls, tables};
+use crate::cpu::{plain, tables};
 use crate::cpu::quant::{
     self, BlockQ8K, Q4_K_BYTES, Q5_K_BYTES, Q6_K_BYTES, Q8_0_BYTES, QK_K, WeightKind,
     decode_q4k_q5k_scales, part, read_f16,
@@ -14,7 +14,7 @@ use crate::cpu::quant::{
 use crate::cpu::rows::best;
 #[cfg(target_arch = "x86_64")]
 use crate::sys::simd::{load_f32x8, store_f32x8};
-use crate::sys::parallel;
+use crate::sys::{floats::Floats, parallel};
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 use std::collections::HashMap;
@@ -126,7 +126,7 @@ impl PackedMatrix {
             WeightKind::Q4K => size_of::<TileQ4K>(),
             WeightKind::Q5K => size_of::<TileQ5K>(),
             WeightKind::Q6K => size_of::<TileQ6K>(),
-            WeightKind::F32 | WeightKind::Grid(_) | WeightKind::Low(_) => return None,
+            WeightKind::F32 | WeightKind::F16 | WeightKind::BF16 | WeightKind::Grid(_) | WeightKind::Low(_) => return None,
         };
         let total_bytes = total_tiles.checked_mul(tile_size)?;
         if total_bytes > budget_bytes {
@@ -139,7 +139,7 @@ impl PackedMatrix {
             WeightKind::Q4K => PackedTiles::Q4K(pack_q4_k(view.data, rb, n_bands, n_super)),
             WeightKind::Q5K => PackedTiles::Q5K(pack_q5_k(view.data, rb, n_bands, n_super)),
             WeightKind::Q6K => PackedTiles::Q6K(pack_q6_k(view.data, rb, n_bands, n_super)),
-            WeightKind::F32 | WeightKind::Grid(_) | WeightKind::Low(_) => return None,
+            WeightKind::F32 | WeightKind::F16 | WeightKind::BF16 | WeightKind::Grid(_) | WeightKind::Low(_) => return None,
         };
 
         Some(Self {
@@ -303,15 +303,8 @@ impl PackedCache {
     }
 }
 
-/// Parallel unpacked matrix-vector multiply on the threads of `sys::parallel`.
-pub fn matvec(view: MatrixView<'_>, x_q8k: &[BlockQ8K], x_f32: &[f32], out: &mut [f32]) {
-    assert_eq!(x_f32.len(), view.cols, "matvec input width mismatch");
-    assert_eq!(out.len(), view.rows, "matvec output length mismatch");
-
-    matmul(view, &[x_q8k], &[x_f32], &mut [out]);
-}
-
-/// A product whose inputs are ready, for ranges of its rows on any threads.
+/// A product whose inputs are ready, for ranges of its rows on any threads. Matrices of layers and experts from RAM both
+/// use it, for every type but EXL3.
 pub(crate) struct Product<'a> {
     view: MatrixView<'a>,
     codes: Vec<&'a [BlockQ8K]>,
@@ -325,7 +318,7 @@ impl<'a> Product<'a> {
     /// reads floats directly. Those then need no `codes`.
     pub fn new(view: MatrixView<'a>, codes: &[&'a [BlockQ8K]], xs: &[&'a [f32]], floats: bool) -> Self {
         assert!(xs.iter().all(|x| x.len() == view.cols), "matmul input width mismatch");
-        let floats = floats && matches!(view.kind, WeightKind::Grid(_));
+        let floats = matches!(view.kind, WeightKind::Grid(_)) && (floats || !view.kind.coded());
         assert!(floats || codes.len() == xs.len(), "matmul batch mismatch");
         let arranged = match view.kind {
             WeightKind::Grid(kind) if !floats => tables::arrange(kind, codes),
@@ -333,26 +326,42 @@ impl<'a> Product<'a> {
         };
         Self { view, codes: codes.to_vec(), xs: xs.to_vec(), floats, arranged }
     }
+    pub fn size(&self) -> Size {
+        (self.xs.len(), self.view.rows, self.view.cols)
+    }
     /// `outs[x]` becomes `rows` of the product with input `x`. On the caller's thread only.
     pub fn rows(&self, rows: std::ops::Range<usize>, outs: &mut [&mut [f32]]) {
         assert!(outs.len() == self.xs.len() && outs.iter().all(|o| o.len() == rows.len()), "matmul output mismatch");
         let (rb, kind) = (self.view.row_bytes(), self.view.kind);
         let data = &self.view.data[rows.start * rb..rows.end * rb];
-        if (self.floats || matches!(kind, WeightKind::Low(_))) && (planes::rows(kind, data, &self.xs, outs) || smalls::rows(kind, data, &self.xs, outs)) {
+        if plain::rows(kind, data, &self.xs, outs) {
+            return;
+        }
+        if self.floats || matches!(kind, WeightKind::Low(_)) {
+            if outs.len() >= ONCE || !super::decode::rows(kind, data, &self.xs, outs) {
+                decoded_rows(kind, data, rb, &self.xs, outs);
+            }
             return;
         }
         if let Some(xs) = &self.arranged {
             return tables::rows(xs, data, outs);
         }
         match kind {
-            WeightKind::Grid(kind) if self.floats => grid_rows(kind, data, rb, &self.xs, outs),
             WeightKind::Grid(kind) => {
                 for (i, row) in data.chunks_exact(rb).enumerate() {
                     quant::dots_grid(kind, row, &self.codes, |x, v| outs[x][i] = v);
                 }
             }
             _ => {
-                for (i, row) in data.chunks_exact(rb).enumerate() {
+                // Eight rows in tiles are faster than one at a time where there are enough inputs to pay for the packing.
+                let tiled = if outs.len() >= TILED && self.view.cols.is_multiple_of(QK_K) { rows.len() / 8 * 8 } else { 0 };
+                for (i, data) in data[..tiled * rb].chunks_exact(8 * rb).enumerate() {
+                    let view = MatrixView::new(kind, 8, self.view.cols, data).expect("rows of a matrix");
+                    let tiles = PackedMatrix::pack(view, usize::MAX).expect("a type with tiles");
+                    let mut outs: Vec<&mut [f32]> = outs.iter_mut().map(|o| &mut o[8 * i..][..8]).collect();
+                    tiles.eval_bands(0..1, &self.codes, &mut outs);
+                }
+                for (i, row) in data.chunks_exact(rb).enumerate().skip(tiled) {
                     for ((out, codes), x) in outs.iter_mut().zip(&self.codes).zip(&self.xs) {
                         out[i] = quant::dot_row_q8_k(kind, row, codes, x);
                     }
@@ -360,44 +369,66 @@ impl<'a> Product<'a> {
             }
         }
     }
-    /// All rows, on the threads of `sys::parallel`.
-    pub fn all(&self, outs: &mut [&mut [f32]]) {
-        assert!(outs.iter().all(|o| o.len() == self.view.rows), "matmul output length mismatch");
-        for_row_ranges(self.view.rows, 1, 32, outs, |rows, outs| self.rows(rows, outs));
-    }
 }
 
-fn grid_rows(kind: crate::quant::iq::Kind, data: &[u8], rb: usize, xs: &[&[f32]], outs: &mut [&mut [f32]]) {
-    use crate::quant::iq;
-    let mut codes = iq::Codes::default();
-    let mut w = [0.; QK_K];
-    for (i, row) in data.chunks_exact(rb).enumerate() {
-        for out in &mut *outs { out[i] = 0.; }
-        for (j, block) in row.chunks_exact(kind.bytes()).enumerate() {
-            iq::read(kind, block, &mut codes);
-            for (g, dst) in w.as_chunks_mut::<16>().0.iter_mut().enumerate() {
-                let scale = codes.unit * f32::from(codes.scales[g]);
-                for (v, &q) in dst.iter_mut().zip(&codes.codes[16 * g..]) {
-                    *v = scale * f32::from(q);
-                }
-            }
-            for (out, x) in outs.iter_mut().zip(xs) {
-                out[i] += super::ops::dot_f32(&w, &x[j * QK_K..][..QK_K]);
-            }
+/// Inputs that pay for packing rows of 256 weights a block, or Q8_0, into tiles.
+const TILED: usize = 4;
+/// From this many inputs on, weights are decoded once for all of them.
+const ONCE: usize = 8;
+/// Rows that are decoded together, some columns at a time. They stay in the nearest cache while the inputs pass.
+const TOGETHER: usize = 8;
+
+/// How many inputs a product has, and the rows and columns of its matrix.
+pub(crate) type Size = (usize, usize, usize);
+
+/// Outputs of these sizes, the inputs of each one after the other. `f(i, rows, outs)` fills rows of output `i` for all its inputs.
+/// The threads share the ranges of all of them.
+pub(crate) fn in_ranges(sizes: &[Size], f: impl Fn(usize, std::ops::Range<usize>, &mut [&mut [f32]]) + Sync) -> Vec<Vec<f32>> {
+    let mut all: Vec<Vec<f32>> = sizes.iter().map(|&(n, rows, _)| vec![0.0; n * rows]).collect();
+    let outs: Vec<_> = all.iter_mut().map(|o| Floats::new(o)).collect();
+    let mut parts = Vec::new();
+    for (i, &(n, rows, cols)) in sizes.iter().enumerate().filter(|(_, s)| s.0 > 0) {
+        // Some microseconds of work each, or more where there are many inputs.
+        let step = ((1 << 17) / (n * cols)).clamp(32, 128).next_multiple_of(8);
+        parts.extend((0..rows).step_by(step).map(|from| (i, from..rows.min(from + step))));
+    }
+    parallel::run_with(parts.len(), Vec::new, |own: &mut Vec<f32>, part| {
+        let (i, range) = parts[part].clone();
+        let (n, rows, _) = sizes[i];
+        own.clear();
+        own.resize(n * range.len(), 0.0);
+        f(i, range.clone(), &mut own.chunks_exact_mut(range.len()).collect::<Vec<_>>());
+        for (t, own) in own.chunks_exact(range.len()).enumerate() {
+            outs[i].put(t * rows + range.start, own);
         }
-    }
+    });
+    all
+}
+/// All rows of some products.
+pub(crate) fn products(all: &[Product]) -> Vec<Vec<f32>> {
+    in_ranges(&all.iter().map(Product::size).collect::<Vec<_>>(), |i, rows, outs| all[i].rows(rows, outs))
 }
 
-/// Parallel unpacked matrix-matrix multiply on the threads of `sys::parallel`.
-pub fn matmul(
-    view: MatrixView<'_>,
-    xs_q8k: &[&[BlockQ8K]],
-    xs_f32: &[&[f32]],
-    outs: &mut [&mut [f32]],
-) {
-    assert_eq!(xs_f32.len(), outs.len(), "matmul f32 batch mismatch");
-    if !outs.is_empty() {
-        Product::new(view, xs_q8k, xs_f32, false).all(outs);
+/// Rows of a type that is decoded to floats, which one kernel multiplies for all of them.
+fn decoded_rows(kind: WeightKind, data: &[u8], rb: usize, xs: &[&[f32]], outs: &mut [&mut [f32]]) {
+    let Some(cols) = xs.first().map(|x| x.len()) else { return };
+    let (weights, bytes) = (kind.block_elems(), kind.block_bytes());
+    /// Registers that lie across two cache lines take twice as long.
+    #[repr(align(64))]
+    struct Decoded([f32; TOGETHER * plain::COLS]);
+    let mut decoded = Decoded([0.0; TOGETHER * plain::COLS]);
+    for (i, data) in data.chunks(TOGETHER * rb).enumerate() {
+        let rows = data.len() / rb;
+        let mut outs: Vec<&mut [f32]> = outs.iter_mut().map(|o| &mut o[i * TOGETHER..][..rows]).collect();
+        outs.iter_mut().for_each(|o| o.fill(0.0));
+        for from in (0..cols).step_by(plain::COLS) {
+            let wide = plain::COLS.min(cols - from);
+            let w = &mut decoded.0[..rows * wide];
+            for (row, w) in data.chunks_exact(rb).zip(w.chunks_exact_mut(wide)) {
+                super::decode::floats(kind, &row[from / weights * bytes..][..wide / weights * bytes], w);
+            }
+            plain::add(w, xs, from, wide, &mut outs);
+        }
     }
 }
 
@@ -758,8 +789,7 @@ mod tests {
         let w = crate::quant::blocks::floats(23, &data).unwrap();
         let view = MatrixView::new(WeightKind::from_gguf(23).unwrap(), 37, 512, &data).unwrap();
         let x: Vec<_> = (0..512).map(|i| (i % 23) as f32 / 31.).collect();
-        let mut y = [0.; 37];
-        Product::new(view, &[], &[&x], true).all(&mut [&mut y]);
+        let y = products(&[Product::new(view, &[], &[&x], true)]).remove(0);
         for (row, value) in w.chunks_exact(512).zip(y) {
             assert!((super::super::ops::dot_f32(row, &x) - value).abs() < 0.0001);
         }
@@ -785,6 +815,7 @@ mod tests {
         for r in 0..rows {
             let row = &mut data[r * rb..(r + 1) * rb];
             match kind {
+                WeightKind::F16 | WeightKind::BF16 => unreachable!("tested with the plain kernels"),
                 WeightKind::Grid(_) | WeightKind::Low(_) => unreachable!("quant::iq tests these"),
                 WeightKind::F32 => {
                     for c in 0..cols {
@@ -874,9 +905,8 @@ mod tests {
             let view = MatrixView::new(kind, rows, cols, &raw).unwrap();
             let packed = PackedMatrix::pack(view, usize::MAX).unwrap();
 
-            let mut out_unpacked = vec![0.0f32; rows];
             let mut out_packed = vec![0.0f32; rows];
-            matvec(view, &q0, &x0, &mut out_unpacked);
+            let out_unpacked = products(&[Product::new(view, &[&q0], &[&x0], false)]).remove(0);
             packed.matvec_q8k(&q0, &mut out_packed);
             for r in 0..rows {
                 assert!(
@@ -887,22 +917,15 @@ mod tests {
                 );
             }
 
-            let mut u0 = vec![0.0f32; rows];
-            let mut u1 = vec![0.0f32; rows];
-            let mut u2 = vec![0.0f32; rows];
-            matmul(
-                view,
-                &[&q0, &q1, &q2],
-                &[&x0, &x1, &x2],
-                &mut [&mut u0, &mut u1, &mut u2],
-            );
+            let all = products(&[Product::new(view, &[&q0, &q1, &q2], &[&x0, &x1, &x2], false)]).remove(0);
+            let u: Vec<&[f32]> = all.chunks(rows).collect();
 
             let mut p0 = vec![0.0f32; rows];
             let mut p1 = vec![0.0f32; rows];
             let mut p2 = vec![0.0f32; rows];
             packed.matmul_q8k(&[&q0, &q1, &q2], &mut [&mut p0, &mut p1, &mut p2]);
 
-            for (u, p) in [(&u0, &p0), (&u1, &p1), (&u2, &p2)] {
+            for (u, p) in [(u[0], &p0), (u[1], &p1), (u[2], &p2)] {
                 for r in 0..rows {
                     assert!(
                         (u[r] - p[r]).abs() < 1e-3,
@@ -950,8 +973,7 @@ mod tests {
         let raw = synth_matrix(WeightKind::F32, rows, cols);
         let view = MatrixView::new(WeightKind::F32, rows, cols, &raw).unwrap();
         let x = synth_vec(3, cols);
-        let mut out = vec![0.0f32; rows];
-        matvec(view, &[], &x, &mut out);
+        let out = products(&[Product::new(view, &[&[]], &[&x], false)]).remove(0);
         for r in 0..rows {
             let expected = quant::dot_f32_bytes(&raw[r * cols * 4..(r + 1) * cols * 4], &x);
             assert!((out[r] - expected).abs() < 1e-4);

@@ -1,7 +1,7 @@
 #![no_std]
 #![feature(f16)]
 #![allow(unsafe_op_in_unsafe_fn)]
-use cuda_device::{float::*, shared::SharedArray, thread, warp};
+use crate::common::device::{float::*, shared::SharedArray, local_id, group_id, barrier, subgroup, Warp, Offset};
 
 mod common;
 #[path = "../../src/quant/grids.rs"]
@@ -28,7 +28,7 @@ unsafe fn small_weight(w: *const u8, i: usize, kind: u32) -> f32 {
         let p = w.add(i / 32 * 36);
         return *(p as *const f32) * e4m3(*p.add(4 + j));
     }
-    if kind >= 132 {
+    {
         let p = w.add(i / 32 * 20);
         let c = (*p.add(4 + j / 2) >> (4 * (j % 2))) & 15;
         let v = match kind {
@@ -41,14 +41,6 @@ unsafe fn small_weight(w: *const u8, i: usize, kind: u32) -> f32 {
         };
         return half(p.add(j / 16 * 2)) * v;
     }
-    let (head, five) = (if kind % 2 == 0 { 2 } else { 4 }, kind >= 6);
-    let p = w.add(i / 32 * (head + if five { 20 } else { 16 }));
-    let mut c = ((*p.add(head + if five { 4 } else { 0 } + j % 16) >> (4 * (j / 16))) & 15) as f32;
-    if five && (*p.add(head + j / 8) >> (j % 8)) & 1 == 1 {
-        c += 16.;
-    }
-    let zero = if kind % 2 == 1 { half(p.add(2)) } else { half(p) * if five { -16. } else { -8. } };
-    half(p) * c + zero
 }
 /// An E4M3 code. As a half float it has the same bits, and an exponent that is eight less.
 #[inline(always)]
@@ -199,9 +191,15 @@ unsafe fn weight(w: *const u8, i: usize, kind: u32) -> f32 {
     if kind == 30 {
         return f32::from_bits((*(w as *const u16).add(i) as u32) << 16);
     }
-    if kind == 8 {
-        let p = w.add(i / 32 * 34);
-        return half(p) * (*p.add(2 + i % 32) as i8 as f32);
+    // SAFETY: for each validated type the scalar decoder addresses only bytes
+    // in the block containing i, and all its half offsets are even.
+    let byte = |Offset(at)| Offset(*w.add(at) as usize);
+    let scale = |Offset(at)| half(w.add(at));
+    if matches!(kind, 2 | 3 | 6..=8) {
+        return blocks::small(kind, Offset(i), byte, scale);
+    }
+    if matches!(kind, 10..=14) {
+        return blocks::k_quant(kind, Offset(i), byte, scale);
     }
     if kind == 20 {
         // SAFETY: each validated IQ4_NL block holds a half and 16 code pairs.
@@ -210,55 +208,13 @@ unsafe fn weight(w: *const u8, i: usize, kind: u32) -> f32 {
         let code = (pair >> (4 * (i / 16 % 2))) & 15;
         return half(p) * grids::FOUR[code as usize] as f32;
     }
-    if matches!(kind, 2..=7 | 42 | 130..=134) {
+    if matches!(kind, 42 | 130..=134) {
         return small_weight(w, i, kind);
     }
     if matches!(kind, 19 | 34 | 35 | 40 | 41 | 43 | 46 | 143) {
         return rare_weight(w, i, kind);
     }
-    let j = i % 256;
-    let lane = j % 32;
-    // SAFETY: the host checks the full packed range before launch. The
-    // offsets below stay inside the 84 or 110 bytes of this 256-value block.
-    if kind == 10 || kind == 11 {
-        let group = j / 16;
-        let at = (j / 128) * 32 + lane;
-        let shift = (j / 32 % 4) * 2;
-        if kind == 10 {
-            let p = w.add(i / 256 * 84);
-            let s = *p.add(group);
-            let q = (*p.add(16 + at) >> shift) & 3;
-            return half(p.add(80)) * (s & 15) as f32 * q as f32 - half(p.add(82)) * (s >> 4) as f32;
-        }
-        let p = w.add(i / 256 * 110);
-        let low = (*p.add(96 + group % 8) >> (4 * (group / 8))) & 15;
-        let high = (*p.add(104 + group % 4) >> (2 * (group / 4))) & 3;
-        let q = (*p.add(32 + at) >> shift) & 3;
-        let sign = if (*p.add(lane) >> (j / 32)) & 1 == 0 { 4. } else { 0. };
-        return half(p.add(108)) * ((low | high << 4) as f32 - 32.) * (q as f32 - sign);
-    }
-    if kind == 14 {
-        // Q6_K stores two groups of 128, each split into four bit planes.
-        let p = w.add(i / 256 * 210);
-        let quarter = j / 32 % 4;
-        let low = (*p.add(j / 128 * 64 + quarter % 2 * 32 + lane) >> (4 * (quarter / 2))) & 15;
-        let high = (*p.add(128 + j / 128 * 32 + lane) >> (2 * quarter)) & 3;
-        let scale = *p.add(192 + j / 16) as i8;
-        return half(p.add(208)) * scale as f32 * ((low + 16 * high) as i32 - 32) as f32;
-    }
-    if kind > 14 {
-        return grid_weight(w, i / 256, j, kind);
-    }
-    let extra = if kind == 13 { 32 } else { 0 };
-    let p = w.add(i / 256 * (144 + extra));
-    let group = j / 32;
-    let mut q = (*p.add(16 + extra + group / 2 * 32 + lane) >> (4 * (group % 2))) & 15;
-    if kind == 13 {
-        q |= ((*p.add(16 + lane) >> group) & 1) << 4;
-    }
-    let scale = half(p) * coefficient(p.add(4), group, 0);
-    let offset = half(p.add(2)) * coefficient(p.add(4), group, 1);
-    scale * q as f32 - offset
+    grid_weight(w, i / 256, i % 256, kind)
 }
 
 #[unsafe(no_mangle)]
@@ -269,8 +225,8 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_matvec(
     width: u32,
     kind: u32,
 ) {
-    let row = thread::blockIdx_x() as usize;
-    let mut i = thread::threadIdx_x() as usize;
+    let row = group_id() as usize;
+    let i = local_id() as usize;
     if kind == 0xffff_ff08 {
         // SAFETY: the host checks width Q8_0 blocks per warp and 32 output
         // values per block. Each lane follows one output across the columns.
@@ -287,15 +243,10 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_matvec(
         *y.add(32 * row + i) = (acc[0] + acc[1]) + (acc[2] + acc[3]);
         return;
     }
-    let mut dot = 0.;
-    while i < width as usize {
-        dot += weight(w, row * width as usize + i, kind) * *x.add(i);
-        i += 32;
-    }
-    let result = sum(dot);
-    if thread::threadIdx_x() == 0 {
-        *y.add(row) = result;
-    }
+    // SAFETY: the dispatch checks a complete row of the encoded matrix, width
+    // input values and one output per workgroup. Only lane zero writes.
+    let n = width as usize;
+    portable::product(Warp, Offset(n), |Offset(i)| weight(w, row * n + i, kind), |Offset(i)| *x.add(i), |v| *y.add(row) = v);
 }
 
 
@@ -303,7 +254,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_matvec(
 /// each one spends nearly all its time on that.
 #[inline(always)]
 unsafe fn share(x: *const f32, n: usize, f: impl Fn(f32) -> f32) -> f32 {
-    let mut i = thread::threadIdx_x() as usize;
+    let mut i = local_id() as usize;
     let mut total = 0.;
     while i + 224 < n {
         let p = x.add(i);
@@ -320,7 +271,7 @@ unsafe fn share(x: *const f32, n: usize, f: impl Fn(f32) -> f32) -> f32 {
 /// A lane's share of `y[i] = f(x[i], a[i], b[i])`, four at a time.
 #[inline(always)]
 unsafe fn each_value(x: *const f32, a: *const f32, b: *const f32, y: *mut f32, n: usize, f: impl Fn(f32, f32, f32) -> f32) {
-    let mut i = thread::threadIdx_x() as usize;
+    let mut i = local_id() as usize;
     while i + 96 < n {
         let at = [i, i + 32, i + 64, i + 96];
         let v = [*x.add(at[0]), *x.add(at[1]), *x.add(at[2]), *x.add(at[3])];
@@ -350,40 +301,21 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_transform(
     rounded: *mut u8,
 ) {
     let width = n as usize;
-    let start = thread::blockIdx_x() as usize * width;
-    let lane = thread::threadIdx_x() as usize;
-    let mut i = lane;
+    // SAFETY: the host checks both input lengths, complete pairs for rotations,
+    // a distinct output and (when requested) full groups of 32 rounded values.
     if op == 2 || op == 3 {
-        let at = thread::blockIdx_x() as usize * 32 + lane;
-        if at < width {
-            let value = *x.add(at);
+        portable::pointwise(Warp, Offset(width), |Offset(at)| {
+            let (value, u) = (*x.add(at), *b.add(at));
             let v = if op == 3 {
-                value + *b.add(at)
+                value + u
             } else {
-                let u = *b.add(at);
-                let (g, u) = if parameter > 0. {
-                    (if value > parameter { parameter } else { value },
-                     if u > parameter { parameter } else if u < -parameter { -parameter } else { u })
-                } else { (value, u) };
-                g / (1. + exp(-g)) * u
+                math::swiglu(value, u, parameter)
             };
             *y.add(at) = v;
             round(v, at, width, rounded);
-        }
-        return;
-    }
-    i = lane;
-    if op == 1 || op == 4 {
-        while i < width / 2 {
-            let at = start + if op == 4 { i } else { 2 * i };
-            let other = at + if op == 4 { width / 2 } else { 1 };
-            let a = *b.add(i) * parameter;
-            let (c, s) = (cos_approx_f32(a), sin_approx_f32(a));
-            let (u, v) = (*x.add(at), *x.add(other));
-            *y.add(at) = c * u - s * v;
-            *y.add(other) = s * u + c * v;
-            i += 32;
-        }
+        });
+    } else if op == 1 || op == 4 {
+        portable::rotate(Warp, Offset(width), op == 4, parameter, |Offset(i)| *x.add(i), |Offset(i)| *b.add(i), |Offset(i), v| *y.add(i) = v);
     }
 }
 
@@ -400,46 +332,13 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_attention(
     kv_heads: u32,
     group: u32,
 ) {
-    let width = n as usize;
-    let lane = thread::threadIdx_x() as usize;
-    let head = thread::blockIdx_x() as usize;
-    let base = head * width;
-    let scale = rsqrt_approx_f32(n as f32);
-    let mut acc = [0f32; 8];
-    let mut peak = f32::NEG_INFINITY;
-    let mut total = 0.;
-    let mut t = 0;
-    while t < tokens as usize {
-        let offset = if kv_heads == 0 {
-            head * tokens as usize + t
-        } else {
-            t * kv_heads as usize + head / group as usize
-        } * width;
-        let mut dot = 0.;
-        let mut i = lane;
-        while i < width {
-            dot += *q.add(base + i) * *k.add(offset + i);
-            i += 32;
-        }
-        let score = sum(dot) * scale;
-        let next = if score > peak { score } else { peak };
-        let old = exp(peak - next);
-        let new = exp(score - next);
-        total = total * old + new;
-        peak = next;
-        i = lane;
-        while i < width {
-            let a = acc.get_unchecked_mut(i / 32);
-            *a = *a * old + new * *v.add(offset + i);
-            i += 32;
-        }
-        t += 1;
-    }
-    let mut i = lane;
-    while i < width {
-        *out.add(base + i) = *acc.get_unchecked(i / 32) / total;
-        i += 32;
-    }
+    // SAFETY: Engine checks the query and output heads, width in 1..=256,
+    // the number of tokens and both backing arrays in the selected layout.
+    let cache = if kv_heads == 0 { None } else { Some((Offset(kv_heads as usize), Offset(group as usize))) };
+    portable::attention(
+        Warp, Offset(n as usize), Offset(tokens as usize), cache, (n as usize + 31) / 32,
+        |Offset(i)| *q.add(i), |Offset(i)| *k.add(i), |Offset(i)| *v.add(i), |Offset(i), x| *out.add(i) = x,
+    );
 }
 
 // Gather one packed embedding. Each warp covers 32 consecutive channels.
@@ -451,22 +350,16 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_embedding(
     width: u32,
     kind: u32,
 ) {
-    let col = thread::blockIdx_x() * 32 + thread::threadIdx_x();
-    if col < width {
-        *out.add(col as usize) =
-            weight(table, token as usize * width as usize + col as usize, kind);
-    }
+    // SAFETY: the chosen token names a complete row of width values.
+    let n = width as usize;
+    portable::pointwise(Warp, Offset(n), |Offset(i)| *out.add(i) = weight(table, token as usize * n + i, kind));
 }
 
 // One deterministic pseudo-random variate per candidate for Gumbel-max.
 #[inline(always)]
 fn noise(seed: u32, i: u32) -> f32 {
-    let mut v = i.wrapping_mul(0x9e3779b1) ^ seed.wrapping_mul(0x7f4a7c15);
-    v = (v ^ (v >> 16)).wrapping_mul(0x85ebca77);
-    v = (v ^ (v >> 13)).wrapping_mul(0xc2b2ae3d);
-    v ^= v >> 16;
-    let u = ((v >> 9) as f32 + 0.5) / 8388608.;
-    -lg2_approx_f32(-lg2_approx_f32(u) * core::f32::consts::LN_2) * core::f32::consts::LN_2
+    let bits = math::noise_bits(Offset(seed), Offset(i), |n| Offset(n));
+    math::gumbel(bits.0 as f32)
 }
 
 // Reduce stripes of vocabulary scores, then reduce the (score,id) pairs.
@@ -480,48 +373,14 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_select(
     temperature: f32,
     seed: u32,
 ) {
-    let lane = thread::threadIdx_x();
-    let block = thread::blockIdx_x();
-    let mut i = block * 32 + lane;
-    let mut best = f32::NEG_INFINITY;
-    let mut id = f32::INFINITY;
-    while i < count {
-        let (score, candidate) = if stripes == 0 {
-            (
-                *input.add((2 * i) as usize),
-                *input.add((2 * i + 1) as usize),
-            )
-        } else {
-            let mut s = *input.add(i as usize);
-            if temperature > 0. {
-                s += temperature * noise(seed, i);
-            }
-            (s, i as f32)
-        };
-        if score > best || (score == best && candidate < id) {
-            best = score;
-            id = candidate;
-        }
-        i += if stripes == 0 { 32 } else { 32 * stripes };
-    }
-    let mut delta = 16;
-    while delta > 0 {
-        let score = warp::shuffle_down_f32_sync(u32::MAX, best, delta);
-        let candidate = warp::shuffle_down_f32_sync(u32::MAX, id, delta);
-        if score > best || (score == best && candidate < id) {
-            best = score;
-            id = candidate;
-        }
-        delta /= 2;
-    }
-    if lane == 0 {
-        if stripes == 0 {
-            *out = if best > f32::NEG_INFINITY { id } else { -1. };
-        } else {
-            *out.add(2 * block as usize) = best;
-            *out.add(2 * block as usize + 1) = id;
-        }
-    }
+    // SAFETY: the first pass has count scores and one pair per stripe. The
+    // last pass has count pairs and one output ID, all on the same queue.
+    let groups = if stripes == 0 { None } else { Some(Offset(stripes as usize)) };
+    let random = if temperature > 0. { Some(temperature) } else { None };
+    selection::select(
+        Warp, Offset(count as usize), groups, random,
+        |Offset(i)| *input.add(i), |Offset(i)| noise(seed, i as u32), |Offset(i), v| *out.add(i) = v,
+    );
 }
 
 // One warp ranks router logits, breaking equal scores by ascending expert ID.
@@ -533,62 +392,12 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_route(
     count: u32,
     used: u32,
 ) {
-    let lane = thread::threadIdx_x();
-    let mut previous = f32::INFINITY;
-    let mut previous_id = -1.;
-    let mut rank = 0;
-    let mut peak = 0.;
-    let mut total = 0.;
-    while rank < used {
-        let mut best = f32::NEG_INFINITY;
-        let mut id = count as f32;
-        let mut i = lane;
-        while i < count {
-            let value = *scores.add(i as usize);
-            let candidate = i as f32;
-            if (value < previous || (value == previous && candidate > previous_id))
-                && (value > best || (value == best && candidate < id))
-            {
-                best = value;
-                id = candidate;
-            }
-            i += 32;
-        }
-        let mut delta = 16;
-        while delta > 0 {
-            let s = warp::shuffle_down_f32_sync(u32::MAX, best, delta);
-            let j = warp::shuffle_down_f32_sync(u32::MAX, id, delta);
-            if s > best || (s == best && j < id) {
-                best = s;
-                id = j;
-            }
-            delta >>= 1;
-        }
-        previous = warp::shuffle_f32_sync(u32::MAX, best, 0);
-        previous_id = warp::shuffle_f32_sync(u32::MAX, id, 0);
-        if rank == 0 {
-            peak = previous;
-        }
-        let p = exp(previous - peak);
-        total += p;
-        if lane == 0 {
-            // Keep even non-finite inputs from producing out-of-range addresses.
-            *plan.add(2 * rank as usize) = if previous_id < count as f32 {
-                previous_id
-            } else {
-                0.
-            };
-            *plan.add(2 * rank as usize + 1) = p;
-        }
-        rank += 1;
-    }
-    if lane == 0 {
-        let mut j = 0;
-        while j < used {
-            *plan.add(2 * j as usize + 1) /= total;
-            j += 1;
-        }
-    }
+    // SAFETY: one warp reads count scores and writes used pairs. Only lane
+    // zero reads back the weights that it wrote in earlier rounds.
+    selection::route(
+        Warp, Offset(count as usize), Offset(used as usize),
+        |Offset(i)| *scores.add(i), |Offset(i)| *plan.add(i), |Offset(i), v| *plan.add(i) = v,
+    );
 }
 
 // Gate/up consume the same input. Down consumes one hidden row per chosen expert.
@@ -603,21 +412,17 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_expert(
     kind: u32,
     down: u32,
 ) {
-    let block = thread::blockIdx_x() as usize;
+    let block = group_id() as usize;
     let slot = block / rows as usize;
     let expert = *plan.add(2 * slot) as usize;
     let start = (expert * rows as usize + block % rows as usize) * cols as usize;
     let src = if down == 1 { slot * cols as usize } else { 0 };
-    let mut i = thread::threadIdx_x() as usize;
-    let mut dot = 0.;
-    while i < cols as usize {
-        dot += weight(bank, start + i, kind) * *x.add(src + i);
-        i += 32;
-    }
-    let result = sum(dot);
-    if thread::threadIdx_x() == 0 {
-        *y.add(block) = result;
-    }
+    // SAFETY: the plan selects an existing bank row and the host checked both
+    // input layouts and a separate output per workgroup.
+    portable::product(
+        Warp, Offset(cols as usize), |Offset(i)| weight(bank, start + i, kind),
+        |Offset(i)| *x.add(src + i), |v| *y.add(block) = v,
+    );
 }
 #[unsafe(no_mangle)]
 pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_combine(
@@ -627,16 +432,11 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_combine(
     width: u32,
     used: u32,
 ) {
-    let i = (thread::blockIdx_x() * 32 + thread::threadIdx_x()) as usize;
-    if i < width as usize {
-        let mut total = 0.;
-        let mut slot = 0;
-        while slot < used as usize {
-            total += *x.add(slot * width as usize + i) * *plan.add(2 * slot + 1);
-            slot += 1;
-        }
-        *y.add(i) = total;
-    }
+    // SAFETY: the dispatch checked used rows of width values and used pairs.
+    selection::combine(
+        Warp, Offset(width as usize), Offset(used as usize),
+        |Offset(i)| *x.add(i), |Offset(i)| *plan.add(i), |Offset(i), v| *y.add(i) = v,
+    );
 }
 
 // A sequence owns the adjustment table exclusively. The first half contains
@@ -650,7 +450,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_adjust(
     freq: f32,
     presence: f32,
 ) {
-    let i = thread::blockIdx_x() * 32 + thread::threadIdx_x();
+    let i = group_id() * 32 + local_id();
     if i < n {
         let count = state.add((n + i) as usize);
         if i == last {
@@ -678,7 +478,7 @@ fn ordered(x: f32) -> u32 {
 fn prefix(mut count: f32, lane: u32) -> f32 {
     let mut d = 1;
     while d < 32 {
-        let v = warp::shuffle_f32_sync(u32::MAX, count, lane.wrapping_sub(d) & 31);
+        let v = subgroup::shuffle(count, lane.wrapping_sub(d) & 31);
         if lane >= d {
             count += v;
         }
@@ -687,12 +487,46 @@ fn prefix(mut count: f32, lane: u32) -> f32 {
     count
 }
 
+mod nucleus;
+
+impl nucleus::Search for Warp {
+    #[inline(always)]
+    fn lt(self, a: Self::I, b: Self::I) -> bool { a.0 < b.0 }
+    #[inline(always)]
+    fn choose(self, test: bool, yes: Self::I, no: Self::I) -> Self::I { if test { yes } else { no } }
+    #[inline(always)]
+    fn ordered(self, score: f32) -> Self::I { Offset(ordered(score) as usize) }
+    #[inline(always)]
+    fn digit(self, cut: Self::I, value: Self::I, shift: Self::I) -> Self::I {
+        Offset(cut.0 | value.0 << shift.0)
+    }
+    #[inline(always)]
+    fn bits(self, value: f32) -> Self::I { Offset(value.to_bits() as usize) }
+    #[inline(always)]
+    fn from_bits(self, value: Self::I) -> f32 { f32::from_bits(value.0 as u32) }
+    #[inline(always)]
+    fn peak(self, mut value: f32) -> f32 {
+        let mut delta = subgroup::WIDTH / 2;
+        while delta > 0 {
+            let other = subgroup::shuffle_down(value, delta);
+            if other > value { value = other; }
+            delta /= 2;
+        }
+        value
+    }
+    #[inline(always)]
+    fn prefix(self, value: f32) -> (f32, f32) {
+        let through = prefix(value, local_id());
+        (through - value, subgroup::shuffle(through, 31))
+    }
+    #[inline(always)]
+    fn read_or_zero(self, i: Self::I, end: Self::I, read: impl FnOnce() -> f32) -> f32 {
+        if i.0 < end.0 { read() } else { 0. }
+    }
+}
+
 // Find the highest threshold which covers at least p of the mass. A warp scans
-// a contiguous range of IDs, then one warp combines the partial results. The
-// search and all intermediate values stay on the GPU, including tie resolution.
-// SAFETY: Op::Nucleus checks n <= 2^24, launches one warp per group or one
-// reduction warp, and supplies four header words and four planes of groups
-// words. Each pass reads only results of earlier launches on the same stream.
+// a contiguous range of IDs, then one warp combines the partial results.
 #[unsafe(no_mangle)]
 pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_nucleus(
     scores: *mut f32,
@@ -704,118 +538,17 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_nucleus(
     shift: u32,
     reduce: u32,
 ) {
-    let (lane, block) = (thread::threadIdx_x(), thread::blockIdx_x());
-    let partial = work.add(4);
-    let span = n.div_ceil(groups * 32) * 32;
-    let (start, end) = (block * span, ((block + 1) * span).min(n));
-    // The highest logit fixes a common scale for all the sums.
-    if shift == 32 {
-        let (src, mut i, len) = if reduce == 0 { (scores, start + lane, end) } else { (partial, lane, groups) };
-        let mut peak = f32::NEG_INFINITY;
-        while i < len {
-            let v = *src.add(i as usize);
-            if v > peak {
-                peak = v;
-            }
-            i += 32;
-        }
-        let mut d = 16;
-        while d > 0 {
-            let v = warp::shuffle_down_f32_sync(u32::MAX, peak, d);
-            if v > peak {
-                peak = v;
-            }
-            d >>= 1;
-        }
-        if lane == 0 {
-            if reduce == 0 {
-                *partial.add(block as usize) = peak;
-            } else {
-                *work = peak;
-                *work.add(2) = 0.;
-            }
-        }
-        return;
-    }
-    let cut = (*work.add(2)).to_bits();
-    if shift == 34 {
-        // Count only ties that precede this token, first across earlier
-        // groups, then across full warps and finally within this warp.
-        let mut before = *partial.add((3 * groups + block) as usize);
-        let take = *work.add(3);
-        let mut base = start;
-        while base < end {
-            let j = base + lane;
-            let key = if j < end { ordered(*scores.add(j as usize)) } else { 0 };
-            let same = if key == cut { 1. } else { 0. };
-            let through = prefix(same, lane);
-            if j < end && (key < cut || (key == cut && before + through - same >= take)) {
-                *scores.add(j as usize) = f32::NEG_INFINITY;
-            }
-            before += warp::shuffle_f32_sync(u32::MAX, through, 31);
-            base += 32;
-        }
-        return;
-    }
-    let mut masses = [0f32; 4];
-    if reduce == 0 {
-        let peak = *work;
-        let mut i = start + lane;
-        while i < end {
-            let s = *scores.add(i as usize);
-            let key = ordered(s);
-            let mass = if s == peak { 1. } else { exp((s - peak) / temperature) };
-            if shift == 33 {
-                masses[0] += if key > cut { mass } else { 0. };
-                masses[1] += if key == cut { mass } else { 0. };
-                masses[2] += if key == cut { 1. } else { 0. };
-            } else {
-                // Three nested thresholds select two bits in one pass.
-                unrolled!(j < 4, {
-                    if key >= (cut | (j as u32) << shift) {
-                        masses[j] += mass;
-                    }
-                });
-            }
-            i += 32;
-        }
-        unrolled!(j < 4, {
-            let total = sum(masses[j]);
-            if lane == 0 {
-                *partial.add(j * groups as usize + block as usize) = total;
-            }
-        });
-        return;
-    }
-    let mut i = lane;
-    while i < groups {
-        unrolled!(j < 4, { masses[j] += *partial.add(j * groups as usize + i as usize); });
-        i += 32;
-    }
-    unrolled!(j < 4, { masses[j] = sum(masses[j]); });
-    let target = if shift == 30 { masses[0] * p } else { *work.add(1) };
-    if shift == 33 {
-        // Keep enough equal values to complete the nucleus, lowest IDs first.
-        if lane == 0 {
-            let weight = masses[1] / masses[2];
-            *work.add(3) = ((target - masses[0]) / weight).max(1.);
-        }
-        let (mut base, mut before) = (0, 0.);
-        while base < groups {
-            let j = base + lane;
-            let count = if j < groups { *partial.add((2 * groups + j) as usize) } else { 0. };
-            let through = prefix(count, lane);
-            if j < groups {
-                *partial.add((3 * groups + j) as usize) = before + through - count;
-            }
-            before += warp::shuffle_f32_sync(u32::MAX, through, 31);
-            base += 32;
-        }
-    } else if lane == 0 {
-        let digit = if masses[3] >= target { 3 } else if masses[2] >= target { 2 } else if masses[1] >= target { 1 } else { 0 };
-        *work.add(1) = target;
-        *work.add(2) = f32::from_bits(cut | digit << shift);
-    }
+    // SAFETY: the dispatch checks n <= 2^24, launches one warp per group or
+    // one reduction warp, and supplies four header words and four planes of
+    // groups words. Each pass reads earlier results on the same stream.
+    let pass = nucleus::Pass {
+        phase: nucleus::Phase::at(shift), reduce: reduce != 0, count: Offset(n as usize),
+        groups: Offset(groups as usize), shift: Offset(shift as usize), temperature, p,
+    };
+    nucleus::run(
+        Warp, pass, |Offset(i)| *scores.add(i), |Offset(i), v| *scores.add(i) = v,
+        |Offset(i)| *work.add(i), |Offset(i), v| *work.add(i) = v,
+    );
 }
 
 // ---- Rows ----------------------------------------------------------------
@@ -830,18 +563,14 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_matmul(
     rows: u32,
     kind: u32,
 ) {
-    let block = thread::blockIdx_x() as usize;
+    let block = group_id() as usize;
     let (t, row) = (block / rows as usize, block % rows as usize);
-    let mut i = thread::threadIdx_x() as usize;
-    let mut dot = 0.;
-    while i < cols as usize {
-        dot += weight(w, row * cols as usize + i, kind) * *x.add(t * cols as usize + i);
-        i += 32;
-    }
-    let result = sum(dot);
-    if thread::threadIdx_x() == 0 {
-        *y.add(block) = result;
-    }
+    // SAFETY: each workgroup has one complete row in both inputs and its own output.
+    let n = cols as usize;
+    portable::product(
+        Warp, Offset(n), |Offset(i)| weight(w, row * n + i, kind),
+        |Offset(i)| *x.add(t * n + i), |v| *y.add(block) = v,
+    );
 }
 
 /// out[row] = the weighted sum of `used` input rows, by (index, weight) pairs. Index u32::MAX is no row.
@@ -855,8 +584,8 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_gather(
     used: u32,
 ) {
     let bands = width.div_ceil(32);
-    let block = thread::blockIdx_x();
-    let (row, i) = (block / bands, block % bands * 32 + thread::threadIdx_x());
+    let block = group_id();
+    let (row, i) = (block / bands, block % bands * 32 + local_id());
     if i >= width {
         return;
     }
@@ -885,11 +614,12 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_layer_norm(
     eps: f32,
 ) {
     let n = width as usize;
-    let start = thread::blockIdx_x() as usize * n;
+    let start = group_id() as usize * n;
     let (x, out) = (x.add(start), out.add(start));
     let mean = sum(share(x, n, |v| v)) / width as f32;
-    let scale = rsqrt_approx_f32(sum(share(x, n, |v| (v - mean) * (v - mean))) / width as f32 + eps);
-    each_value(x, gain, bias, out, n, |v, gain, bias| (v - mean) * scale * gain + bias);
+    let squares = sum(share(x, n, |v| (v - mean) * (v - mean)));
+    let scale = math::rms_scale(squares, width as f32, eps);
+    each_value(x, gain, bias, out, n, |v, gain, bias| math::layer_norm(v, mean, scale, gain, bias));
 }
 
 static mut WARPS: SharedArray<f32, 8> = SharedArray::UNINIT;
@@ -899,7 +629,7 @@ static mut WARPS: SharedArray<f32, 8> = SharedArray::UNINIT;
 pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_row_norm(
     x: *const f32, gain: *const f32, out: *mut f32, rounded: *mut u8, width: u32, rows: u32, eps: f32,
 ) {
-    let (n, row, id) = (width as usize, thread::blockIdx_x() as usize, thread::threadIdx_x() as usize);
+    let (n, row, id) = (width as usize, group_id() as usize, local_id() as usize);
     let (x, sums) = (x.add(row * n), (*(&raw mut WARPS)).as_mut_ptr());
     let mut total = 0.;
     let mut i = id;
@@ -914,10 +644,10 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_row_norm(
     if id % 32 == 0 {
         *sums.add(id / 32) = total;
     }
-    thread::sync_threads();
+    barrier();
     total = 0.;
     unrolled!(w < 8, { total += *sums.add(w); });
-    let factor = rsqrt_approx_f32(total / width as f32 + eps);
+    let factor = math::rms_scale(total, width as f32, eps);
     i = id;
     while i < n {
         let (mut v, mut g) = ([0f32; 4], [0f32; 4]);
@@ -925,7 +655,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_row_norm(
         unrolled!(j < 4, {
             let at = i + 256 * j;
             if at < n {
-                v[j] *= factor * g[j];
+                v[j] = math::normalize(v[j], factor, g[j]);
                 *out.add(row * n + at) = v[j];
                 round(v[j], row * n + at, rows as usize * n, rounded);
             }
@@ -937,7 +667,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_row_norm(
 /// Capped squared ReLU in place.
 #[unsafe(no_mangle)]
 pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_capped(x: *mut f32, n: u32, cap: f32, rounded: *mut u8) {
-    let i = thread::blockIdx_x() * 32 + thread::threadIdx_x();
+    let i = group_id() * 32 + local_id();
     if i < n {
         let p = x.add(i as usize);
         let v = capped_square(*p, cap);
@@ -957,7 +687,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_streams_read(
     n: u32,
     streams: u32,
 ) {
-    let i = thread::blockIdx_x() * 32 + thread::threadIdx_x();
+    let i = group_id() * 32 + local_id();
     if i < n {
         let mut total = 0.;
         let mut s = 0;
@@ -978,7 +708,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_streams_write(
     n: u32,
     streams: u32,
 ) {
-    let i = thread::blockIdx_x() * 32 + thread::threadIdx_x();
+    let i = group_id() * 32 + local_id();
     if i < n {
         let u = *update.add(i as usize);
         let mut s = 0;
@@ -1010,7 +740,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_convolve(
 ) {
     // The first blocks alone read and write the history. More rows than that are cut into parts of `each`.
     let (tiles, each) = (width.div_ceil(32), ((count - 1) * apart).max(64));
-    let (part, c) = (thread::blockIdx_x() / tiles, thread::blockIdx_x() % tiles * 32 + thread::threadIdx_x());
+    let (part, c) = (group_id() / tiles, group_id() % tiles * 32 + local_id());
     if c >= width {
         return;
     }
@@ -1050,10 +780,10 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_convolve_few(
     s0: u64, s1: u64, s2: u64, s3: u64, s4: u64, s5: u64, s6: u64, s7: u64,
     r0: u64, r1: u64, r2: u64, r3: u64, r4: u64, r5: u64, r6: u64, r7: u64,
 ) {
-    let i = (thread::blockIdx_x() / (total / 32)) as usize;
+    let i = (group_id() / (total / 32)) as usize;
     let (history, at, rows) = run(i, [s0, s1, s2, s3, s4, s5, s6, s7], [r0, r1, r2, r3, r4, r5, r6, r7]);
     let (at, rows) = (at as u32, rows as u32);
-    let channel = thread::blockIdx_x() % (total / 32) * 32 + thread::threadIdx_x();
+    let channel = group_id() % (total / 32) * 32 + local_id();
     let (x, out, width, c) = if channel < first {
         (x0, out0, first, channel)
     } else if channel < first + second {
@@ -1106,7 +836,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_delta_product(
     key_heads: u32,
     late: u32,
 ) {
-    let (h, lane) = (thread::blockIdx_x() as usize, thread::threadIdx_x() as usize);
+    let (h, lane) = (group_id() as usize, local_id() as usize);
     let (nh, dk, dv, ns) = (heads as usize, keys as usize, values as usize, steps as usize);
     let state = state.add(h * dk * dv);
     let nk = key_heads as usize;
@@ -1210,9 +940,9 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_index_scores(
     count: u32,
     ratio: u32,
 ) {
-    let block = thread::blockIdx_x();
+    let block = group_id();
     let (row, key) = (block / count, block % count);
-    let lane = thread::threadIdx_x();
+    let lane = local_id();
     let mut score = 0.;
     if (key + 1) * ratio > start + row + 1 {
         score = f32::NEG_INFINITY;
@@ -1245,11 +975,11 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_index_scores(
 unsafe fn block_sum(x: f32, id: usize) -> f32 {
     let sums = (*(&raw mut WARPS)).as_mut_ptr();
     let x = sum(x);
-    thread::sync_threads();
+    barrier();
     if id % 32 == 0 {
         *sums.add(id / 32) = x;
     }
-    thread::sync_threads();
+    barrier();
     let mut total = 0.;
     unrolled!(w < 8, { total += *sums.add(w); });
     total
@@ -1258,7 +988,7 @@ unsafe fn block_sum(x: f32, id: usize) -> f32 {
 /// Eight warps share a row.
 #[unsafe(no_mangle)]
 pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_index_cut(scores: *const f32, out: *mut u32, tokens: u32, top: u32) {
-    let (row, id, tokens) = (thread::blockIdx_x() as usize, thread::threadIdx_x() as usize, tokens as usize);
+    let (row, id, tokens) = (group_id() as usize, local_id() as usize, tokens as usize);
     let (scores, sums) = (scores.add(row * tokens), (*(&raw mut WARPS)).as_mut_ptr());
     // How many scores are in a range, four loads at a time.
     macro_rules! count {
@@ -1284,7 +1014,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_index_cut(scores:
     let lane = id as u32 % 32;
     let mut apart = 1;
     while apart < 32 {
-        let (l, h) = (warp::shuffle_f32_sync(u32::MAX, low, lane ^ apart), warp::shuffle_f32_sync(u32::MAX, high, lane ^ apart));
+        let (l, h) = (subgroup::shuffle(low, lane ^ apart), subgroup::shuffle(high, lane ^ apart));
         low = if l < low { l } else { low };
         high = if h > high { h } else { high };
         apart *= 2;
@@ -1292,13 +1022,13 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_index_cut(scores:
     if lane == 0 {
         *sums.add(id / 32) = low;
     }
-    thread::sync_threads();
+    barrier();
     unrolled!(w < 8, { let x = *sums.add(w); low = if x < low { x } else { low }; });
-    thread::sync_threads();
+    barrier();
     if lane == 0 {
         *sums.add(id / 32) = high;
     }
-    thread::sync_threads();
+    barrier();
     unrolled!(w < 8, { let x = *sums.add(w); high = if x > high { x } else { high }; });
     let (low, differ) = (ordered(low), ordered(low) ^ ordered(high));
     let (mut cut, mut bits) = (0u32, 32);
@@ -1327,7 +1057,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_index_cut(scores:
                 // The place of the last one taken in these 32: count those before each lane.
                 let (mut before, mut s) = (if same { 1. } else { 0. }, 1);
                 while s < 32 {
-                    let o = warp::shuffle_f32_sync(u32::MAX, before, lane.wrapping_sub(s) & 31);
+                    let o = subgroup::shuffle(before, lane.wrapping_sub(s) & 31);
                     if lane >= s {
                         before += o;
                     }
@@ -1350,10 +1080,10 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_index_cut(scores:
 fn sum_bytes(mut v: u32) -> u32 {
     let mut d = 16;
     while d != 0 {
-        v = v.wrapping_add(warp::shuffle_down_f32_sync(u32::MAX, f32::from_bits(v), d).to_bits());
+        v = v.wrapping_add(subgroup::shuffle_down(f32::from_bits(v), d).to_bits());
         d >>= 1;
     }
-    warp::shuffle_f32_sync(u32::MAX, f32::from_bits(v), 0).to_bits()
+    subgroup::shuffle(f32::from_bits(v), 0).to_bits()
 }
 
 static mut BINS: SharedArray<u32, { 8 * 16 }> = SharedArray::UNINIT;
@@ -1365,11 +1095,11 @@ static mut BINS: SharedArray<u32, { 8 * 16 }> = SharedArray::UNINIT;
 pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_index_tokens(
     groups: *const u32, out: *mut u32, top: u32, ratio: u32, start: u32, apart: u32,
 ) {
-    let row = thread::blockIdx_x();
+    let row = group_id();
     let (size, seen) = ((top + 1) * ratio, start + row + 1);
     let (groups, out) = (groups.add((row * top) as usize), out.add((row * size) as usize));
     let rest = (seen - apart) / ratio * ratio;
-    let mut i = thread::threadIdx_x();
+    let mut i = local_id();
     while i < size {
         let token = if i < top * ratio {
             *groups.add((i / ratio) as usize) * ratio + i % ratio
@@ -1391,7 +1121,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_index_tokens(
 pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_index_list(
     scores: *const f32, out: *mut u32, work: *mut u32, tokens: u32, top: u32, groups: u32, phase: u32, shift: u32,
 ) {
-    let (block, id) = (thread::blockIdx_x() as usize, thread::threadIdx_x() as usize);
+    let (block, id) = (group_id() as usize, local_id() as usize);
     let (tokens, groups) = (tokens as usize, groups as usize);
     let (row, group) = if phase == 1 { (block, 0) } else { (block / groups, block % groups) };
     let (lane, warp) = (id % 32, id / 32);
@@ -1408,13 +1138,13 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_index_list(
         }
         let mut d = 8;
         while d > 0 {
-            n += warp::shuffle_down_f32_sync(u32::MAX, n, d);
+            n += subgroup::shuffle_down(n, d);
             d >>= 1;
         }
         if id % 16 == 0 {
             *bins.add(digit) = n as u32;
         }
-        thread::sync_threads();
+        barrier();
         if id == 0 {
             let (mut cut, mut rank) = if shift == 28 { (0, top) } else { (*state, *state.add(1)) };
             let mut j = 16;
@@ -1456,7 +1186,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_index_list(
                        else if lane % 2 == 0 { b0 } else { b1 };
             *bins.add(warp * 16 + lane) = word >> (lane % 8 / 2 * 8) & 255;
         }
-        thread::sync_threads();
+        barrier();
         if id < 16 {
             let mut n = 0;
             unrolled!(w < 8, { n += *bins.add(w * 16 + id); });
@@ -1511,8 +1241,8 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_index_list(
             let at = before + used as u32 - 1;
             if at < top { *out.add(row * top as usize + at as usize) = i as u32; }
         }
-        before += warp::shuffle_f32_sync(u32::MAX, used, 31) as u32;
-        equal += warp::shuffle_f32_sync(u32::MAX, ties, 31) as u32;
+        before += subgroup::shuffle(used, 31) as u32;
+        equal += subgroup::shuffle(ties, 31) as u32;
         i += 32;
     }
 }
@@ -1559,7 +1289,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_index_filter(
     scores: *const f32, work: *mut u32, found: *mut f32, keys: *mut u32, chosen: *const u32, out: *mut u32,
     tokens: u32, top: u32, room: u32, groups: u32, phase: u32,
 ) {
-    let (block, id) = (thread::blockIdx_x() as usize, thread::threadIdx_x() as usize);
+    let (block, id) = (group_id() as usize, local_id() as usize);
     let (tokens, top, room, groups) = (tokens as usize, top as usize, room as usize, groups as usize);
     let (lane, warp) = (id % 32, id / 32);
     let (row, group) = if phase == 0 || phase == 3 { (block, 0) } else { (block / groups, block % groups) };
@@ -1650,8 +1380,8 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_index_filter(
         let used = prefix(if take { 1. } else { 0. }, lane as u32);
         let place = (before + used) as usize;
         if take && place <= top { *out.add(place - 1) = at as u32; }
-        before += warp::shuffle_f32_sync(u32::MAX, used, 31);
-        left -= warp::shuffle_f32_sync(u32::MAX, ties, 31);
+        before += subgroup::shuffle(used, 31);
+        left -= subgroup::shuffle(ties, 31);
         base += 32;
     }
 }
@@ -1679,7 +1409,7 @@ unsafe fn put_codes(p: *mut u32, own: u32, lane: u32, bits: u32) {
     if bits == 4 {
         let mut v = (own & 15) << (lane % 8 * 4);
         unrolled!(i < 3, {
-            v |= warp::shuffle_down_f32_sync(u32::MAX, f32::from_bits(v), 4 >> i).to_bits();
+            v |= subgroup::shuffle_down(f32::from_bits(v), 4 >> i).to_bits();
         });
         if lane % 8 == 0 { *p.add(lane as usize / 8) = v; }
         return;
@@ -1694,7 +1424,7 @@ unsafe fn put_codes(p: *mut u32, own: u32, lane: u32, bits: u32) {
         }
         let mut d = 16;
         while d != 0 {
-            v |= warp::shuffle_down_f32_sync(u32::MAX, f32::from_bits(v), d).to_bits();
+            v |= subgroup::shuffle_down(f32::from_bits(v), d).to_bits();
             d >>= 1;
         }
         if lane == 0 {
@@ -1776,9 +1506,9 @@ fn columns<const M: usize>(lane: usize, format: u32, word: impl Fn(usize) -> u32
 fn turbo4(word: u32, scale: f32, level: f32, lane: u32) -> [f32; 8] {
     let mut values = [0.; 8];
     unrolled!(i < 8, {
-        let packed = warp::shuffle_f32_sync(u32::MAX, f32::from_bits(word), 4 * i as u32 + lane / 8);
+        let packed = subgroup::shuffle(f32::from_bits(word), 4 * i as u32 + lane / 8);
         let code = packed.to_bits() >> (lane % 8 * 4) & 15;
-        values[i] = scale * warp::shuffle_f32_sync(u32::MAX, level, code);
+        values[i] = scale * subgroup::shuffle(level, code);
     });
     values
 }
@@ -1801,7 +1531,7 @@ unsafe fn spread(v: &mut [f32; 8], n: usize, lane: u32) {
         let mut i = 0;
         while i < n {
             let a = *v.get_unchecked(i);
-            let o = warp::shuffle_f32_sync(u32::MAX, a, lane ^ s);
+            let o = subgroup::shuffle(a, lane ^ s);
             *v.get_unchecked_mut(i) = if lane & s == 0 { a + o } else { o - a };
             i += 1;
         }
@@ -1830,8 +1560,8 @@ unsafe fn spread(v: &mut [f32; 8], n: usize, lane: u32) {
 /// Rows into the basis of turbo rows, or `back`.
 #[unsafe(no_mangle)]
 pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_kv_turn(x: *const f32, out: *mut f32, width: u32, back: u32) {
-    let (lane, n) = (thread::threadIdx_x(), width as usize / 32);
-    let at = thread::blockIdx_x() as usize * width as usize + lane as usize;
+    let (lane, n) = (local_id(), width as usize / 32);
+    let at = group_id() as usize * width as usize + lane as usize;
     let mut v = [0f32; 8];
     let mut i = 0;
     while i < n {
@@ -1856,7 +1586,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_kv_store(
     width: u32,
     format: u32,
 ) {
-    let (lane, block) = (thread::threadIdx_x(), thread::blockIdx_x() as usize);
+    let (lane, block) = (local_id(), group_id() as usize);
     let (n, own, bits) = (width as usize / 32, lane as usize, format >> 8);
     let x = x.add(block * width as usize);
     let out = out.add(block * row_bytes(width as usize, format));
@@ -1881,13 +1611,13 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_kv_store(
             let mut peak = if v < 0. { -v } else { v };
             let mut d = 16;
             while d != 0 {
-                let o = warp::shuffle_down_f32_sync(u32::MAX, peak, d);
+                let o = subgroup::shuffle_down(peak, d);
                 if o > peak {
                     peak = o;
                 }
                 d >>= 1;
             }
-            let step = warp::shuffle_f32_sync(u32::MAX, peak, 0) / top;
+            let step = subgroup::shuffle(peak, 0) / top;
             let p = out.add(i * (4 + 4 * bits as usize));
             // Rounds halves away from zero, as the CPU does.
             let r = if step > 0. { v * (1. / step) } else { 0. };
@@ -1919,7 +1649,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_kv_store(
     let mut product = 0.;
     i = 0;
     let level = *levels.add((lane % (1 << bits)) as usize);
-    let prev = warp::shuffle_f32_sync(u32::MAX, level, lane.wrapping_sub(1) & 31);
+    let prev = subgroup::shuffle(level, lane.wrapping_sub(1) & 31);
     let mid = (prev + level) * 0.5;
     while i < n {
         let a = *v.get_unchecked(i);
@@ -1927,10 +1657,10 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_kv_store(
         // The levels are sorted and all fit in a warp. A tie goes to the lower code.
         let mut step = 1u32 << (bits - 1);
         while step > 0 {
-            if a * inv > warp::shuffle_f32_sync(u32::MAX, mid, c + step) { c += step; }
+            if a * inv > subgroup::shuffle(mid, c + step) { c += step; }
             step >>= 1;
         }
-        product += a * warp::shuffle_f32_sync(u32::MAX, level, c);
+        product += a * subgroup::shuffle(level, c);
         put_codes((out as *mut u32).add(1 + i * bits as usize), c, lane, bits);
         i += 1;
     }
@@ -1952,7 +1682,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_index_pool(
     dims: u32,
     eps: f32,
 ) {
-    let (key, lane, n) = (thread::blockIdx_x() as usize, thread::threadIdx_x() as usize, width as usize);
+    let (key, lane, n) = (group_id() as usize, local_id() as usize, width as usize);
     let x = x.add(key * ratio as usize * n);
     let mean = |i: usize| {
         let mut m = 0.;
@@ -2000,10 +1730,10 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_rotate(
     each: u32,
     dims: u32,
 ) {
-    let (block, n) = (thread::blockIdx_x(), width as usize);
+    let (block, n) = (group_id(), width as usize);
     let angles = angles.add((block / each * dims) as usize);
     let x = x.add(block as usize * n);
-    let mut i = thread::threadIdx_x() as usize;
+    let mut i = local_id() as usize;
     while i < n {
         *out.add(block as usize * n + i) = turned(|i| *x.add(i), i, dims as usize, angles);
         i += 32;
@@ -2036,11 +1766,11 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_attend_rows(
     sparse: u32,
     parts: u32,
 ) {
-    let (block, part) = (thread::blockIdx_x() / parts, thread::blockIdx_x() % parts);
+    let (block, part) = (group_id() / parts, group_id() % parts);
     let row = block / heads;
     let own = (block % heads / (heads / kv_heads)) as usize;
     let n = width as usize;
-    let lane = thread::threadIdx_x() as usize;
+    let lane = local_id() as usize;
     let q = q.add(block as usize * n);
     let scale = rsqrt_approx_f32(width as f32);
     let (k_size, v_size) = (row_bytes(n, k_format), row_bytes(n, v_format));
@@ -2160,7 +1890,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_attend_rows(
         }
         return;
     }
-    let out = out.add(thread::blockIdx_x() as usize * (n + 2));
+    let out = out.add(group_id() as usize * (n + 2));
     while i < n {
         *out.add(2 + i) = *acc.get_unchecked(i / 32);
         i += 32;
@@ -2264,7 +1994,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_attend_few_spans(
     all: *const Own, n: u32, q: *const f32, k_levels: *const f32, v_levels: *const f32, out: *mut f32, width: u32, heads: u32,
     kv_heads: u32, k_format: u32, v_format: u32, ratio: u32, warps: u32, parts: u32,
 ) {
-    let row = thread::blockIdx_x() / parts / heads;
+    let row = group_id() / parts / heads;
     let Own { k, v, scores, cuts, start, count, held, sparse, first, .. } = own(all, n, row);
     // Two keys at a time, as a block of 16 warps has 128 registers a lane.
     few_of::<2>(width, &Few { q, k, v, levels: [k_levels, v_levels], formats: [k_format, v_format], scores, cuts, out, heads, kv_heads, start, count, ratio, held, sparse, warps, parts, first })
@@ -2275,7 +2005,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_attend_shared_spa
     all: *const Own, n: u32, q: *const f32, k_levels: *const f32, v_levels: *const f32, out: *mut f32, width: u32, heads: u32,
     kv_heads: u32, k_format: u32, v_format: u32, ratio: u32, warps: u32, parts: u32,
 ) {
-    let row = thread::blockIdx_x() / parts / (heads / if width == 256 { 4 } else { 8 });
+    let row = group_id() / parts / (heads / if width == 256 { 4 } else { 8 });
     let Own { k, v, scores, cuts, start, count, held, sparse, first, .. } = own(all, n, row);
     shared_of(width, &Few { q, k, v, levels: [k_levels, v_levels], formats: [k_format, v_format], scores, cuts, out, heads, kv_heads, start, count, ratio, held, sparse, warps, parts, first })
 }
@@ -2292,7 +2022,7 @@ fn selected(limit: u32, lane: u32, turn: u32, turns: u32, load: impl Fn(u32) -> 
             from += 32;
         }
         if mask == 0 { return u32::MAX; }
-        let value = warp::shuffle_f32_sync(u32::MAX, f32::from_bits(key), mask.trailing_zeros()).to_bits();
+        let value = subgroup::shuffle(f32::from_bits(key), mask.trailing_zeros()).to_bits();
         mask &= mask - 1;
         value
     }
@@ -2302,7 +2032,7 @@ fn selected(limit: u32, lane: u32, turn: u32, turns: u32, load: impl Fn(u32) -> 
 /// For Turbo4 (3) and the general reader (0) its values are 32 apart.
 #[inline(always)]
 unsafe fn few<const M: usize, const PACKED: u32, const BATCH: usize, const LIST: bool>(x: &Few) {
-    let (block, id) = (thread::blockIdx_x() / x.parts, thread::threadIdx_x());
+    let (block, id) = (group_id() / x.parts, local_id());
     let (lane, warp, warps, n) = (id as usize % 32, id / 32, x.warps, 32 * M);
     let (row, own) = (block / x.heads - x.first, block % x.heads / (x.heads / x.kv_heads));
     let place = |i: usize| if PACKED == 1 || PACKED == 2 { M * lane + i } else { lane + 32 * i };
@@ -2337,7 +2067,7 @@ unsafe fn few<const M: usize, const PACKED: u32, const BATCH: usize, const LIST:
     let (mut acc, mut peak, mut total) = ([0f32; M], f32::NEG_INFINITY, 0.);
     // The warps of all parts take turns.
     let turns = warps * x.parts;
-    let turn = thread::blockIdx_x() % x.parts * warps + warp;
+    let turn = group_id() % x.parts * warps + warp;
     let mut next = selected(seen, lane as u32, turn, turns, |j| {
         (*x.cuts.add((row * x.count + j) as usize)).min(visible - 1)
     });
@@ -2394,7 +2124,7 @@ unsafe fn few<const M: usize, const PACKED: u32, const BATCH: usize, const LIST:
     // All lanes of a warp write the same.
     *shares.add(2 * warp as usize) = peak;
     *shares.add(2 * warp as usize + 1) = total;
-    thread::sync_threads();
+    barrier();
     if (id as usize) < n {
         let (mut peak, mut w) = (f32::NEG_INFINITY, 0);
         while w < warps as usize {
@@ -2417,7 +2147,7 @@ unsafe fn few<const M: usize, const PACKED: u32, const BATCH: usize, const LIST:
         if x.parts == 1 {
             *x.out.add(block as usize * n + id as usize) = value / total;
         } else {
-            let out = x.out.add(thread::blockIdx_x() as usize * (n + 2));
+            let out = x.out.add(group_id() as usize * (n + 2));
             *out.add(2 + id as usize) = value;
             if id == 0 {
                 *out = peak;
@@ -2452,8 +2182,8 @@ unsafe fn shared_of(width: u32, x: &Few) {
 /// `H` heads a block and `D` values a lane.
 #[inline(always)]
 unsafe fn shared<const H: usize, const D: usize>(x: &Few) {
-    let (id, n, parts) = (thread::threadIdx_x() as usize, 32 / H * D, x.parts);
-    let (block, part) = (thread::blockIdx_x() / parts, thread::blockIdx_x() % parts);
+    let (id, n, parts) = (local_id() as usize, 32 / H * D, x.parts);
+    let (block, part) = (group_id() / parts, group_id() % parts);
     let groups = x.heads / H as u32;
     // `on` counts the rows of the pass, `row` those of the sequence.
     let (on, first) = (block / groups, block % groups * H as u32);
@@ -2526,10 +2256,10 @@ unsafe fn shared<const H: usize, const D: usize>(x: &Few) {
             } });
             unrolled!(i < 2, {
                 let mut dot = dots[i];
-                dot += warp::shuffle_f32_sync(u32::MAX, dot, lane as u32 ^ 1);
-                dot += warp::shuffle_f32_sync(u32::MAX, dot, lane as u32 ^ 2);
+                dot += subgroup::shuffle(dot, lane as u32 ^ 1);
+                dot += subgroup::shuffle(dot, lane as u32 ^ 2);
                 if H == 4 {
-                    dot += warp::shuffle_f32_sync(u32::MAX, dot, lane as u32 ^ 4);
+                    dot += subgroup::shuffle(dot, lane as u32 ^ 4);
                 }
                 dots[i] = dot * scale;
             });
@@ -2554,7 +2284,7 @@ unsafe fn shared<const H: usize, const D: usize>(x: &Few) {
         *mine.add(1) = total;
     }
     each!(I < 32, { if I < D { *mine.add(2 + spot(I)) = acc[I % D]; } });
-    thread::sync_threads();
+    barrier();
     let mut i = id;
     while i < H * n {
         let (head, i_in) = (i / n, i % n);
@@ -2589,8 +2319,8 @@ unsafe fn shared<const H: usize, const D: usize>(x: &Few) {
 pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_attend_join(
     x: *const f32, ends: *const f32, out: *mut f32, width: u32, parts: u32, row: u32, part: u32, row_ends: u32, part_ends: u32,
 ) {
-    let (block, n, parts) = (thread::blockIdx_x() as usize, width as usize, parts as usize);
-    let lane = thread::threadIdx_x() as usize;
+    let (block, n, parts) = (group_id() as usize, width as usize, parts as usize);
+    let lane = local_id() as usize;
     let (part, part_ends) = (part as usize, part_ends as usize);
     let (x, ends) = (x.add(block * row as usize), ends.add(block * row_ends as usize));
     let mut peak = f32::NEG_INFINITY;
@@ -2602,7 +2332,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_attend_join(
     }
     let mut apart = 1;
     while apart < 32 {
-        let v = warp::shuffle_f32_sync(u32::MAX, peak, lane as u32 ^ apart);
+        let v = subgroup::shuffle(peak, lane as u32 ^ apart);
         peak = if v > peak { v } else { peak };
         apart *= 2;
     }
@@ -2648,11 +2378,11 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_kv_sheets(
     kv_heads: u32,
     own: u32,
 ) {
-    let (t, n, cols) = (thread::blockIdx_x() as usize, width as usize, cols as usize);
+    let (t, n, cols) = (group_id() as usize, width as usize, cols as usize);
     let scale = rsqrt_approx_f32(width as f32);
     let at = t * kv_heads as usize + own as usize;
     let (k, v) = (k.add(at * row_bytes(n, k_format)), v.add(at * row_bytes(n, v_format)));
-    let mut i = thread::threadIdx_x() as usize;
+    let mut i = local_id() as usize;
     while i < n {
         let (mut key, mut value) = (0., 0.);
         if t < tokens as usize {
@@ -2684,9 +2414,9 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_attend_weights(
     skip: u32,
     ends: *mut f32,
 ) {
-    let block = thread::blockIdx_x();
+    let block = group_id();
     let row = first + block / heads;
-    let (s, lane) = (s.add(block as usize * cols as usize), thread::threadIdx_x());
+    let (s, lane) = (s.add(block as usize * cols as usize), local_id());
     let whole = start + row + 1;
     // Columns that the row sees. None if all of them come after its token.
     let seen = if whole > skip { whole - skip } else { 0 };
@@ -2718,7 +2448,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_attend_weights(
     }
     let mut stride = 1;
     while stride < 32 {
-        let other = warp::shuffle_f32_sync(u32::MAX, peak, lane ^ stride);
+        let other = subgroup::shuffle(peak, lane ^ stride);
         peak = if other > peak { other } else { peak };
         stride *= 2;
     }
@@ -2760,11 +2490,11 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_streams_norm(
     eps: f32,
     rounded: *mut u8,
 ) {
-    let (block, n) = (thread::blockIdx_x(), width as usize);
+    let (block, n) = (group_id(), width as usize);
     let (row, s) = (block / streams, block % streams);
     let x = x.add((s * rows + row) as usize * n);
     let (gain, out, first, all) = (gain.add(s as usize * n), out.add(block as usize * n), block as usize * n, (streams * rows) as usize * n);
-    let id = thread::threadIdx_x() as usize;
+    let id = local_id() as usize;
     // Up to 2048 values stay in registers, eight a lane.
     let mut v = [0.; 8];
     let (mut squares, mut i) = (0., id);
@@ -2800,8 +2530,8 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_streams_rows(
     mode: u32,
 ) {
     let bands = width.div_ceil(32);
-    let block = thread::blockIdx_x();
-    let i = block % bands * 32 + thread::threadIdx_x();
+    let block = group_id();
+    let i = block % bands * 32 + local_id();
     if i >= width {
         return;
     }
@@ -2828,8 +2558,8 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_gated_mean(
     rounded: *mut u8,
 ) {
     let bands = width.div_ceil(32);
-    let block = thread::blockIdx_x();
-    let i = block % bands * 32 + thread::threadIdx_x();
+    let block = group_id();
+    let i = block % bands * 32 + local_id();
     if i >= width {
         return;
     }
@@ -2863,8 +2593,8 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_write_each(
     streams: u32,
 ) {
     let bands = width.div_ceil(32);
-    let block = thread::blockIdx_x();
-    let i = block % bands * 32 + thread::threadIdx_x();
+    let block = group_id();
+    let i = block % bands * 32 + local_id();
     if i >= width {
         return;
     }
@@ -2886,9 +2616,9 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_matched(
     width: u32,
     streams: u32,
 ) {
-    let (block, n) = (thread::blockIdx_x(), width as usize);
+    let (block, n) = (group_id(), width as usize);
     let at = block as usize * n;
-    let lane = thread::threadIdx_x() as usize;
+    let lane = local_id() as usize;
     let mut dot = 0.;
     let mut i = lane;
     while i < n {
@@ -2921,21 +2651,21 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_pointwise(
     base: *const f32,
     rounded: *mut u8,
 ) {
-    let i = thread::blockIdx_x() * 32 + thread::threadIdx_x();
-    if i < n {
-        let x = *a.add(i as usize);
+    // SAFETY: the host checks n and the individual factors, including the
+    // broadcast divisor and any base vector. Only complete groups are rounded.
+    portable::pointwise(Warp, Offset(n as usize), |Offset(i)| {
+        let x = *a.add(i);
         let y = if op == 2 {
-            let y = x * sigmoid(*b.add((i / each) as usize));
-            if base.is_null() { y } else { y + *base.add(i as usize) }
+            let prior = if base.is_null() { None } else { Some(*base.add(i)) };
+            math::gated(x, *b.add(i / each as usize), prior)
         } else if op == 3 {
-            x * *b.add(i as usize)
+            x * *b.add(i)
         } else {
-            let v = share * x;
-            scale * sigmoid(v) * if op == 0 { v } else { 1. }
+            math::activate(x, op == 1, share, scale)
         };
-        *out.add(i as usize) = y;
-        round(y, i as usize, n as usize, rounded);
-    }
+        *out.add(i) = y;
+        round(y, i, n as usize, rounded);
+    });
 }
 
 // ---- Many small gated units ---------------------------------------------
@@ -2960,12 +2690,12 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_units_in(
     up: u32,
     cap: f32,
 ) {
-    let block = thread::blockIdx_x();
+    let block = group_id();
     let j = &*jobs.add((block / rows) as usize);
     let (from, n) = ((block % rows) as usize * cols as usize, cols as usize);
     let x = x.add(j.row as usize * n);
     let (mut a, mut b) = (0., 0.);
-    let mut i = thread::threadIdx_x() as usize;
+    let mut i = local_id() as usize;
     while i < n {
         let v = *x.add(i);
         if gate != u32::MAX {
@@ -2975,7 +2705,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_units_in(
         i += 32;
     }
     let (a, b) = (sum(a), sum(b));
-    if thread::threadIdx_x() == 0 {
+    if local_id() == 0 {
         *out.add(block as usize) = if gate == u32::MAX {
             capped_square(b, cap)
         } else if cap > 0. {
@@ -2997,18 +2727,18 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_units_out(
     rows: u32,
     down: u32,
 ) {
-    let block = thread::blockIdx_x();
+    let block = group_id();
     let j = &*jobs.add((block / rows) as usize);
     let (from, n) = ((block % rows) as usize * cols as usize, cols as usize);
     let x = x.add((block / rows) as usize * n);
     let mut dot = 0.;
-    let mut i = thread::threadIdx_x() as usize;
+    let mut i = local_id() as usize;
     while i < n {
         dot += weight(j.down, from + i, down) * *x.add(i);
         i += 32;
     }
     let dot = sum(dot);
-    if thread::threadIdx_x() == 0 {
+    if local_id() == 0 {
         *out.add(block as usize) = dot;
     }
 }

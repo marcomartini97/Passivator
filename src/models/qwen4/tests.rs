@@ -48,12 +48,21 @@ fn file(drafts: usize) -> File {
 }
 /// `rates`: `ssm_a` has the negative rates of decay, and not their logarithms.
 fn file_with(drafts: usize, rates: bool) -> File {
+    file_in(drafts, rates, 0)
+}
+/// `experts`: the GGUF type of their matrices, of plain numbers.
+fn file_in(drafts: usize, rates: bool, experts: u32) -> File {
     let mut r = Random(4242);
     let (mut tensors, mut w) = (vec![], HashMap::new());
     let mut put = |name: String, dims: &[usize], center: f32, spread: f32| {
         let x: Vec<f32> = (0..dims.iter().product()).map(|_| center + spread * r.unit()).collect();
         let stored: Vec<f32> = if rates && name.ends_with("ssm_a") { x.iter().map(|a| -a.exp()).collect() } else { x.clone() };
-        tensors.push((name.clone(), Raw::of_floats(&stored, dims.iter().map(|&d| d as u64).collect())));
+        let mut raw = Raw::of_floats(&stored, dims.iter().map(|&d| d as u64).collect());
+        if experts != 0 && name.contains("_exps.") {
+            let half = |v: &f32| if experts == 1 { crate::quant::half::from_f32(*v) } else { (v.to_bits() >> 16) as u16 };
+            raw = Raw { kind: experts, data: stored.iter().flat_map(|v| half(v).to_le_bytes()).collect(), ..raw };
+        }
+        tensors.push((name.clone(), raw));
         w.insert(name, x.into_iter().map(f64::from).collect::<Vec<f64>>());
     };
     let stream = |put: &mut dyn FnMut(String, &[usize], f32, f32), n: String, writes: bool| {
@@ -575,6 +584,14 @@ fn others_can_drive_it<C: Compute>(c: C, _loose: f64) {
         crate::engine::testing::drive(text(&m, 64, drafts), text(&m, 64, 0), &ids(61, 8));
     }
 }
+fn texts_have_embeddings<C: Compute>(c: C, loose: f64) {
+    let f = file(1);
+    let m = on(&f, c, options());
+    crate::engine::testing::embeds(text(&m, 16, 0), &ids(45, 6), 2e-3 * loose as f32, |m, x| {
+        let o = &m.compute;
+        o.host(&o.mul(&m.output, &o.row(x).unwrap()).unwrap()).unwrap()
+    });
+}
 fn a_small_model_helps<C: Compute + 'static>(c: C, _loose: f64) {
     let f = file(1);
     let m = on(&f, c, options());
@@ -709,6 +726,10 @@ fn unknown_variants_are_refused() {
 
 mod cpu {
     use super::*;
+    #[test]
+    fn served_replies_are_the_same_with_drafts() {
+        super::served_replies_are_the_same_with_drafts(Cpu, 1.0);
+    }
     macro_rules! check { ($($name:ident)*) => { $(#[test] fn $name() { super::$name(Cpu, 1.0) })* }; }
     check! {
         every_token_matches_the_equations
@@ -720,10 +741,148 @@ mod cpu {
         drafts_do_not_change_the_reply
         a_saved_text_goes_on
         others_can_drive_it
+        texts_have_embeddings
         a_small_model_helps
         the_draft_network_matches_the_equations
         a_draft_layer_comes_from_another_file
         texts_in_one_pass_do_not_mix
+    }
+}
+
+use crate::engine::gpu::Gpu;
+/// Tokens of each reply, and the passes that all of them took.
+fn served<C: Gpu>(m: &Rc<Qwen4<C>>, at_once: usize, drafts: usize, copies: usize) -> (Vec<Vec<u32>>, usize) {
+    use crate::{api::Host, engine::sched::{End, Request, Sched, Writer}, gpu_options::{Filters, Sampling}};
+    struct Kept(Rc<std::cell::RefCell<Vec<u32>>>);
+    impl Writer for Kept {
+        fn token(&mut self, id: u32, _: bool) -> bool {
+            self.0.borrow_mut().push(id);
+            true
+        }
+        fn end(self, how: Result<End>) {
+            assert_eq!(how.unwrap().tokens, self.0.borrow().len());
+        }
+    }
+    let options = text::Options { context: 200, chunk: 64, drafts, copies };
+    let texts = Text::group(m.clone(), options, at_once, usize::MAX).unwrap();
+    // Few tokens are likely, so that texts repeat and drafts are right now and then.
+    let few: Vec<_> = (10..13).map(|t| (t, 30.0)).collect();
+    let kinds = [
+        (0.0, Filters { bias: few.clone(), ..Default::default() }),
+        (0.4, Filters { bias: few.clone(), frequency: 0.02, ..Default::default() }),
+        (0.0, Filters { bias: few.clone(), presence: 0.5, frequency: 0.05, ..Default::default() }),
+        (0.7, Filters { bias: few, top_p: 0.8, ..Default::default() }),
+        (0.0, Filters::default()),
+    ];
+    let choice = |i: usize, (temperature, f): &(f32, Filters)| texts[0].choice(Sampling { temperature: *temperature, seed: i as u32 }, f).unwrap();
+    let choices: Vec<_> = kinds.iter().enumerate().map(|(i, k)| choice(i, k)).collect();
+    let (mut s, mut all, mut passes) = (Sched::new(texts), vec![], 0);
+    for (i, choice) in choices.into_iter().enumerate() {
+        let kept = Rc::default();
+        all.push(Rc::clone(&kept));
+        s.push(Request { owner: i as u64, prompt: ids(20 + 9 * i, i as u32 + 60), opening: 0, extra: vec![], max: 60 + i, drafts: true, cold: false, choice, writer: Kept(kept), cancel: Default::default() });
+    }
+    while !s.is_idle() {
+        s.tick();
+        passes += 1;
+    }
+    (all.iter().map(|k| k.take()).collect(), passes)
+}
+fn served_replies_are_the_same_with_drafts<C: Gpu>(compute: C, _: f64) {
+    let m = on(&file(1), compute, options());
+    let (want, slow) = served(&m, 1, 0, 0);
+    assert!(want[..4].iter().enumerate().all(|(i, r)| r.len() == 60 + i), "{want:?}");
+    for (at_once, drafts, copies) in [(1, 3, 0), (1, 0, 12), (1, 2, 6), (3, 0, 0), (3, 2, 6)] {
+        let (got, passes) = served(&m, at_once, drafts, copies);
+        assert_eq!(got, want, "{at_once} {drafts} {copies}");
+        // The draft network is random, and hardly ever right.
+        assert!(at_once > 1 || copies == 0 || passes < slow, "{passes} of {slow} passes with {drafts} {copies}");
+        println!("{at_once} at once, drafts {drafts}, copies {copies}: {passes} passes, {slow} without");
+    }
+}
+
+/// Experts of 16 bits, in memory of the device and not, give what those of 32 bits do.
+fn experts_may_have_half_the_bits<C: Compute>(new: impl Fn() -> C) {
+    let ids = ids(45, 21);
+    let want = wide(&text(&model(&file(0), options()), 7, 0).read(&ids).unwrap());
+    for kind in [1, 30] {
+        let got = text(&on(&file_in(0, false, kind), new(), options()), 7, 0).read(&ids).unwrap();
+        close(&got, &want, 0.03);
+    }
+}
+#[test]
+fn experts_may_have_half_the_bits_on_the_cpu() {
+    experts_may_have_half_the_bits(|| Cpu);
+}
+
+#[cfg(any(backend = "cuda", backend = "vulkan"))]
+fn every_format_matches_the_cpu<C: Gpu>(new: impl Fn() -> C) {
+    let f = file(0);
+    let ids = ids(45, 21);
+    for name in ["f16", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2", "q8,turbo3"] {
+        let o = Options { formats: kv::pair(name).unwrap(), ..options() };
+        let want = text(&model(&f, o.clone()), 7, 0).read(&ids).unwrap();
+        let got = text(&on(&f, new(), o), 7, 0).read(&ids).unwrap();
+        let off = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(off < 2e-3, "{name}: {off}");
+    }
+}
+
+#[cfg(backend = "vulkan")]
+mod vulkan {
+    use super::*;
+    use crate::gpu::vulkan::{Engine, compute::Vulkan};
+
+    const HALF: f64 = 2.5;
+    fn card(limit: usize) -> Vulkan {
+        Vulkan::new(&Engine::new(0).unwrap(), limit)
+    }
+    macro_rules! check { ($($name:ident)*) => { $(#[test] #[ignore = "requires Vulkan"] fn $name() { super::$name(card(usize::MAX), HALF) })* }; }
+    check! {
+        every_token_matches_the_equations
+        prompts_may_be_cut_anywhere
+        a_wrong_draft_leaves_no_trace
+        the_next_turn_goes_on_from_a_mark
+        requests_go_on_from_the_last_one
+        images_are_read_at_their_places
+        drafts_do_not_change_the_reply
+        a_saved_text_goes_on
+        others_can_drive_it
+        texts_have_embeddings
+        a_small_model_helps
+        the_draft_network_matches_the_equations
+        a_draft_layer_comes_from_another_file
+        texts_in_one_pass_do_not_mix
+        served_replies_are_the_same_with_drafts
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan"]
+    fn every_format_matches_the_cpu() {
+        super::every_format_matches_the_cpu(|| card(usize::MAX));
+    }
+    #[test]
+    #[ignore = "requires Vulkan"]
+    fn experts_may_have_half_the_bits() {
+        for limit in [0, usize::MAX] {
+            super::experts_may_have_half_the_bits(|| card(limit));
+        }
+    }
+    #[test]
+    #[ignore = "requires Vulkan"]
+    fn experts_may_stay_outside() {
+        let f = file(1);
+        let ids = ids(41, 9);
+        let want = f.scores("output_hc", &f.hidden(&ids));
+        let size = 3 * 4 * W * E[2];
+        for (limit, some) in [(0, 0), (20 * size, 16)] {
+            let m = on(&f, card(limit), options());
+            assert_eq!(m.compute.resident().0, some);
+            let mut t = text(&m, 64, 0);
+            for (got, want) in t.read_each(&ids).unwrap().iter().zip(&want) {
+                close(got, want, 2e-3 * HALF);
+            }
+        }
     }
 }
 
@@ -748,10 +907,12 @@ mod gpu {
         drafts_do_not_change_the_reply
         a_saved_text_goes_on
         others_can_drive_it
+        texts_have_embeddings
         a_small_model_helps
         the_draft_network_matches_the_equations
         a_draft_layer_comes_from_another_file
         texts_in_one_pass_do_not_mix
+        served_replies_are_the_same_with_drafts
     }
 
     /// One GPU as two, with rows of every matrix on both.
@@ -760,7 +921,9 @@ mod gpu {
     }
     /// `limit`: most bytes of experts on each. If all fit on the first, they are there.
     fn two_with(limit: usize) -> Cuda {
-        Cuda::on(Team::open(&[0, 0], &[]).unwrap().least(1), limit)
+        // Each has its part of the card, or one could take all that is free for a long pass.
+        let half = "0=3500".parse().unwrap();
+        Cuda::on(Team::open_specs(crate::gpu::BackendKind::Cuda, &[half; 2], &Default::default()).unwrap().least(1), limit)
     }
     mod split {
         use super::*;
@@ -775,6 +938,7 @@ mod gpu {
             drafts_do_not_change_the_reply
             a_saved_text_goes_on
             others_can_drive_it
+            texts_have_embeddings
             a_small_model_helps
             the_draft_network_matches_the_equations
             a_draft_layer_comes_from_another_file
@@ -797,6 +961,7 @@ mod gpu {
                 drafts_do_not_change_the_reply
                 a_saved_text_goes_on
                 others_can_drive_it
+                texts_have_embeddings
                 a_small_model_helps
                 the_draft_network_matches_the_equations
                 a_draft_layer_comes_from_another_file
@@ -836,70 +1001,60 @@ mod gpu {
         }
     }
 
-    /// Tokens of each reply, and the passes that all of them took.
-    fn served(m: &Rc<Qwen4<Cuda>>, at_once: usize, drafts: usize, copies: usize) -> (Vec<Vec<u32>>, usize) {
-        use crate::{api::Host, engine::sched::{End, Request, Sched, Writer}, gpu::{Filters, Sampling}};
-        struct Kept(Rc<std::cell::RefCell<Vec<u32>>>);
-        impl Writer for Kept {
-            fn token(&mut self, id: u32, _: bool) -> bool {
-                self.0.borrow_mut().push(id);
-                true
-            }
-            fn end(self, how: Result<End>) {
-                assert_eq!(how.unwrap().tokens, self.0.borrow().len());
-            }
-        }
-        let options = text::Options { context: 200, chunk: 64, drafts, copies };
-        let texts = Text::group(m.clone(), options, at_once, usize::MAX).unwrap();
-        // Few tokens are likely, so that texts repeat and drafts are right now and then.
-        let few: Vec<_> = (10..13).map(|t| (t, 30.0)).collect();
-        let kinds = [
-            (0.0, Filters { bias: few.clone(), ..Default::default() }),
-            (0.4, Filters { bias: few.clone(), frequency: 0.02, ..Default::default() }),
-            (0.0, Filters { bias: few.clone(), presence: 0.5, frequency: 0.05, ..Default::default() }),
-            (0.7, Filters { bias: few, top_p: 0.8, ..Default::default() }),
-            (0.0, Filters::default()),
-        ];
-        let choice = |i: usize, (temperature, f): &(f32, Filters)| texts[0].choice(Sampling { temperature: *temperature, seed: i as u32 }, f).unwrap();
-        let choices: Vec<_> = kinds.iter().enumerate().map(|(i, k)| choice(i, k)).collect();
-        let (mut s, mut all, mut passes) = (Sched::new(texts), vec![], 0);
-        for (i, choice) in choices.into_iter().enumerate() {
-            let kept = Rc::default();
-            all.push(Rc::clone(&kept));
-            s.push(Request { owner: i as u64, prompt: ids(20 + 9 * i, i as u32 + 60), opening: 0, extra: vec![], max: 60 + i, drafts: true, cold: false, choice, writer: Kept(kept), cancel: Default::default() });
-        }
-        while !s.is_idle() {
-            s.tick();
-            passes += 1;
-        }
-        (all.iter().map(|k| k.take()).collect(), passes)
-    }
-    #[test]
-    #[ignore = "requires NVIDIA GPU"]
-    fn served_replies_are_the_same_with_drafts() {
-        let m = on(&file(1), cuda(usize::MAX), options());
-        let (want, slow) = served(&m, 1, 0, 0);
-        assert!(want[..4].iter().enumerate().all(|(i, r)| r.len() == 60 + i), "{want:?}");
-        for (at_once, drafts, copies) in [(1, 3, 0), (1, 0, 12), (1, 2, 6), (3, 0, 0), (3, 2, 6)] {
-            let (got, passes) = served(&m, at_once, drafts, copies);
-            assert_eq!(got, want, "{at_once} {drafts} {copies}");
-            // The draft network is random, and hardly ever right.
-            assert!(at_once > 1 || copies == 0 || passes < slow, "{passes} of {slow} passes with {drafts} {copies}");
-            println!("{at_once} at once, drafts {drafts}, copies {copies}: {passes} passes, {slow} without");
-        }
-    }
-
     #[test]
     #[ignore = "requires NVIDIA GPU"]
     fn every_format_matches_the_cpu() {
-        let f = file(0);
-        let ids = ids(45, 21);
-        for name in ["f16", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2", "q8,turbo3"] {
-            let o = Options { formats: kv::pair(name).unwrap(), ..options() };
-            let want = text(&model(&f, o.clone()), 7, 0).read(&ids).unwrap();
-            let got = text(&on(&f, cuda(usize::MAX), o), 7, 0).read(&ids).unwrap();
-            let off = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
-            assert!(off < 2e-3, "{name}: {off}");
+        super::every_format_matches_the_cpu(|| cuda(usize::MAX));
+    }
+    #[test]
+    #[ignore = "requires NVIDIA GPU"]
+    fn experts_may_have_half_the_bits() {
+        for limit in [0, usize::MAX] {
+            super::experts_may_have_half_the_bits(|| cuda(limit));
         }
+    }
+}
+
+/// The experts of some layers are on the first GPU, those of others on a GPU of another backend, which is the same card.
+#[cfg(all(backend = "cuda", backend = "vulkan"))]
+mod mixed {
+    use super::*;
+    fn two<C: Gpu>(gpus: &str) -> C {
+        let specs: Vec<_> = gpus.split(',').map(|s| s.parse().unwrap()).collect();
+        C::on(C::open_specs(&specs, &"experts".parse().unwrap()).unwrap(), 17 * 3 * 4 * W * E[2])
+    }
+    fn cuda() -> crate::gpu::compute::Cuda {
+        two("cuda:0=3500,vulkan:0=3500")
+    }
+    fn vulkan() -> crate::gpu::vulkan::compute::Vulkan {
+        two("vulkan:0=3500,cuda:0=3500")
+    }
+    fn some_on_both<C: Gpu>(compute: C) {
+        let used = on(&file(0), compute, options()).compute.used();
+        assert!(used.len() == 2 && used.iter().all(|u| u[1] > 0), "{used:?}");
+    }
+    macro_rules! check { ($($first:ident: $($name:ident)*;)*) => { $(mod $first {
+        use super::super as all;
+        #[test] #[ignore = "requires NVIDIA GPU and Vulkan"] fn both_have_some() { super::some_on_both(super::$first()) }
+        #[test] #[ignore = "requires NVIDIA GPU and Vulkan"] fn experts_may_have_half_the_bits() { all::experts_may_have_half_the_bits(super::$first) }
+        $(#[test] #[ignore = "requires NVIDIA GPU and Vulkan"] fn $name() { all::$name(super::$first(), 2.5) })*
+    })* }; }
+    macro_rules! both { ($($name:ident)*) => { check! { cuda: $($name)*; vulkan: $($name)*; } }; }
+    both! {
+        every_token_matches_the_equations
+        prompts_may_be_cut_anywhere
+        a_wrong_draft_leaves_no_trace
+        the_next_turn_goes_on_from_a_mark
+        requests_go_on_from_the_last_one
+        images_are_read_at_their_places
+        drafts_do_not_change_the_reply
+        a_saved_text_goes_on
+        others_can_drive_it
+        texts_have_embeddings
+        a_small_model_helps
+        the_draft_network_matches_the_equations
+        a_draft_layer_comes_from_another_file
+        texts_in_one_pass_do_not_mix
+        served_replies_are_the_same_with_drafts
     }
 }

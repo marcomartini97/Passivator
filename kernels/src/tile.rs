@@ -1,7 +1,7 @@
 //! Tiles of a matrix product: 64 rows of the input by 64 of the matrix, both in panels, for the warps of `panels.rs` and
 //! `small.rs`.
 use crate::common::*;
-use cuda_device::{shared::SharedArray, thread};
+use crate::common::device::{shared::SharedArray, barrier};
 
 /// Rows of a panel.
 pub(crate) const HIGH: usize = 16;
@@ -47,7 +47,7 @@ pub(crate) unsafe fn together(mut sums: Sums, y: *mut f32, at: [usize; 2], sizes
     let own = parts.add(warp * B * 128 + lane * 4);
     unrolled!(i < A, {
         unrolled!(j < B, { *(own.add(j * 128) as *mut Four) = Four(sums[i][j]); });
-        thread::sync_threads();
+        barrier();
         if warp == 0 {
             unrolled!(j < B, {
                 unrolled!(other < SPLIT, {
@@ -59,6 +59,6 @@ pub(crate) unsafe fn together(mut sums: Sums, y: *mut f32, at: [usize; 2], sizes
             });
             put(&sums[i], i, y, at, sizes, lane);
         }
-        thread::sync_threads();
+        barrier();
     });
 }

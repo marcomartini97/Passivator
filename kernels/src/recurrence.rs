@@ -1,6 +1,6 @@
 //! The delta recurrence for keys of 128 values, the common size. Its state stays in registers for a whole pass.
 use crate::{common::*, unit};
-use cuda_device::{float::*, shared::SharedArray, thread, warp};
+use crate::common::device::{float::*, shared::SharedArray, local_id, group_id, barrier, subgroup};
 
 const KEYS: usize = 128;
 type State = [[f32; 32]; 4];
@@ -25,7 +25,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_index_tiles(
     q: *const f32, weights: *const f32, keys: *const f32, out: *mut f32,
     heads: u32, stride: u32, start: u32, count: u32, ratio: u32, rows: u32,
 ) {
-    let (block, lane, tiles) = (thread::blockIdx_x(), thread::threadIdx_x(), count.div_ceil(32));
+    let (block, lane, tiles) = (group_id(), local_id(), count.div_ceil(32));
     let (mut row, mine) = (block / tiles * 64, block % tiles * 32 + lane);
     let (end, scale) = ((row + 64).min(rows), rsqrt_approx_f32((heads as usize * KEYS) as f32));
     // Lanes past the last key go along with it.
@@ -70,7 +70,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_delta_few(
     r0: u64, r1: u64, r2: u64, r3: u64, r4: u64, r5: u64, r6: u64, r7: u64,
 ) {
     const MINE: usize = KEYS / 8;
-    let (block, id) = (thread::blockIdx_x() as usize, thread::threadIdx_x() as usize);
+    let (block, id) = (group_id() as usize, local_id() as usize);
     let each = (heads * (values / 32)) as usize;
     let (i, block) = (block / each, block % each);
     let (state, at, rows) = run(i, [s0, s1, s2, s3, s4, s5, s6, s7], [r0, r1, r2, r3, r4, r5, r6, r7]);
@@ -93,9 +93,9 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_delta_few(
     let whole = |s: &[f32; MINE], x: &[f32; MINE]| {
         let mut d = 0.;
         unrolled!(i < MINE, { d += s[i] * x[i]; });
-        thread::sync_threads();
+        barrier();
         *parts.add(id) = d;
-        thread::sync_threads();
+        barrier();
         let mut total = 0.;
         unrolled!(w < 8, { total += *parts.add(32 * w + lane); });
         total
@@ -146,7 +146,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_delta_blocks(
     q: *const f32, k: *const f32, v: *const f32, ab: *const f32, decay: *const f32, state: *mut f32, out: *mut f32,
     heads: u32, values: u32, steps: u32, rows: u32, key_heads: u32,
 ) {
-    let (block, id) = (thread::blockIdx_x() as usize, thread::threadIdx_x() as usize);
+    let (block, id) = (group_id() as usize, local_id() as usize);
     let (nh, dv, ns, nk, rows) = (heads as usize, values as usize, steps as usize, key_heads as usize, rows as usize);
     let (h, left, lane) = (block / (dv / 32), block % (dv / 32) * 32, id % 32);
     // Of the four columns, sums end up in the lanes with the number of the column in their low two bits.
@@ -155,7 +155,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_delta_blocks(
     let moved = (*(&raw mut VALUES)).as_mut_ptr();
     let rates = (*(&raw mut RATES)).as_mut_ptr();
     let units = (*(&raw mut UNITS)).as_mut_ptr();
-    let swap = |x: f32, apart: u32| warp::shuffle_f32_sync(u32::MAX, x, lane as u32 ^ apart);
+    let swap = |x: f32, apart: u32| subgroup::shuffle(x, lane as u32 ^ apart);
     // The products of the four columns of the state with a key. Lanes trade halves, so each value goes through few shuffles.
     let dot = |s: &[[f32; 4]; 4], x: &[f32; 4]| {
         let mut d = [0f32; 4];
@@ -231,7 +231,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_delta_blocks(
                 exp(-rate * if a > 20. { a } else { lg2_approx_f32(1. + exp(a)) * core::f32::consts::LN_2 })
             };
         }
-        thread::sync_threads();
+        barrier();
         let mut r = 0;
         while r < n {
             let mut keep = *rates.add(r * per + ns);
@@ -253,7 +253,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_delta_blocks(
             }
             r += 1;
         }
-        thread::sync_threads();
+        barrier();
         t += n;
     }
     unrolled!(i < 4, { unrolled!(c < 4, { *state.add(c * dv + i) = s[i][c]; }); });
@@ -264,7 +264,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_delta_blocks(
 pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_delta_gate(
     gate: *const f32, norm: *const f32, out: *mut f32, heads: u32, values: u32, eps: f32, late: u32, n: u32, rounded: *mut u8,
 ) {
-    let (block, lane) = (thread::blockIdx_x() as usize, thread::threadIdx_x() as usize);
+    let (block, lane) = (group_id() as usize, local_id() as usize);
     let (h, dv) = (block % heads as usize, values as usize);
     let (gate, out, norm) = (gate.add(block * dv), out.add(block * dv), norm.add(h * dv));
     let mut held = [0f32; 8];

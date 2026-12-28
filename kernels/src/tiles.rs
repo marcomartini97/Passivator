@@ -9,7 +9,7 @@
 #![feature(f16)]
 #![allow(unsafe_op_in_unsafe_fn, clippy::too_many_arguments)]
 use common::*;
-use cuda_device::{shared::SharedArray, thread};
+use crate::common::device::{shared::SharedArray, local_id, group_id, barrier};
 use packed::*;
 mod common;
 #[path = "../../src/quant/grids.rs"]
@@ -42,7 +42,7 @@ fn four(v: [f32; 4]) -> u64 {
 unsafe fn tile<T: Packed, const M: usize, const A: usize, const B: usize, const X: usize>(
     w: *const u8, x: *const u16, on: impl Fn(usize) -> usize, y: *mut f32, [cols, height, stride, count, first]: [usize; 5],
 ) {
-    let id = thread::threadIdx_x() as usize;
+    let id = local_id() as usize;
     let (warp, lane) = (id / 32, id % 32);
     let (g, l) = (lane / 4, lane % 4);
     // The first input row and output value of this warp.
@@ -78,7 +78,7 @@ unsafe fn tile<T: Packed, const M: usize, const A: usize, const B: usize, const 
         });
         let p = weights.add(id / 4 * PITCH + id % 4 * 8) as *mut u64;
         (*p, *p.add(1)) = (b[0], b[1]);
-        thread::sync_threads();
+        barrier();
         // The next step is on its way while this one multiplies.
         step += 1;
         if step < steps {
@@ -99,7 +99,7 @@ unsafe fn tile<T: Packed, const M: usize, const A: usize, const B: usize, const 
                 });
             });
         });
-        thread::sync_threads();
+        barrier();
     }
     unrolled!(i < A, {
         unrolled!(j < B, {
@@ -120,7 +120,7 @@ unsafe fn product<const M: usize, const A: usize, const B: usize, const X: usize
     w: *const u8, parts: *const Part, index: *const u32, x: *const u16, y: *mut f32,
     [cols, height, stride, rows, kind, which]: [u32; 6],
 ) {
-    let (block, tiles) = (thread::blockIdx_x() as usize, height.div_ceil(ROWS as u32) as usize);
+    let (block, tiles) = (group_id() as usize, height.div_ceil(ROWS as u32) as usize);
     let (part, column) = (block / tiles, block % tiles * ROWS);
     let (w, first, count) = if parts.is_null() {
         (w, part * M, (rows as usize - part * M).min(M))

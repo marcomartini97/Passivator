@@ -209,7 +209,11 @@ impl<C: Compute, M: Decoder<C>> Session for Text<C, M> {
             return Ok(1);
         }
         let mut run = |width| {
-            self.reset();
+            self.clear()?;
+            // Clearing a shared sequence releases the reservation from startup.
+            if !self.room(ids.len())? {
+                return Err(Error::other("not enough room for calibration"));
+            }
             self.feed(&ids[..half])?;
             Ok::<_, Error>(self.check(&ids[half..], width, false)?.iter().map(|s| s.best).collect::<Vec<_>>())
         };
@@ -220,7 +224,7 @@ impl<C: Compute, M: Decoder<C>> Session for Text<C, M> {
             }
             most = width;
         }
-        self.reset();
+        self.clear()?;
         Ok(most)
     }
     fn bytes(&self) -> usize {

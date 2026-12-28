@@ -1,4 +1,4 @@
-use super::arena::{self, Arena};
+use crate::gpu::arena::{self, Arena};
 use crate::sys::pool::{Held, Memory, Source, Supply};
 use std::{
     ffi::c_void,
@@ -6,7 +6,9 @@ use std::{
     ptr::null_mut,
 };
 type Ptr = *mut c_void;
-#[link(name = "cuda")]
+// Windows needs no library to link with: the names go into the program.
+#[cfg_attr(windows, link(name = "nvcuda", kind = "raw-dylib"))]
+#[cfg_attr(not(windows), link(name = "cuda"))]
 unsafe extern "C" {
     fn cuCtxPushCurrent_v2(ctx: Ptr) -> i32;
     fn cuCtxPopCurrent_v2(ctx: *mut Ptr) -> i32;
@@ -28,6 +30,9 @@ unsafe extern "C" {
     fn cuMemcpy2DAsync_v2(what: *const Copy2D, stream: Ptr) -> i32;
     fn cuMemcpyDtoDAsync_v2(dest: u64, src: u64, size: usize, stream: Ptr) -> i32;
     fn cuInit(flags: u32) -> i32;
+    fn cuDeviceGetCount(count: *mut i32) -> i32;
+    fn cuDeviceGetName(name: *mut i8, len: i32, device: i32) -> i32;
+    fn cuDeviceTotalMem_v2(bytes: *mut usize, device: i32) -> i32;
     fn cuDeviceGetAttribute(value: *mut i32, what: i32, device: i32) -> i32;
     fn cuFuncGetAttribute(value: *mut i32, what: i32, function: Ptr) -> i32;
     fn cuCtxCreate_v2(ctx: *mut Ptr, flags: u32, device: i32) -> i32;
@@ -132,20 +137,7 @@ impl Default for SmallRing {
     }
 }
 
-/// Counters are cumulative except for live and cached storage.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Stats {
-    pub allocations: u64,
-    pub reuses: u64,
-    pub live_bytes: usize,
-    /// The most that `live_bytes` was since `Device::watch`.
-    pub peak_bytes: usize,
-    pub cached_bytes: usize,
-    pub uploaded: u64,
-    pub downloaded: u64,
-    pub launches: u64,
-}
-
+use super::{Spent, Stats, Work};
 /// Something that the GPU did, between two of its events.
 struct Mark {
     part: &'static str,
@@ -154,28 +146,6 @@ struct Mark {
     bytes: usize,
     events: [Ptr; 2],
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Work {
-    Kernel,
-    Copy,
-    /// A copy while kernels run.
-    Beside,
-    /// The GPU waits for the CPU's answer, or for copies.
-    Wait,
-    /// Nothing was queued.
-    Idle,
-}
-/// All the work of one kind and name in one component of the model.
-#[derive(Clone, Copy, Debug)]
-pub struct Spent {
-    pub part: &'static str,
-    pub name: &'static str,
-    pub kind: Work,
-    pub count: u64,
-    pub seconds: f64,
-    pub bytes: usize,
-}
-
 /// The context that all of a device's memory belongs to. It goes when the last of that has gone.
 struct Context(Ptr);
 // SAFETY: any thread can make a context current, also several at once. Nothing else is done with the pointer.
@@ -254,13 +224,17 @@ impl Memory for Locked {
     }
 }
 
-pub(super) struct Device {
+pub struct Device {
     /// Where `allocate` gets its memory.
     /// Those of buffers up to `LITTLE` bytes, of the others, and of what stays, such as weights. Among the buffers of a pass
     /// that would leave gaps.
     pools: [Ptr; 3],
     /// Bytes between the pieces that the pools could not give back at the last `trim`.
     gaps: Cell<u64>,
+    /// The most bytes that all buffers may take.
+    pub(super) limit: Cell<u64>,
+    /// Bytes of `allocate_lasting`.
+    lasting: Cell<u64>,
     /// Whether some product has read rounded values. Until then no kernel needs to leave them.
     pub(super) rounds: Cell<bool>,
     context: Arc<Context>,
@@ -279,6 +253,9 @@ pub(super) struct Device {
     cores: Cell<u32>,
     /// Whether the tensor cores take E4M3.
     fp8: Cell<bool>,
+    /// Whether work on the GPU may wait for the CPU. With the usual driver of Windows, which holds work back and gives up on what
+    /// takes long, that could last forever.
+    waits: Cell<bool>,
     staging: RefCell<Transfers>,
     small: RefCell<SmallRing>,
     /// Page-locked buffers of finished readbacks, by size.
@@ -515,7 +492,7 @@ fn scratch_size(size: usize) -> usize {
     let quantum = (size.next_power_of_two() / 32).max(256);
     size.next_multiple_of(quantum)
 }
-pub(super) struct Buffer {
+pub struct Buffer {
     owner: Rc<Device>,
     pub(super) ptr: u64,
     size: usize,
@@ -580,25 +557,9 @@ impl Read for Shares<'_> {
         Ok(now.len())
     }
 }
-/// Values that are written as bytes where the GPU copies them from, without a copy in between. Many are shared among threads.
-pub(super) struct Values<'a, T, F>(pub(super) &'a [T], pub(super) F);
-impl<T: Sync, const N: usize, F: Fn(&T) -> [u8; N] + Sync> Read for Values<'_, T, F> {
-    fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
-        const PIECE: usize = 64 << 10;
-        let (now, rest) = self.0.split_at((to.len() / N).min(self.0.len()));
-        let bytes = now.len() * N;
-        let put = |to: &mut [u8], from: &[T]| to.as_chunks_mut::<N>().0.iter_mut().zip(from).for_each(|(to, v)| *to = (self.1)(v));
-        if now.len() <= 4 * PIECE {
-            put(&mut to[..bytes], now);
-        } else {
-            crate::sys::parallel::chunks(&mut to[..bytes], PIECE * N, |i, to| put(to, &now[i * PIECE..]));
-        }
-        self.0 = rest;
-        Ok(bytes)
-    }
-}
+pub(super) use super::standard::Values;
 /// A point in the work of the GPU.
-pub(super) struct Event {
+pub struct Event {
     owner: Rc<Device>,
     raw: Ptr,
 }
@@ -666,6 +627,7 @@ impl Drop for Buffer {
             if let (Ok(()), Ok(_active)) = (d.sync(), d.enter()) {
                 // SAFETY: the memory is from `cuMemAlloc`, no other buffer has it, and no work that uses it is left.
                 unsafe { cuMemFree_v2(self.ptr) };
+                d.lasting.set(d.lasting.get() - self.size as u64);
             }
         } else if let Some(a) = d.arena.borrow_mut().as_mut().filter(|a| a.has(self.ptr)) {
             a.give(self.ptr, self.size);
@@ -789,6 +751,48 @@ impl Drop for Device {
 fn deep_products(major: i32, minor: i32) -> bool {
     matches!((major, minor), (8, 0) | (9 | 10, _))
 }
+/// Enumerated CUDA device metadata without creating a context.
+pub(super) struct Probe {
+    pub ordinal: i32,
+    pub name: String,
+    pub total_bytes: u64,
+    pub tensor_cores: bool,
+    pub fp8: bool,
+}
+
+/// Lists all CUDA devices visible to the driver. Returns empty if no driver or GPU is present.
+pub(super) fn enumerate() -> Vec<Probe> {
+    let mut count = 0i32;
+    // SAFETY: `cuInit` initializes the driver API; `cuDeviceGetCount` writes into `count`.
+    let ok = unsafe { cuInit(0) == 0 && cuDeviceGetCount(&mut count) == 0 };
+    if !ok || count <= 0 {
+        return vec![];
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    for ordinal in 0..count {
+        let mut buf = [0u8; 256];
+        let mut total = 0usize;
+        let (mut major, mut minor) = (0i32, 0i32);
+        // SAFETY: `ordinal` is in `0..count`; `buf` has 256 writable bytes; `total`, `major`, `minor` are valid out-pointers.
+        unsafe {
+            let _ = cuDeviceGetName(buf.as_mut_ptr().cast(), buf.len() as i32, ordinal);
+            let _ = cuDeviceTotalMem_v2(&mut total, ordinal);
+            let _ = cuDeviceGetAttribute(&mut major, 75, ordinal);
+            let _ = cuDeviceGetAttribute(&mut minor, 76, ordinal);
+        }
+        let name = buf.split(|&b| b == 0).next().unwrap_or_default();
+        let name = String::from_utf8_lossy(name).trim().to_owned();
+        out.push(Probe {
+            ordinal,
+            name: if name.is_empty() { format!("CUDA device {ordinal}") } else { name },
+            total_bytes: total as u64,
+            tensor_cores: major >= 8,
+            fp8: major > 8 || (major == 8 && minor >= 9),
+        });
+    }
+    out
+}
+
 impl Device {
     fn enter(&self) -> io::Result<Current> {
         self.context.enter()
@@ -803,6 +807,8 @@ impl Device {
             context: Arc::new(Context(context)),
             pools: [null_mut(); 3],
             gaps: Cell::new(0),
+            limit: Cell::new(u64::MAX),
+            lasting: Cell::new(0),
             rounds: Cell::new(false),
             held: RefCell::default(),
             stream: null_mut(),
@@ -813,6 +819,7 @@ impl Device {
             most: Cell::new([0; KERNELS]),
             cores: Cell::new(0),
             fp8: Cell::new(false),
+            waits: Cell::new(false),
             staging: RefCell::default(),
             small: RefCell::default(),
             reads: RefCell::default(),
@@ -824,7 +831,7 @@ impl Device {
         };
         // Creation pushes this context. Restore the caller's context on all exits.
         let _active = Current;
-        macro_rules! code { ($($name:literal)*) => { [$(concat!(include_str!(concat!("../../target/oxide/", $name, "/", $name, ".ptx")), "\0")),*] }; }
+        macro_rules! code { ($($name:literal)*) => { [$(concat!(include_str!(concat!("../../../target/oxide/", $name, "/", $name, ".ptx")), "\0")),*] }; }
         let files = code!("device" "relay" "residual" "latent");
         let plain = code!("vector" "tiles_few" "tiles_many" "trellis_few" "trellis_many" "panels" "image" "small");
         let deep = code!("vector_deep" "tiles_few_deep" "tiles_many_deep" "trellis_few_deep" "trellis_many_deep" "panels_deep" "image_deep" "small_deep");
@@ -846,6 +853,9 @@ impl Device {
             check(cuDeviceGetAttribute(&mut minor, 76, ordinal))?;
             let fp8 = (major, minor) >= (8, 9);
             d.fp8.set(fp8);
+            let mut tcc = 0;
+            check(cuDeviceGetAttribute(&mut tcc, 35, ordinal))?;
+            d.waits.set(!cfg!(windows) || tcc == 1);
             // Products of 16 rows of bytes are for all cards from 8.0 on, unlike those of 16 columns of half floats.
             let (mut own, [.., bytes]) = (if deep_products(major, minor) { deep } else { plain }, deep);
             if major >= 8 {
@@ -1033,22 +1043,43 @@ impl Device {
         let _active = self.enter()?;
         check(call(e.raw))
     }
-    /// Bytes free on the card, those that only the pools of this device can use, and all of the card.
-    pub(super) fn unused(&self) -> io::Result<(u64, u64, u64)> {
+    /// Whether `size` more bytes stay below the limit. `pooled`: the pools may have gaps for them.
+    fn allowed(&self, size: usize, pooled: bool) -> io::Result<()> {
+        // To ask the pools takes long.
+        if self.limit.get() == u64::MAX {
+            return Ok(());
+        }
+        let (held, kept) = self.held()?;
+        let more = (size as u64).saturating_sub(if pooled { kept } else { 0 });
+        if held.saturating_add(more) <= self.limit.get() { Ok(()) } else {
+            Err(io::Error::new(io::ErrorKind::OutOfMemory, "CUDA: out of the memory that --gpus allows"))
+        }
+    }
+    /// Bytes that this device has from the driver, and those of them that its pools hold without use.
+    fn held(&self) -> io::Result<(u64, u64)> {
         let _active = self.enter()?;
-        let (mut free, mut total, mut unused) = (0, 0, 0u64);
-        // SAFETY: each value has the type that the driver writes.
-        unsafe {
-            check(cuMemGetInfo_v2(&mut free, &mut total))?;
-            for pool in self.pools {
-                let (mut reserved, mut used) = (0u64, 0u64);
+        let (mut held, mut kept) = (self.lasting.get() + self.arena.borrow().as_ref().map_or(0, Arena::size), 0);
+        for pool in self.pools {
+            let (mut reserved, mut used) = (0u64, 0u64);
+            // SAFETY: the pools belong to the device, and both values have the type that the driver writes.
+            unsafe {
                 check(cuMemPoolGetAttribute(pool, 5, (&raw mut reserved).cast()))?;
                 check(cuMemPoolGetAttribute(pool, 7, (&raw mut used).cast()))?;
-                unused += reserved.saturating_sub(used);
             }
+            held += reserved;
+            kept += reserved.saturating_sub(used);
         }
-        unused += self.arena.borrow().as_ref().map_or(0, Arena::left);
-        Ok((free as u64, unused, total as u64))
+        Ok((held, kept))
+    }
+    /// Bytes free for this device, those that only its pools can use, and all that it could have.
+    pub(super) fn unused(&self) -> io::Result<(u64, u64, u64)> {
+        let _active = self.enter()?;
+        let (mut free, mut total) = (0, 0);
+        // SAFETY: each value has the type that the driver writes.
+        check(unsafe { cuMemGetInfo_v2(&mut free, &mut total) })?;
+        let (held, kept) = self.held()?;
+        let (free, limit) = ((free as u64).min(self.limit.get().saturating_sub(held)), self.limit.get());
+        Ok((free, kept + self.arena.borrow().as_ref().map_or(0, Arena::left), limit.min(total as u64)))
     }
     /// Takes all free memory but `left` bytes for the buffers of passes, unless it did so already. For when so little is free that
     /// the gaps of the pools matter. `trim` gives it back while nothing is in it.
@@ -1085,16 +1116,13 @@ impl Device {
             // SAFETY: `reserve` got the memory from `cuMemAlloc`. No buffer is in it, and no work that used one is left.
             unsafe { check(cuMemFree_v2(a.start()))? };
         }
-        let (mut free, mut total) = (0, 0);
-        // SAFETY: the pools belong to the device, and both values have the type that the driver writes.
-        unsafe {
-            for pool in self.pools {
-                check(cuMemPoolTrimTo(pool, 0))?;
-            }
-            check(cuMemGetInfo_v2(&mut free, &mut total))?;
+        for pool in self.pools {
+            // SAFETY: the pool belongs to the device.
+            check(unsafe { cuMemPoolTrimTo(pool, 0) })?;
         }
-        self.gaps.set(self.unused()?.1);
-        Ok(free as u64)
+        let (free, kept, _) = self.unused()?;
+        self.gaps.set(kept);
+        Ok(free)
     }
     /// What the pools can give to large buffers without more memory from the system: all that they keep but the gaps that
     /// were left after the last `trim`.
@@ -1125,7 +1153,7 @@ impl Device {
             let pool = self.pools[if recycle { usize::from(size > LITTLE) } else { 2 }];
             // SAFETY: the context is active, and the addresses in the list belong to nobody else.
             unsafe {
-                if cuMemAllocFromPoolAsync(&mut p, capacity, pool, self.stream) != 0 {
+                if self.allowed(capacity, true).is_err() || cuMemAllocFromPoolAsync(&mut p, capacity, pool, self.stream) != 0 {
                     // Without the kept buffers and the gaps that the driver holds until the stream is idle, it may fit.
                     for (_, kept) in free.drain(..) {
                         check(cuMemFreeAsync(kept, self.stream))?;
@@ -1134,7 +1162,7 @@ impl Device {
                     stats.cached_bytes = 0;
                     self.stats.set(stats);
                     self.trim()?;
-                    if let Err(e) = check(cuMemAllocFromPoolAsync(&mut p, capacity, pool, self.stream)) {
+                    if let Err(e) = self.allowed(capacity, true).and_then(|()| check(cuMemAllocFromPoolAsync(&mut p, capacity, pool, self.stream))) {
                         p = self.arena.borrow_mut().as_mut().filter(|_| recycle).and_then(|a| a.take(size)).ok_or(e)?;
                     }
                 }
@@ -1161,11 +1189,13 @@ impl Device {
     /// leave gaps that are too small for the next one.
     pub(super) fn allocate_lasting(self: &Rc<Self>, size: usize) -> io::Result<Buffer> {
         let get = || {
+            self.allowed(size, false)?;
             let (mut p, _active) = (0, self.enter()?);
             // SAFETY: the context is active. The driver refuses what does not fit.
             check(unsafe { cuMemAlloc_v2(&mut p, size) }).map(|()| p)
         };
         let ptr = get().or_else(|_| self.trim().and_then(|_| get()))?;
+        self.lasting.set(self.lasting.get() + size as u64);
         let mut stats = self.stats.get();
         stats.allocations += 1;
         stats.live_bytes += size;
@@ -1368,6 +1398,9 @@ impl Device {
             }
         }
         Ok(Shared { owner: self.clone(), ptr, words: words.clone() })
+    }
+    pub(super) fn waits(&self) -> bool {
+        self.waits.get()
     }
     /// What is queued after this waits until word `at` is `value` or a little more.
     pub(super) fn wait_for(self: &Rc<Self>, s: &Shared, at: usize, value: u32) -> io::Result<()> {

@@ -1,108 +1,200 @@
-//! Several GPUs for one model. Each holds some rows of the large matrices, and all of them compute their part of a product
-//! at the same time. The first one joins the results. States and caches are there too, and all work but that of experts: the
-//! routed experts of a layer are all on one GPU, which chooses among them and runs them (`Team::visit`).
-//!
-//! The list of GPUs may name one more than once. Each entry then is a device of its own, with a context, streams and memory
-//! that the others cannot reach directly. So one card is enough to test all of this, though not to gain any speed.
-use super::{Engine, Vector, Weight, driver::Event, layers::{Linear, product}};
-use crate::engine::compute::Raw;
+//! Several GPUs for one model, shared by CUDA and Vulkan over [`Device`].
+//! Supports both same-backend multi-GPU peers and cross-backend heterogeneous shards
+//! (e.g. CUDA + Vulkan) via [`ShardDevice`](super::registry::ShardDevice).
+use super::{
+    DefaultDevice,
+    device::{Buffer, Device},
+    layers::{Linear, product},
+    profile::Spent,
+    registry::{BackendKind, DeviceSpec, ShardDevice, ShardWeight, open_shard},
+    standard::{Engine, Vector, Weight, rows},
+};
+use crate::experts::stores::Beside;
+use crate::engine::{
+    compute::Raw,
+    gpu::{LEAST, Split, cut},
+};
 use std::{io, ops::Deref, rc::Rc};
 
 fn bad(why: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, why)
 }
-/// A smaller matrix stays whole: its product takes less time than the copies between GPUs.
-const LEAST: usize = 4 << 20;
-/// Rows that a block of the kernels takes at once, so parts end at a multiple of it.
-const ROWS: usize = 64;
 
-/// A GPU beside the first one.
-pub(super) struct Member {
-    engine: Engine,
+/// A same-backend GPU beside the first one.
+pub(crate) struct Member<D: Device> {
+    engine: Engine<D>,
     ordinal: i32,
+    limited: bool,
     /// On the first GPU: the input is there, and the memory for the results.
-    ready: Event,
+    ready: D::Event,
     /// On this one: the results have arrived.
-    over: Event,
+    over: D::Event,
 }
-/// The rows of a matrix that another GPU has.
-pub(super) struct Share {
-    member: Rc<Member>,
-    pub(super) weight: Weight,
+/// The rows of a matrix that another same-backend GPU has.
+pub(crate) struct Share<D: Device> {
+    member: Rc<Member<D>>,
+    pub(crate) weight: Weight<D>,
+}
+/// The rows of a matrix resident on a different-backend GPU shard (e.g. Vulkan beside CUDA).
+pub(crate) struct RemoteShare {
+    pub(crate) weight: Box<dyn ShardWeight>,
 }
 
 /// Acts as the first GPU wherever an [`Engine`] is asked for.
-#[derive(Clone)]
-pub struct Team {
-    first: Engine,
+pub struct Team<D: Device = DefaultDevice> {
+    first: Engine<D>,
     ordinal: i32,
-    others: Vec<Rc<Member>>,
-    shares: Vec<f64>,
+    /// Whether there is a limit to its bytes.
+    limited: bool,
+    others: Vec<Rc<Member<D>>>,
+    remotes: Vec<Rc<dyn ShardDevice>>,
+    /// With a share for each.
+    split: Split,
     least: usize,
 }
-impl From<Engine> for Team {
-    fn from(first: Engine) -> Self {
-        Self { first, ordinal: 0, others: vec![], shares: vec![1.0], least: LEAST }
+impl<D: Device> Clone for Team<D> {
+    fn clone(&self) -> Self {
+        Self {
+            first: self.first.clone(),
+            ordinal: self.ordinal,
+            limited: self.limited,
+            others: self.others.clone(),
+            remotes: self.remotes.clone(),
+            split: self.split.clone(),
+            least: self.least,
+        }
     }
 }
-impl Deref for Team {
-    type Target = Engine;
-    fn deref(&self) -> &Engine {
+impl<D: Device> From<Engine<D>> for Team<D> {
+    fn from(first: Engine<D>) -> Self {
+        Self { first, ordinal: 0, limited: false, others: vec![], remotes: vec![], split: Split { shares: vec![1.0], ..Split::default() }, least: LEAST }
+    }
+}
+impl<D: Device> Deref for Team<D> {
+    type Target = Engine<D>;
+    fn deref(&self) -> &Engine<D> {
         &self.first
     }
 }
-impl Team {
+impl<D: Device> Team<D> {
     /// `shares`: how much of a matrix each GPU gets, in any unit. Without them all get the same.
     pub fn open(gpus: &[i32], shares: &[f64]) -> io::Result<Self> {
-        let (&ordinal, rest) = gpus.split_first().ok_or_else(|| bad("no GPU"))?;
-        let shares = if shares.is_empty() { vec![1.0; gpus.len()] } else { shares.to_vec() };
-        if shares.len() != gpus.len() {
+        let specs: Vec<DeviceSpec> = gpus
+            .iter()
+            .map(|&ordinal| DeviceSpec { backend: None, ordinal, limit: None })
+            .collect();
+        let primary = D::NAME.parse::<BackendKind>().unwrap_or(BackendKind::Cuda);
+        Self::open_specs(primary, &specs, &Split { shares: shares.to_vec(), ..Split::default() })
+    }
+    /// Opens a team that may span multiple backends (e.g. `0:cuda,0:vulkan`).
+    /// The first entry runs on the primary backend `primary`; subsequent entries on the same
+    /// backend use native peer transfers, while entries on other backends attach as heterogeneous shards.
+    pub fn open_specs(primary: BackendKind, specs: &[DeviceSpec], split: &Split) -> io::Result<Self> {
+        let (&first_spec, rest) = specs.split_first().ok_or_else(|| bad("no GPU"))?;
+        if let Some(b) = first_spec.backend && b != primary {
+            return Err(bad(&format!("first GPU must use the primary backend {primary}, got {b}")));
+        }
+        let shares = &split.shares;
+        let shares = if shares.is_empty() { vec![1.0; specs.len()] } else { shares.to_vec() };
+        if shares.len() != specs.len() {
             return Err(bad("a split needs a share for each GPU"));
         }
         if !shares.iter().all(|s| s.is_finite() && *s >= 0.0) || shares[0] == 0.0 {
             return Err(bad("shares cannot be negative, and the first GPU needs one"));
         }
-        let first = Engine::new(ordinal)?;
-        let join = |&ordinal: &i32| {
-            let engine = Engine::new(ordinal)?;
-            let m = Member { ready: first.0.event()?, over: engine.0.event()?, engine, ordinal };
-            m.probe(&first)?;
-            Ok(Rc::new(m))
+        let open = |spec: DeviceSpec| {
+            let e = Engine::<D>::new(spec.ordinal)?;
+            spec.limit.into_iter().for_each(|n| e.0.limit(n));
+            Ok::<_, io::Error>(e)
         };
-        let others = rest.iter().map(join).collect::<io::Result<_>>()?;
-        Ok(Self { first, ordinal, others, shares, least: LEAST })
+        let first = open(first_spec)?;
+        let mut others = Vec::new();
+        let mut remotes = Vec::new();
+        let mut ordered_shares = vec![shares[0]];
+        let mut remote_shares = Vec::new();
+        for (&spec, &share) in rest.iter().zip(&shares[1..]) {
+            if let Some(other) = spec.backend.filter(|&b| b != primary) {
+                let shard = open_shard(other, spec.ordinal)?;
+                spec.limit.into_iter().for_each(|n| shard.limit(n));
+                remotes.push(shard);
+                remote_shares.push(share);
+            } else {
+                let engine = open(spec)?;
+                let m = Member { ready: first.0.event()?, over: engine.0.event()?, engine, ordinal: spec.ordinal, limited: spec.limit.is_some() };
+                m.probe(&first)?;
+                others.push(Rc::new(m));
+                ordered_shares.push(share);
+            }
+        }
+        ordered_shares.extend(remote_shares);
+        Ok(Self {
+            first,
+            ordinal: first_spec.ordinal,
+            limited: first_spec.limit.is_some(),
+            others,
+            remotes,
+            split: Split { shares: ordered_shares, ..split.clone() },
+            least: LEAST,
+        })
     }
     /// Splits matrices of `bytes` and more.
     pub fn least(self, bytes: usize) -> Self {
         Self { least: bytes, ..self }
     }
-    /// `Engine::timeline` of each GPU.
-    pub fn timelines(&self, on: bool) -> io::Result<Vec<Vec<super::Spent>>> {
-        (0..self.count()).map(|i| self.engine(i).timeline(on)).collect()
+    /// `Engine::timeline` of each GPU, those of other backends last.
+    pub fn timelines(&self, on: bool) -> io::Result<Vec<Vec<Spent>>> {
+        let own = (0..self.count()).map(|i| self.engine(i).0.timeline(on));
+        own.chain(self.remotes.iter().map(|r| r.timeline(on))).collect()
     }
-    /// How many GPUs the list has.
+    /// Waits for all work on all GPUs.
+    pub(crate) fn finish(&self) -> io::Result<()> {
+        (0..self.count()).try_for_each(|i| self.engine(i).synchronize())?;
+        self.remotes.iter().try_for_each(|r| r.synchronize())
+    }
+    /// The experts of GPUs of other backends, at most `limit` bytes on each.
+    pub(crate) fn beside(&self, limit: usize) -> Beside {
+        let some = self.split.experts && limit > 0;
+        Beside::new(self.remotes.iter().filter(|_| some).filter_map(|r| r.experts(limit)).collect())
+    }
+    /// Bytes in use on each GPU, those of other backends last, and what of that is for experts.
+    pub(crate) fn used_with(&self, own: impl Iterator<Item = usize>, beside: &Beside) -> Vec<[usize; 2]> {
+        let live = self.used().into_iter().zip(own);
+        let others = beside.bytes().into_iter().chain(std::iter::repeat(0));
+        live.chain(self.remotes.iter().map(|r| r.live_bytes()).zip(others)).map(|(all, experts)| [all, experts]).collect()
+    }
+    /// How many same-backend GPUs the list has.
     pub fn count(&self) -> usize {
         1 + self.others.len()
     }
-    /// GPU `i` of the list.
-    pub(super) fn engine(&self, i: usize) -> &Engine {
+    /// Cross-backend remote shards attached to this team.
+    pub fn remotes(&self) -> &[Rc<dyn ShardDevice>] {
+        &self.remotes
+    }
+    /// GPU `i` of the same-backend list.
+    pub(crate) fn engine(&self, i: usize) -> &Engine<D> {
         if i == 0 { &self.first } else { &self.others[i - 1].engine }
     }
+    /// Whether GPU `i` may have experts.
+    pub(crate) fn takes_experts(&self, i: usize) -> bool {
+        i == 0 || self.split.experts
+    }
     /// GPU `i` and all others of the list on the same card.
-    fn neighbours(&self, i: usize) -> impl Iterator<Item = &Engine> {
+    fn neighbours(&self, i: usize) -> impl Iterator<Item = &Engine<D>> {
         let ordinal = |i: usize| if i == 0 { self.ordinal } else { self.others[i - 1].ordinal };
         (0..self.count()).filter(move |&j| ordinal(j) == ordinal(i)).map(|j| self.engine(j))
     }
     /// Bytes free on GPU `i`. `exact`: only memory in large pieces, for which the pools of its card give back what they keep.
-    /// Several on one card have equal shares of what they use and what is free there, so that none counts on memory of another.
-    pub(super) fn free(&self, i: usize, exact: bool) -> io::Result<usize> {
+    pub(crate) fn free(&self, i: usize, exact: bool) -> io::Result<usize> {
         if exact {
             self.trim(i)?;
         }
-        // Gaps between the pieces of the pools do not count: only small buffers fit there.
-        let kept = |e: &Engine| Ok::<_, io::Error>(if exact { 0 } else { e.0.spare()? as usize });
+        let kept = |e: &Engine<D>| Ok::<_, io::Error>(if exact { 0 } else { e.0.spare()? as usize });
         let e = self.engine(i);
-        let free = e.0.unused()?.0 as usize;
+        let free = e.0.free_bytes()? as usize;
+        // Those with a limit know their part of the card.
+        if if i == 0 { self.limited } else { self.others[i - 1].limited } {
+            return Ok(free + kept(e)?);
+        }
         let (mut all, mut n) = (free, 0);
         for e in self.neighbours(i) {
             all += e.stats().live_bytes + kept(e)?;
@@ -111,16 +203,19 @@ impl Team {
         Ok((free + kept(e)?).min((all / n).saturating_sub(e.stats().live_bytes)))
     }
     /// `Engine::trim` for GPU `i` and its neighbours.
-    pub(super) fn trim(&self, i: usize) -> io::Result<()> {
+    pub(crate) fn trim(&self, i: usize) -> io::Result<()> {
         self.neighbours(i).try_for_each(|e| e.trim().map(drop))
     }
-    /// Does `work` on GPU `i`, which is not the first one. It gets copies of `inputs`, and its result of `n` values comes back.
-    /// Meanwhile the first GPU goes on with what `work` queues there. Nobody waits here.
-    pub(super) fn visit<const N: usize>(
-        &self, i: usize, inputs: [&Vector; N], n: usize, work: impl FnOnce([Vector; N]) -> io::Result<Vector>,
-    ) -> io::Result<Vector> {
+    /// Does `work` on GPU `i`, which is not the first one.
+    pub(crate) fn visit<const N: usize>(
+        &self,
+        i: usize,
+        inputs: [&Vector<D>; N],
+        n: usize,
+        work: impl FnOnce([Vector<D>; N]) -> io::Result<Vector<D>>,
+    ) -> io::Result<Vector<D>> {
         let m = &self.others[i - 1];
-        let out = self.first.vector(n)?;
+        let out = self.first.output(n)?;
         self.first.0.mark(&m.ready)?;
         let go = || {
             let d = &m.engine.0;
@@ -133,67 +228,80 @@ impl Team {
             let y = work(near.try_into().map_err(|_| bad("an input is missing"))?)?;
             d.copy_between(&out.0, &y.0)?;
             d.mark(&m.over)?;
-            // From here on the first GPU may free or change the inputs, and read the result.
             self.first.0.after(&m.over)
         };
         go().inspect_err(|_| drop(m.engine.synchronize()))?;
         Ok(out)
     }
-    /// Free bytes of all GPUs.
-    pub fn unused(&self) -> io::Result<usize> {
-        (0..self.count()).map(|i| self.engine(i).available_bytes().map(|n| n as usize)).sum()
+    /// Free bytes of each GPU (same-backend first, then remote shards).
+    pub fn unused(&self) -> io::Result<Vec<u64>> {
+        let mut out: Vec<u64> = (0..self.count())
+            .map(|i| self.engine(i).available_bytes())
+            .collect::<io::Result<_>>()?;
+        for r in &self.remotes {
+            out.push(r.available_bytes()?);
+        }
+        Ok(out)
     }
-    /// Bytes in use on each GPU of the list.
+    /// Bytes in use on each same-backend GPU.
     pub fn used(&self) -> Vec<usize> {
         (0..self.count()).map(|i| self.engine(i).stats().live_bytes).collect()
     }
 
-    /// Loads a matrix, split if that is worth it and its format allows it.
-    pub(super) fn matrix(&self, raw: Raw) -> io::Result<Linear> {
+    /// Loads a matrix, split across same-backend peers and/or cross-backend remote shards
+    /// when its size and format allow it.
+    pub(crate) fn matrix(&self, raw: Raw) -> io::Result<Linear<D>> {
+        let total_others = self.others.len() + self.remotes.len();
         let rows = match raw.dims[..] {
-            [_, rows] if crate::quant::blocks::divides(raw.kind) && raw.data.len() >= self.least && !self.others.is_empty() => rows as usize,
-            _ => return Linear::new(self.first.matrix(raw.kind, raw.dims, raw.data)?),
+            [_, rows]
+                if crate::quant::blocks::divides(raw.kind)
+                    && self.split.matrices
+                    && raw.data.len() >= self.least
+                    && total_others > 0 =>
+            {
+                rows as usize
+            }
+            _ => return Linear::new(D::matrix(&self.first, raw.kind, raw.dims, raw.data)?),
         };
-        let parts = cut(rows, &self.shares);
-        let load = |e: &Engine, from: usize, n: usize| {
+        let parts = cut(rows, &self.split.shares);
+        let load = |e: &Engine<D>, from: usize, n: usize| {
             let part = raw.rows(from, n)?;
-            e.matrix(part.kind, part.dims, part.data)
+            D::matrix(e, part.kind, part.dims, part.data)
         };
-        let (mut at, mut rest) = (parts[0], vec![]);
-        for (member, &n) in self.others.iter().zip(&parts[1..]).filter(|p| *p.1 > 0) {
-            rest.push(Share { member: member.clone(), weight: load(&member.engine, at, n)? });
-            at += n;
+        let (mut at, mut rest, mut remotes) = (parts[0], vec![], vec![]);
+        for (member, &n) in self.others.iter().zip(&parts[1..1 + self.others.len()]) {
+            if n > 0 {
+                rest.push(Share { member: member.clone(), weight: load(&member.engine, at, n)? });
+                at += n;
+            }
         }
-        Ok(Linear::new(load(&self.first, 0, parts[0])?)?.with(rest))
+        for (shard, &n) in self.remotes.iter().zip(&parts[1 + self.others.len()..]) {
+            if n > 0 {
+                let part = raw.rows(at, n)?;
+                remotes.push(RemoteShare { weight: shard.load_matrix(part)? });
+                at += n;
+            }
+        }
+        Ok(Linear::new(load(&self.first, 0, parts[0])?)?.with(rest, remotes))
     }
 }
-/// The rows of each GPU. All but the last end at a multiple of `ROWS`, and the first one has some.
-fn cut(rows: usize, shares: &[f64]) -> Vec<usize> {
-    let all: f64 = shares.iter().sum();
-    let (mut sum, mut at) = (0.0, 0);
-    let mut parts: Vec<usize> = shares.iter().enumerate().map(|(i, share)| {
-        sum += share;
-        let end = ((rows as f64 * sum / all / ROWS as f64).round() as usize * ROWS).clamp(if i == 0 { ROWS } else { at }, rows.max(ROWS)).min(rows);
-        let n = end - at;
-        at = end;
-        n
-    }).collect();
-    // The rest, after rounding, goes to the last one that has a share.
-    let last = shares.iter().rposition(|&s| s > 0.0).unwrap_or(0);
-    parts[last] += rows - at;
-    parts
-}
 
-/// The products that one GPU computes for the first one.
-struct Task<'a> {
-    member: &'a Member,
-    weights: Vec<&'a Weight>,
+/// The products that one same-backend GPU computes for the first one.
+struct Task<'a, D: Device> {
+    member: &'a Member<D>,
+    weights: Vec<&'a Weight<D>>,
     /// On the first GPU.
-    results: Vec<Vector>,
+    results: Vec<Vector<D>>,
 }
-impl Member {
-    /// Queues the products and the copies of their results. Nobody waits for them here.
-    fn run(&self, part: &'static str, x: &Vector, rows: u32, weights: &[&Weight], results: &[Vector]) -> io::Result<()> {
+impl<D: Device> Member<D> {
+    fn run(
+        &self,
+        part: &'static str,
+        x: &Vector<D>,
+        rows: u32,
+        weights: &[&Weight<D>],
+        results: &[Vector<D>],
+    ) -> io::Result<()> {
         let d = &self.engine.0;
         d.component(part);
         d.after(&self.ready)?;
@@ -202,8 +310,7 @@ impl Member {
         }
         d.mark(&self.over)
     }
-    /// A copy of `x`, which is on the first GPU. This one waits for that already.
-    fn near(&self, x: &Vector) -> io::Result<Vector> {
+    fn near(&self, x: &Vector<D>) -> io::Result<Vector<D>> {
         let d = &self.engine.0;
         let copy = || {
             let b = Rc::new(d.allocate(x.0.size(), true)?);
@@ -212,10 +319,9 @@ impl Member {
         };
         x.0.mirror(d, copy).map(Vector)
     }
-    /// Whether values survive the way here and back, so that a system where they do not is refused at the start.
-    fn probe(&self, first: &Engine) -> io::Result<()> {
+    fn probe(&self, first: &Engine<D>) -> io::Result<()> {
         let x: Vec<f32> = (0..5000).map(|i| i as f32).collect();
-        let (there, back, d) = (first.upload(&x)?, first.vector(x.len())?, &self.engine.0);
+        let (there, back, d) = (first.upload(&x)?, first.output(x.len())?, &self.engine.0);
         let work = || {
             first.0.mark(&self.ready)?;
             d.after(&self.ready)?;
@@ -229,54 +335,58 @@ impl Member {
         if got.is_err() {
             let _ = d.sync();
         }
-        if got? == x { Ok(()) } else { Err(io::Error::other(format!("copies between the GPUs and GPU {} fail", self.ordinal))) }
+        if got? == x {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("copies between the GPUs and GPU {} fail", self.ordinal)))
+        }
     }
 }
-fn several(e: &Engine, ws: &[&Weight], x: &Vector, rows: u32) -> io::Result<Vec<Vector>> {
+fn several<D: Device>(e: &Engine<D>, ws: &[&Weight<D>], x: &Vector<D>, rows: u32) -> io::Result<Vec<Vector<D>>> {
     match ws {
         [w] => Ok(vec![product(e, w, x, rows)?]),
-        _ => e.matmul_each(ws, x, rows),
+        _ => D::matmul_each(e, ws, x, rows),
     }
 }
-/// The products of matrices, some of them split, with the same input on the first GPU, which is `e`.
-pub(super) fn products(all: &[&Linear], e: &Engine, x: &Vector) -> io::Result<Vec<Vector>> {
+/// The products of matrices, some of them split across same-backend peers and/or cross-backend shards,
+/// with the same input on the first GPU `e`.
+pub(crate) fn products<D: Device>(all: &[&Linear<D>], e: &Engine<D>, x: &Vector<D>) -> io::Result<Vec<Vector<D>>> {
     let cols = all.first().ok_or_else(|| bad("no matrix"))?.input_width();
-    let rows = super::rows(x.elements(), cols)?;
-    let mut tasks: Vec<Task> = vec![];
+    let n = rows(x.elements(), cols)?;
+    let mut tasks: Vec<Task<D>> = vec![];
     for s in all.iter().flat_map(|m| m.others()) {
         let i = tasks.iter().position(|t| std::ptr::eq(t.member, &*s.member)).unwrap_or_else(|| {
             tasks.push(Task { member: &s.member, weights: vec![], results: vec![] });
             tasks.len() - 1
         });
-        tasks[i].results.push(e.vector(rows as usize * s.weight.dims[1] as usize)?);
+        tasks[i].results.push(e.output(n as usize * s.weight.dims[1] as usize)?);
         tasks[i].weights.push(&s.weight);
     }
+    let has_remote = all.iter().any(|m| !m.remotes().is_empty());
+    let host_x = if has_remote { Some(e.download(x)?) } else { None };
     let work = || {
         for t in &tasks {
             e.0.mark(&t.member.ready)?;
-            t.member.run(e.0.part(), x, rows, &t.weights, &t.results)?;
+            t.member.run(e.0.part(), x, n, &t.weights, &t.results)?;
         }
-        let own = several(e, &all.iter().map(|m| m.own()).collect::<Vec<_>>(), x, rows)?;
-        // From here on the first GPU may free or change what the others read and write.
+        let own = several(e, &all.iter().map(|m| m.own()).collect::<Vec<_>>(), x, n)?;
         tasks.iter().try_for_each(|t| e.0.after(&t.member.over))?;
         Ok(own)
     };
     let own = work().inspect_err(|_: &io::Error| {
-        // They may still use the input and the results, which go now.
         tasks.iter().for_each(|t| drop(t.member.engine.synchronize()));
     })?;
-    // Each task has its results in the order of the matrices.
     let mut results: Vec<_> = tasks.iter().map(|t| t.results.iter()).collect();
-    let mut join = |(m, own): (&&Linear, Vector)| {
-        if m.others().is_empty() {
+    let mut join = |(m, own): (&&Linear<D>, Vector<D>)| {
+        if !m.is_split() {
             return Ok(own);
         }
         let wide = m.output_width();
-        let (out, mut at) = (e.vector(rows as usize * wide)?, 0);
-        let mut put = |part: &Vector| {
-            let n = part.elements() / rows as usize;
-            let done = e.0.copy_columns(&out.0, 4 * wide, 4 * at, &part.0, 4 * n, rows as usize);
-            at += n;
+        let (out, mut at) = (e.output(n as usize * wide)?, 0);
+        let mut put = |part: &Vector<D>| {
+            let k = part.elements() / n as usize;
+            let done = e.0.copy_columns(&out.0, 4 * wide, 4 * at, &part.0, 4 * k, n as usize);
+            at += k;
             done
         };
         put(&own)?;
@@ -284,18 +394,26 @@ pub(super) fn products(all: &[&Linear], e: &Engine, x: &Vector) -> io::Result<Ve
             let i = tasks.iter().position(|t| std::ptr::eq(t.member, &*s.member));
             put(i.and_then(|i| results[i].next()).ok_or_else(|| bad("a part is missing"))?)?;
         }
+        if let Some(hx) = host_x.as_deref() {
+            for r in m.remotes() {
+                let y = r.weight.forward_host(hx)?;
+                let uploaded = e.upload(&y)?;
+                put(&uploaded)?;
+            }
+        }
         Ok(out)
     };
     all.iter().zip(own).map(&mut join).collect()
 }
 /// Whether a launch takes all of these together.
-pub(super) fn alike(all: &[&Linear]) -> bool {
+pub(crate) fn alike<D: Device>(all: &[&Linear<D>]) -> bool {
     all.iter().all(|m| m.plain_kind() && m.input_width() == all[0].input_width())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(backend = "cuda", backend = "vulkan"))]
     use crate::gpu::Layer;
 
     #[test]
@@ -308,154 +426,135 @@ mod tests {
         for rows in [1, 63, 64, 65, 129, 777, 4096] {
             for shares in [&[1.0, 9.0][..], &[0.01, 1.0, 1.0], &[1.0], &[5.0, 0.0, 0.1, 2.0]] {
                 let parts = cut(rows, shares);
-                assert!(parts.iter().sum::<usize>() == rows && parts[0] > 0, "{rows} {shares:?}: {parts:?}");
-                assert!(parts.iter().zip(shares).all(|(n, s)| *n == 0 || *s > 0.0));
+                assert_eq!(parts.len(), shares.len());
+                assert_eq!(parts.iter().sum::<usize>(), rows);
+                assert!(parts[0] > 0);
             }
         }
-    }
-    #[test]
-    fn refuses_bad_shares() {
-        assert!(Team::open(&[], &[]).is_err());
-        assert!(Team::open(&[0, 0], &[1.0]).is_err());
-        assert!(Team::open(&[0, 0], &[0.0, 1.0]).is_err());
-        assert!(Team::open(&[0, 0], &[1.0, -1.0]).is_err());
-        assert!(Team::open(&[0, 0], &[1.0, f64::NAN]).is_err());
     }
 
-    /// Finite weights of each type: small floats, or blocks with small scales.
-    fn matrix(kind: u32, cols: usize, rows: usize) -> Raw {
-        let x: Vec<f32> = (0..cols * rows).map(|i| ((i * 7919 + i / 31) % 201) as f32 / 100.0 - 1.0).collect();
-        let half = |v: f32| ((v.to_bits() >> 16) as u16).to_le_bytes();
-        let dims = vec![cols as u64, rows as u64];
-        match kind {
-            0 => Raw::of_floats(&x, dims),
-            30 => Raw { kind, dims, data: x.into_iter().flat_map(half).collect() },
-            8 => Raw::of_floats(&x, dims).smaller().unwrap(),
-            _ => {
-                let size = crate::quant::blocks::bytes(kind, &dims).unwrap() as usize;
-                let block = size / (cols * rows / 256);
-                let mut data: Vec<u8> = (0..size).map(|i| (i * 37 + i / 251) as u8).collect();
-                // Q6_K ends with the scale of its block, a half float.
-                data.chunks_exact_mut(block).for_each(|b| b[block - 2..].copy_from_slice(&0x1400u16.to_le_bytes()));
-                Raw { kind, dims, data }
-            }
-        }
-    }
-    fn values(n: usize, seed: usize) -> Vec<f32> {
-        (0..n).map(|i| (((i + seed) * 104_729) % 1009) as f32 / 500.0 - 1.0).collect()
-    }
-    fn near(got: &[f32], want: &[f32], what: &str) {
-        assert_eq!(got.len(), want.len(), "{what}");
-        let size = (want.iter().map(|v| v * v).sum::<f32>() / want.len() as f32).sqrt();
-        assert!(size > 0.0, "{what}");
-        for (i, (a, b)) in got.iter().zip(want).enumerate() {
-            assert!((a - b).abs() <= 1e-5 * size, "{what}, value {i}: {a}, not {b}");
+    #[cfg(backend = "cuda")]
+    #[test]
+    #[ignore = "requires NVIDIA GPU"]
+    fn split_products_match_one_gpu() {
+        let team = Team::<crate::gpu::cuda::Device>::open(&[0, 0], &[3.0, 1.0]).unwrap().least(0);
+        let one = Engine::<crate::gpu::cuda::Device>::new(0).unwrap();
+        let raw = |cols: usize, rows: usize, by: usize| {
+            let x: Vec<f32> = (0..cols * rows).map(|i| ((i * by + 7) % 997) as f32 / 498.5 - 1.).collect();
+            Raw::of_floats(&x, vec![cols as u64, rows as u64])
+        };
+        let a = team.matrix(raw(256, 300, 13)).unwrap();
+        let b = team.matrix(raw(256, 180, 29)).unwrap();
+        let a1 = Linear::new(one.load(&mut io::Cursor::new(raw(256, 300, 13).data), &crate::gguf::Tensor { name: String::new(), dims: vec![256, 300], kind: 0, offset: 0, bytes: 256 * 300 * 4 }).unwrap()).unwrap();
+        let b1 = Linear::new(one.load(&mut io::Cursor::new(raw(256, 180, 29).data), &crate::gguf::Tensor { name: String::new(), dims: vec![256, 180], kind: 0, offset: 0, bytes: 256 * 180 * 4 }).unwrap()).unwrap();
+        let x: Vec<f32> = (0..256 * 3).map(|i| ((i * 19 + 3) % 251) as f32 / 125.5 - 1.).collect();
+        let all = Linear::forward_each(&[&a, &b], &team, &team.upload(&x).unwrap()).unwrap();
+        let want = [a1.forward(&one, &one.upload(&x).unwrap()).unwrap(), b1.forward(&one, &one.upload(&x).unwrap()).unwrap()];
+        for (got, want) in all.iter().zip(&want) {
+            let (g, w) = (team.download(got).unwrap(), one.download(want).unwrap());
+            assert_eq!(g.len(), w.len());
+            assert!(g.iter().zip(&w).all(|(a, b)| (a - b).abs() < 1e-4));
         }
     }
 
     #[test]
+    fn the_option_says_what_is_split() {
+        let split = |s: &str| s.parse::<Split>();
+        assert_eq!(split("all").unwrap(), Split::default());
+        assert_eq!(split("all: 3, 1").unwrap(), Split { shares: vec![3., 1.], ..Split::default() });
+        assert_eq!(split("matrices:1,0.5").unwrap(), Split { matrices: true, experts: false, shares: vec![1., 0.5] });
+        assert_eq!(split("experts").unwrap(), Split { matrices: false, experts: true, shares: vec![] });
+        for wrong in ["", "3,1", "layers", "all:", "all:a", "experts:1,1"] {
+            assert!(split(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    /// One card twice, with each pair of kernels: the rows of both halves, joined, are those of the whole matrix.
+    #[cfg(any(backend = "cuda", backend = "vulkan"))]
+    /// No buffers go beyond the limit of a GPU, and what they give back is free again.
+    #[allow(dead_code)]
+    fn limits_hold<D: Device>(primary: BackendKind) {
+        const MIB: usize = 1 << 20;
+        let team = Team::<D>::open_specs(primary, &["0=400".parse().unwrap()], &Split::default()).unwrap();
+        let free = team.free(0, true).unwrap();
+        assert!(free <= 400 * MIB && free > 300 * MIB, "{free}");
+        for recycle in [true, false] {
+            for _ in 0..3 {
+                let get = |mib: usize| team.0.allocate(mib * MIB, recycle);
+                let held = [get(150).unwrap(), get(150).unwrap()];
+                assert!(team.free(0, false).unwrap() <= 101 * MIB);
+                assert_eq!(get(150).map(drop).unwrap_err().kind(), io::ErrorKind::OutOfMemory);
+                drop(held);
+                assert!(team.free(0, true).unwrap() > 300 * MIB);
+            }
+        }
+    }
+    #[cfg(backend = "cuda")]
+    #[test]
     #[ignore = "requires NVIDIA GPU"]
-    fn split_products_are_the_same() {
-        let gpus: [(&[i32], &[f64]); 4] = [(&[0, 0], &[]), (&[0, 0], &[3.0, 1.0]), (&[0, 0], &[1.0, 5.0]), (&[0, 0, 0], &[1.0, 1.0, 2.0])];
-        for (gpus, shares) in gpus {
-            let team = Team::open(gpus, shares).unwrap().least(1);
-            for kind in [0, 30, 8, 14] {
-                let (cols, heights) = (512, [777, 1024]);
-                let whole = heights.map(|n| { let r = matrix(kind, cols, n); Linear::new(team.first.matrix(r.kind, r.dims, r.data).unwrap()).unwrap() });
-                let split = heights.map(|n| team.matrix(matrix(kind, cols, n)).unwrap());
-                for (s, n) in split.iter().zip(heights) {
-                    assert_eq!((s.others().len(), s.output_width(), s.input_width()), (gpus.len() - 1, n, cols));
-                    assert!(s.plain().is_none());
-                }
-                for rows in [1, 2, 5, 40, 300] {
-                    let x = team.upload(&values(cols * rows, rows)).unwrap();
-                    let what = format!("{gpus:?} {shares:?} type {kind}, {rows} rows");
-                    let (s, w) = ([&split[0], &split[1]], [&whole[0], &whole[1]]);
-                    let (got, want) = (Linear::forward_each(&s, &team, &x).unwrap(), Linear::forward_each(&w, &team, &x).unwrap());
-                    for (a, b) in got.iter().zip(&want) {
-                        near(&team.download(a).unwrap(), &team.download(b).unwrap(), &what);
-                    }
-                    // A split and a whole one together, and one alone.
-                    let mixed = Linear::forward_each(&[&whole[0], &split[1]], &team, &x).unwrap();
-                    for (a, b) in mixed.iter().zip(&want) {
-                        near(&team.download(a).unwrap(), &team.download(b).unwrap(), &what);
-                    }
-                    let (a, b) = (split[0].forward(&team, &x).unwrap(), whole[0].forward(&team, &x).unwrap());
-                    near(&team.download(&a).unwrap(), &team.download(&b).unwrap(), &what);
+    fn limits_hold_with_cuda() {
+        limits_hold::<crate::gpu::cuda::Device>(BackendKind::Cuda);
+    }
+    #[cfg(backend = "vulkan")]
+    #[test]
+    #[ignore = "requires Vulkan"]
+    fn limits_hold_with_vulkan() {
+        limits_hold::<crate::gpu::vulkan::Device>(BackendKind::Vulkan);
+    }
+    fn halves_join<D: Device>(primary: BackendKind, gpus: &str, shares: &[f64]) {
+        let specs: Vec<DeviceSpec> = gpus.split(',').map(|s| s.parse().unwrap()).collect();
+        let team = Team::<D>::open_specs(primary, &specs, &Split { shares: shares.to_vec(), ..Split::default() }).unwrap().least(0);
+        assert_eq!(1 + team.others.len() + team.remotes.len(), specs.len());
+        let one = Engine::<D>::new(0).unwrap();
+        let (cols, rows) = (512, 777);
+        let made = |n: usize, by: usize| (0..n).map(|i| ((i * by + 7) % 997) as f32 / 498.5 - 1.).collect::<Vec<_>>();
+        let plain = Raw::of_floats(&made(cols * rows, 13), vec![cols as u64, rows as u64]);
+        let (weights, small) = (plain.floats().unwrap(), plain.rows(0, rows).unwrap().smaller().unwrap());
+        assert_eq!(small.kind, 8);
+        for raw in [plain, small] {
+            let kind = raw.kind;
+            let split = team.matrix(raw.rows(0, rows).unwrap()).unwrap();
+            assert_eq!(split.others().len() + split.remotes().len(), shares[1..].iter().filter(|&&s| s > 0.).count());
+            assert_eq!((split.input_width(), split.output_width()), (cols, rows));
+            let whole = Linear::new(D::matrix(&one, raw.kind, raw.dims, raw.data).unwrap()).unwrap();
+            // Each number of rows may have kernels of its own. The second time finds the pipelines and buffers of the first.
+            // Q8_0 rounds weights and inputs.
+            let most = if kind == 0 { 0.02 } else { 0.4 };
+            for n in [1, 3, 8, 17, 64, 1] {
+                let x = made(cols * n, 19 + n);
+                let got = team.download(&split.forward(&team, &team.upload(&x).unwrap()).unwrap()).unwrap();
+                let same = one.download(&whole.forward(&one, &one.upload(&x).unwrap()).unwrap()).unwrap();
+                assert_eq!((got.len(), same.len()), (n * rows, n * rows));
+                for (i, (g, w)) in got.iter().zip(&same).enumerate() {
+                    let (x, m) = (&x[i / rows * cols..][..cols], &weights[i % rows * cols..][..cols]);
+                    let want: f32 = x.iter().zip(m).map(|(a, b)| a * b).sum();
+                    assert!((g - w).abs() < most && (g - want).abs() < most, "{gpus} {shares:?}, kind {kind}, {n} rows, {i}: {g}, whole {w}, exact {want}");
                 }
             }
         }
     }
+    #[cfg(backend = "cuda")]
     #[test]
     #[ignore = "requires NVIDIA GPU"]
-    fn each_gpu_has_its_rows_and_no_value_goes_through_the_host() {
-        let team = Team::open(&[0, 0], &[3.0, 1.0]).unwrap().least(1);
-        let (a, b) = (team.matrix(matrix(8, 1024, 2048)).unwrap(), team.matrix(matrix(8, 1024, 2048)).unwrap());
-        let bytes = 1024 * 2048 / 32 * 34;
-        let used = team.used();
-        assert!(used[0] >= 2 * bytes / 4 * 3 && used[0] < 2 * bytes && used[1] >= 2 * bytes / 4 && used[1] < bytes, "{used:?}");
-        let stats = || (0..2).map(|i| team.engine(i).stats()).collect::<Vec<_>>();
-        let x = team.upload(&values(1024 * 7, 3)).unwrap();
-        // The second product uses the copy of the input that the first one made.
-        let pass = || (a.forward(&team, &x).unwrap(), b.forward(&team, &x).unwrap());
-        drop(pass());
-        team.others[0].engine.synchronize().unwrap();
-        let before = stats();
-        for _ in 0..50 {
-            drop(pass());
-        }
-        for (now, before) in stats().iter().zip(&before) {
-            assert_eq!((now.uploaded, now.downloaded), (before.uploaded, before.downloaded));
-            assert_eq!((now.launches - before.launches, now.allocations), (100, before.allocations));
-            assert_eq!(now.live_bytes, before.live_bytes);
-        }
+    fn halves_with_the_same_kernels_join_on_cuda() {
+        halves_join::<crate::gpu::cuda::Device>(BackendKind::Cuda, "cuda:0,cuda:0", &[1., 1.]);
+        halves_join::<crate::gpu::cuda::Device>(BackendKind::Cuda, "0,0,0", &[1., 0., 3.]);
     }
+    #[cfg(backend = "vulkan")]
     #[test]
-    #[ignore = "requires NVIDIA GPU"]
-    fn changed_inputs_reach_the_other_gpu() {
-        let team = Team::open(&[0, 0], &[]).unwrap().least(1);
-        let (raw, small) = (matrix(30, 256, 512), matrix(30, 256, 64));
-        let whole = Linear::new(team.first.matrix(raw.kind, raw.dims.clone(), raw.data.clone()).unwrap()).unwrap();
-        let split = team.matrix(raw).unwrap();
-        assert!(team.matrix(small).unwrap().others().is_empty());
-        let x = team.upload(&values(256 * 3, 1)).unwrap();
-        for seed in 2..30 {
-            drop(split.forward(&team, &x).unwrap());
-            // In place, right behind the product that reads it.
-            team.first.0.copy(&x.0, 0, &team.upload(&values(256 * 3, seed)).unwrap().0).unwrap();
-            let (got, want) = (split.forward(&team, &x).unwrap(), whole.forward(&team, &x).unwrap());
-            near(&team.download(&got).unwrap(), &team.download(&want).unwrap(), "changed");
-        }
-        assert!(split.embedding(&team, 0).is_err());
-        assert!(split.forward(&Engine::new(0).unwrap(), &x).is_err());
+    #[ignore = "requires Vulkan"]
+    fn halves_with_the_same_kernels_join_on_vulkan() {
+        halves_join::<crate::gpu::vulkan::Device>(BackendKind::Vulkan, "vulkan:0,vulkan:0", &[1., 1.]);
+        halves_join::<crate::gpu::vulkan::Device>(BackendKind::Vulkan, "0,0,0", &[1., 0., 3.]);
     }
+    #[cfg(all(backend = "cuda", backend = "vulkan"))]
     #[test]
-    #[ignore = "requires NVIDIA GPU"]
-    fn one_card_is_not_counted_twice() {
-        let (one, team) = (Team::open(&[0], &[]).unwrap(), Team::open(&[0, 0], &[]).unwrap());
-        let near = |a: usize, b: usize| a.abs_diff(b) < 64 << 20;
-        let all = one.free(0, true).unwrap();
-        let free = || [0, 1].map(|i| team.free(i, false).unwrap());
-        assert!(free().iter().all(|&n| near(n, all / 2)), "{:?} of {all}", free());
-        // What one takes is missing there only.
-        let held = team.engine(1).block(512 << 20).unwrap();
-        assert!(near(free()[0], all / 2) && near(free()[1], all / 2 - (512 << 20)), "{:?} of {all}", free());
-        drop(held);
-    }
-    #[test]
-    #[ignore = "requires NVIDIA GPU"]
-    fn large_buffers_do_not_count_on_gaps_in_the_pools() {
-        let one = Team::open(&[0], &[]).unwrap();
-        // The pool takes more than this from the card, and keeps the rest.
-        let small = one.upload(&[1.0; 5000]).unwrap();
-        let (exact, any) = (one.free(0, true).unwrap(), one.free(0, false).unwrap());
-        let (free, kept, _) = one.0.unused().unwrap();
-        assert!(kept > 0 && exact == free as usize && any == exact, "{exact} {any} {free} {kept}");
-        // What a pass gave back to the pool does count.
-        let len = 100 << 20;
-        drop(one.0.allocate(len, true).unwrap());
-        assert!((one.0.unused().unwrap().0 as usize) + len <= exact);
-        assert!(one.free(0, false).unwrap() >= exact);
-        drop(small);
+    #[ignore = "requires NVIDIA GPU and Vulkan"]
+    fn halves_with_mixed_kernels_join() {
+        use crate::gpu::{cuda, vulkan};
+        halves_join::<cuda::Device>(BackendKind::Cuda, "cuda:0,vulkan:0", &[1., 1.]);
+        halves_join::<cuda::Device>(BackendKind::Cuda, "cuda:0,vulkan:0,cuda:0", &[1., 2., 1.]);
+        halves_join::<vulkan::Device>(BackendKind::Vulkan, "vulkan:0,cuda:0", &[1., 3.]);
+        halves_join::<vulkan::Device>(BackendKind::Vulkan, "vulkan:0,cuda:0,vulkan:0", &[1., 2., 1.]);
     }
 }

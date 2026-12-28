@@ -596,6 +596,126 @@ fn quantized_caches_stay_close() {
     quantized(|| Cpu);
 }
 
+#[cfg(backend = "vulkan")]
+mod vulkan {
+    use super::*;
+    use crate::gpu::vulkan::{Engine, compute::Vulkan};
+
+    fn card(limit: usize) -> Vulkan {
+        Vulkan::new(&Engine::new(0).unwrap(), limit)
+    }
+    fn expert_bytes() -> usize {
+        4 * (LATENT + FF) + 2 * exl3::trellis_bytes(LATENT, FF, 4)
+    }
+    #[test]
+    #[ignore = "requires Vulkan"]
+    fn experts_on_two_devices() {
+        use crate::engine::gpu::Gpu;
+        let team = Vulkan::open(&[0, 0], &[]).unwrap();
+        let m = check(Vulkan::on(team, 20 * expert_bytes()));
+        assert!(m.compute.used().iter().all(|card| card[1] > 0));
+    }
+    /// Every matrix is split, and the experts are on the first GPU, in RAM or on both.
+    #[cfg(backend = "cuda")]
+    #[test]
+    #[ignore = "requires NVIDIA GPU and Vulkan"]
+    fn mixed_kernels_on_one_card() {
+        use crate::engine::gpu::Gpu;
+        for limit in [usize::MAX, 20 * expert_bytes(), 0] {
+            let some = |used: Vec<[usize; 2]>| {
+                assert!(used.len() == 2 && used[1][0] > 0 && (used[1][1] > 0) == (limit > 0 && limit < usize::MAX), "{limit}: {used:?}");
+            };
+            some(check(mixed::<Vulkan>("vulkan:0=3500,cuda:0=3500", "all", limit, |t| t.least(1))).compute.used());
+            some(check(mixed::<Cuda>("cuda:0=3500,vulkan:0=3500", "all", limit, |t| t.least(1))).compute.used());
+        }
+    }
+    #[cfg(backend = "cuda")]
+    use crate::gpu::compute::Cuda;
+    #[cfg(backend = "cuda")]
+    fn mixed<C: crate::engine::gpu::Gpu>(gpus: &str, split: &str, limit: usize, small: impl Fn(C::Team) -> C::Team) -> C {
+        let specs: Vec<_> = gpus.split(',').map(|s| s.parse().unwrap()).collect();
+        C::on(small(C::open_specs(&specs, &split.parse().unwrap()).unwrap()), limit)
+    }
+    /// Experts alone on two backends: repeated passes take no more memory on either, and both serve their layers.
+    #[cfg(backend = "cuda")]
+    #[test]
+    #[ignore = "requires NVIDIA GPU and Vulkan"]
+    fn experts_on_two_backends() {
+        fn run<C: crate::engine::gpu::Gpu>(gpus: &str) {
+            let m = check(mixed::<C>(gpus, "experts", 20 * expert_bytes(), |t| t));
+            let mut s = Decoder::sequence(&m, 64).unwrap();
+            let mut pass = |n: u32| {
+                (0..n).for_each(|t| drop(Decoder::read(&m, &mut [(&mut s, &[t % 40])]).unwrap()));
+                m.compute.used()
+            };
+            let used = pass(20);
+            assert!(used.len() == 2 && used.iter().all(|u| u[1] > 0), "{used:?}");
+            assert_eq!(pass(10), pass(10));
+            m.compute.timelines(true).unwrap();
+            pass(4);
+            let times = m.compute.timelines(false).unwrap();
+            assert!(times.len() == 2 && times.iter().all(|t| !t.is_empty()));
+        }
+        run::<Vulkan>("vulkan:0=3500,cuda:0=3500");
+        run::<Cuda>("cuda:0=3500,vulkan:0=3500");
+    }
+    /// With `matrices` all experts are on the first GPU, and with `experts` only they are on the second.
+    fn split_parts<C: crate::engine::gpu::Gpu>(small: impl Fn(C::Team) -> C::Team) {
+        let used = |split: &str| {
+            let specs: Vec<_> = "0,0".split(',').map(|s| s.parse().unwrap()).collect();
+            let team = small(C::open_specs(&specs, &split.parse().unwrap()).unwrap());
+            check(C::on(team, 20 * expert_bytes())).compute.used()
+        };
+        let [both, matrices, experts] = ["all", "matrices", "experts"].map(used);
+        assert!(both[0][1] > 0 && both[1][1] > 0, "{both:?}");
+        assert!(matrices[0][1] > 0 && matrices[1][1] == 0 && matrices[1][0] > 0, "{matrices:?}");
+        assert!(experts[1][1] > 0 && experts[1][0] < both[1][0] && experts[0][0] > both[0][0], "{experts:?}");
+    }
+    #[test]
+    #[ignore = "requires Vulkan"]
+    fn each_part_can_be_split() {
+        split_parts::<Vulkan>(|t| t.least(1));
+    }
+    #[cfg(backend = "cuda")]
+    #[test]
+    #[ignore = "requires NVIDIA GPU"]
+    fn each_part_can_be_split_on_cuda() {
+        split_parts::<crate::gpu::compute::Cuda>(|t| t.least(1));
+    }
+    #[test]
+    #[ignore = "requires Vulkan"]
+    fn matrices_on_two_devices() {
+        use crate::engine::gpu::Gpu;
+        let team = Vulkan::open(&[0, 0], &[]).unwrap().least(1);
+        let m = check(Vulkan::on(team, usize::MAX));
+        assert!(m.compute.used().iter().all(|card| card[0] > 0));
+    }
+    #[test]
+    #[ignore = "requires Vulkan"]
+    fn experts_anywhere() {
+        for (limit, least, most) in [(usize::MAX, 2 * EXPERTS + 1, usize::MAX), (0, 0, 0), (20 * expert_bytes(), 1, 20)] {
+            let m = check(card(limit));
+            let (experts, bytes) = m.compute.resident();
+            assert!((least..=most).contains(&experts) && bytes >= experts * expert_bytes(), "{experts} experts in {bytes} bytes");
+        }
+    }
+    #[test]
+    #[ignore = "requires Vulkan"]
+    fn quantized_caches_stay_close() {
+        quantized(|| card(usize::MAX));
+    }
+    #[test]
+    #[ignore = "requires Vulkan"]
+    fn a_block_network() {
+        a_block_network_guesses(|| card(usize::MAX));
+    }
+    #[test]
+    #[ignore = "requires Vulkan"]
+    fn a_draft_layer_from_another_file() {
+        [0, usize::MAX].into_iter().for_each(|limit| a_draft_layer_can_come_from_another_file(|| card(limit)));
+    }
+}
+
 #[cfg(backend = "cuda")]
 mod gpu {
     use super::*;

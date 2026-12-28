@@ -2,35 +2,32 @@
 use crate::{
     basalt::MXFP8,
     engine::{
-        compute::{Activation, Attention, AttentionShape, Compute, Decoder, DeltaWeights, OutputGate, Raw, Rope, Sequence, State as Of, TAPS},
+        gpu::Gpu,
+        compute::{Activation, Attention, AttentionShape, Compute, DeltaWeights, OutputGate, Raw, Rope, State as Of, TAPS},
         latent::{LatentShape, Latents, Mixing},
         shelf::Kept,
         rows::{Places, Span},
-        worker::Worker,
     },
     experts::{
         Id,
         relay::{self, Relay},
         routed::{self, Experts, Form, Place, Routing, Stock},
+        split::{Coordinator, HostBatch, HostPace, split},
+        stores::{AWAY, Beside, ExpertStore},
         vram::{self, Limits, Vram},
     },
-    cpu::sparse::turns,
-    generation::CausalModel,
     quant::exl3::Exl3Slice,
     sys::pool::Held,
-    gpu::{
-        Bank, Block, Engine, Filters, Layer, Linear, Piece, Processor, Sampling, Staging, Team, Vector,
-        latent::LatentCache,
+    gpu::cuda::{
+        Bank, Block, Engine, Filters, LatentCache, Layer, Linear, Piece, Processor, Sampling, Spent, Staging, Team, Vector,
         relay::{Post, Slots},
         rows::{Convolution, DeltaProduct, RowCache, State, StreamGate, Streams, Table, Undo, Unit},
     },
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
     io::{self, Result},
     rc::Rc,
-    sync::Arc,
     time::Instant,
 };
 
@@ -39,7 +36,6 @@ fn bad(why: &str) -> io::Error {
 }
 
 /// Tokens of a prompt that are read in one pass.
-const CHUNK: usize = 4096;
 /// VRAM that stays free for the scratch of a short pass. Experts give way to a longer chunk (`Seat::need`), so more would only
 /// keep some of them out while replies are written.
 const RESERVE: usize = 192 << 20;
@@ -51,8 +47,6 @@ const SOME: usize = 4 << 20;
 /// Experts copied to the GPU for one pass go through a block of this many slots, or of fewer when dense weights leave little VRAM.
 const STAGED: usize = 16;
 const FEW: usize = 6;
-/// What a chunk of any length needs, for the parts of it that take turns.
-const ONCE: usize = 40 << 20;
 /// Bytes that the products of experts use at a time where memory is short. More rows take several turns, which is slower.
 const PIECE: usize = 32 << 20;
 /// VRAM that a chunk of a prompt leaves, as other programs may want some.
@@ -85,7 +79,7 @@ struct Card<'a> {
     late: Option<&'a mut [Late]>,
     room: Room,
     e: &'a Team,
-    /// The GPU of each layer's experts.
+    /// The GPU of each layer's experts, or `AWAY`.
     homes: &'a [usize],
     blocks: &'a mut Vec<Option<Block>>,
     all: &'a Experts,
@@ -182,20 +176,7 @@ struct Pace {
     setup: f64,
     /// Seconds to copy a byte.
     copy: f64,
-    /// Seconds on the CPU for an expert and for each of its rows, as most of the work is to unpack it: in passes of a few rows,
-    /// and in prompts.
-    cpu: [(f64, f64); 2],
-}
-impl Pace {
-    /// `took` seconds for `experts` that have `rows` in all.
-    fn learn(&mut self, kind: usize, experts: usize, rows: usize, took: f64) {
-        let (expert, row) = &mut self.cpu[kind];
-        let expected = experts as f64 * *expert + rows as f64 * *row;
-        if expected > 0.0 {
-            let by = 0.9 + 0.1 * took / expected;
-            (*expert, *row) = (*expert * by, *row * by);
-        }
-    }
+    cpu: HostPace,
 }
 
 /// One outstanding sample. Reuse its events and only read them after completion.
@@ -230,22 +211,6 @@ impl Profile {
     }
 }
 
-/// A host-routed batch owns its inputs so a coordinator can serve successive layers.
-/// The inner products still use the shared CPU thread pool.
-struct HostBatch {
-    stock: Arc<Stock>,
-    layer: usize,
-    jobs: relay::Batch,
-    latent: Vec<f32>,
-}
-impl HostBatch {
-    fn run(self) -> Result<(Vec<f32>, f64)> {
-        let jobs: Vec<_> = self.jobs.iter().map(|(id, rows)| (*id, rows.as_slice())).collect();
-        self.stock.run(self.layer, &jobs, &self.latent)
-    }
-}
-type Coordinator = Worker<HostBatch, Result<(Vec<f32>, f64)>>;
-
 /// What each GPU has for the experts on it.
 struct Seat {
     e: Engine,
@@ -256,7 +221,7 @@ struct Seat {
     whole: Cell<usize>,
     /// The relay stops before the GPU loses the letters.
     open: RefCell<Option<(Relay, Post)>>,
-    coordinator: RefCell<Option<Coordinator>>,
+    coordinator: RefCell<Coordinator>,
     /// Bytes in use before the pass, and the most that a row of a prompt has needed so far.
     scratch: Cell<(usize, usize)>,
     late: RefCell<Late>,
@@ -282,7 +247,7 @@ impl Seat {
             late: RefCell::default(),
             fits: Cell::default(),
             asked: Cell::default(),
-            pace: Cell::new(Pace { gpu: 0., hidden: 0., setup: 0., copy: 1e-10, cpu: [(2e-4, 0.0), (1e-4, 1e-5)] }),
+            pace: Cell::new(Pace { gpu: 0., hidden: 0., setup: 0., copy: 1e-10, cpu: HostPace::default() }),
             profile: RefCell::default(),
             zeros: RefCell::default(),
         }
@@ -299,14 +264,7 @@ impl Seat {
     }
     /// What a chunk of `n` rows needs beside the bytes in use. More than measured, as the driver's pools have gaps.
     fn need(&self, n: usize) -> usize {
-        RESERVE.max(ONCE + n * self.scratch.get().1 / 2 * 3)
-    }
-    /// The longest chunk that leaves the experts a third of the `shared` bytes. With fewer in VRAM, the units of a pass run in
-    /// many small groups, which costs more than a longer chunk saves.
-    fn beside_experts(&self, shared: usize) -> usize {
-        const STEP: usize = 512;
-        let rows = (shared / 3 * 2).saturating_sub(ONCE) / (self.scratch.get().1 / 2 * 3).max(1);
-        (rows / STEP * STEP).max(STEP)
+        RESERVE.max(chunk_bytes(n, self.scratch.get().1))
     }
     /// What has to be free for a chunk of `n` rows and how to count it. None while no more is in use than at a time when there
     /// was room: to ask the driver takes long, and to give back what its pools hold much longer.
@@ -338,24 +296,14 @@ impl Seat {
         }
     }
 }
-/// The GPU of each layer, whose experts take `layers` bytes, with `room` bytes on each GPU: the first one if it has room for
-/// all, as the others need copies of the inputs. Else each GPU serves as large a part of its layers as the others.
-fn homes(layers: &[usize], room: &[usize]) -> Vec<usize> {
-    let mut taken = vec![0usize; room.len()];
-    if layers.iter().sum::<usize>() <= room[0] {
-        return vec![0; layers.len()];
-    }
-    layers.iter().map(|&n| {
-        let full = |i: &usize| (taken[*i] + n) as f64 / room[*i] as f64;
-        let best = (0..room.len()).filter(|&i| room[i] > 0).min_by(|a, b| full(a).total_cmp(&full(b))).unwrap_or(0);
-        taken[best] += n;
-        best
-    }).collect()
-}
+use crate::engine::gpu::{ONCE, chunk_beside_experts, chunk_bytes};
 
 pub struct Cuda {
     e: Team,
     seats: Vec<Seat>,
+    /// The experts on GPUs of other backends.
+    beside: Beside,
+    /// The GPU of each layer's experts, or `AWAY`.
     homes: RefCell<Vec<usize>>,
     /// Most bytes of experts in the VRAM of each GPU.
     limit: usize,
@@ -368,7 +316,7 @@ pub struct Cuda {
     allocation: Cell<(usize, usize)>,
     streamed: Cell<bool>,
     /// Cosines and sines of the last few sets of positions, which the layers of a pass share.
-    angles: RefCell<VecDeque<(Rope, Vec<[u32; 3]>, Vector)>>,
+    angles: crate::gpu::state::AngleCache<super::Device>,
 }
 impl Cuda {
     pub fn new(e: &Engine, limit: usize) -> Self {
@@ -379,6 +327,7 @@ impl Cuda {
         Self {
             seats: (0..e.count()).map(|i| Seat::new(e.engine(i))).collect(),
             homes: RefCell::default(),
+            beside: e.beside(limit),
             e,
             limit,
             vram: RefCell::default(),
@@ -389,7 +338,7 @@ impl Cuda {
             decisions: Cell::default(),
             allocation: Cell::default(),
             streamed: Cell::default(),
-            angles: RefCell::default(),
+            angles: Default::default(),
         }
     }
     pub fn team(&self) -> &Team {
@@ -400,7 +349,7 @@ impl Cuda {
     }
     /// Experts in VRAM, and the slots for them.
     pub fn resident(&self) -> (usize, usize) {
-        self.vram.borrow().as_ref().map_or((0, 0), Vram::usage)
+        self.beside.usage(self)
     }
     /// Bytes of the slots for experts on each GPU.
     pub fn slots(&self) -> Vec<usize> {
@@ -422,20 +371,7 @@ impl Cuda {
     }
     /// A row of angles for each position.
     fn angles(&self, rope: Rope, positions: Vec<[u32; 3]>) -> Result<Vector> {
-        let mut known = self.angles.borrow_mut();
-        if let Some((_, _, v)) = known.iter().find(|k| k.0 == rope && k.1 == positions) {
-            return Ok(v.clone());
-        }
-        // Enough of them are worth the threads.
-        const PART: usize = 128;
-        let part = |i: usize| positions[i * PART..].iter().take(PART).flat_map(|&p| turns(rope, p)).flatten().collect::<Vec<f32>>();
-        let x = crate::sys::parallel::map(positions.len().div_ceil(PART), part).concat();
-        let v = self.e.keep(&x)?;
-        known.push_back((rope, positions, v.clone()));
-        if known.len() > 8 {
-            known.pop_front();
-        }
-        Ok(v)
+        self.angles.get(&self.e, rope, positions)
     }
     /// `sum` plus the weighted results of the experts, in a few launches for any number of them.
     fn launch(e: &Engine, r: &Routing, jobs: &[Job], latent: &Vector, sum: &Vector) -> Result<Vector> {
@@ -526,8 +462,7 @@ impl Cuda {
     }
     /// Observed CPU fraction of nonresident decode jobs since opening the cache.
     pub fn cpu_frac(&self) -> Option<f64> {
-        let (cpu, total) = self.allocation.get();
-        (total != 0).then(|| cpu as f64 / total as f64)
+        self.beside.cpu_frac(self)
     }
     fn account(&self, cpu: usize, staged: usize) {
         let (a, b) = self.allocation.get();
@@ -540,7 +475,7 @@ impl Cuda {
         let p = seat.pace.get();
         let n = self.decisions.get().wrapping_add(1);
         self.decisions.set(n);
-        Ok(relay::Costs { cpu: p.cpu[0], copy: p.copy, hidden: p.hidden, setup: p.setup, gpu: p.gpu, probe: n.is_multiple_of(64) })
+        Ok(relay::Costs { cpu: p.cpu.0[0], copy: p.copy, hidden: p.hidden, setup: p.setup, gpu: p.gpu, probe: n.is_multiple_of(64) })
     }
 
     /// The relay and host-routed passes share the same bounded staging ring.
@@ -594,7 +529,7 @@ impl Cuda {
         let (vram, blocks, late) = (self.vram.borrow(), self.blocks.borrow(), seat.late.borrow());
         let gains = self.bias(&seat.e, all.layers(), layer, bias)?;
         let ahead = &mut *self.ahead.borrow_mut();
-        let Some(vram) = vram.as_ref().filter(|_| rows <= relay::ROWS && (bias.is_empty() || !r.softmax)) else {
+        let Some(vram) = vram.as_ref().filter(|_| seat.e.relays() && rows <= relay::ROWS && (bias.is_empty() || !r.softmax)) else {
             return Ok(None);
         };
         ahead.slots.resize_with(all.layers(), || None);
@@ -691,103 +626,12 @@ impl Cuda {
             }
             if log.missed > 0 {
                 let mut pace = seat.pace.get();
-                pace.learn(0, log.jobs, log.missed, log.seconds);
+                pace.cpu.learn(0, log.jobs, log.missed, log.seconds);
                 seat.pace.set(pace);
             }
         }
         Ok(())
     }
-    fn open_vram(&self, all: &mut Experts, limit: usize, streamed: bool) -> Result<()> {
-        self.allocation.set((0, 0));
-        let largest = all.ids().map(|(_, p)| p.layout().1).max().unwrap_or(0);
-        self.streamed.set(streamed && all.routing.used <= STAGED);
-        if !self.streamed.get() {
-            // How fast copies to each GPU are, from one staging block.
-            for seat in &self.seats {
-                let (e, data) = (&seat.e, vec![0; largest * STAGED]);
-                let b = e.block(data.len())?;
-                e.fill(&b, 0, &data)?;
-                e.synchronize()?;
-                let t = Instant::now();
-                e.fill(&b, 0, &data)?;
-                e.synchronize()?;
-                let mut pace = seat.pace.get();
-                pace.copy = t.elapsed().as_secs_f64() / data.len() as f64;
-                seat.pace.set(pace);
-            }
-            let mut cpu = [(0.0, 0.0); 2];
-            // How fast the CPU is, from as many experts as a layer of one token misses, and from a prompt's.
-            for (kind, n, rows) in [(0, 4, 8), (1, 32, 32)] {
-                let latent = vec![0.5; rows * all.routing.latent];
-                let time = |each: usize| {
-                    let uses: Vec<(u32, f32)> = (0..each as u32).map(|r| (r, 1.0)).collect();
-                    let jobs: Vec<_> = (0..all.routing.per_layer.min(n)).map(|e| (e, uses.as_slice())).collect();
-                    // The best of some, as the first ones find nothing in the caches.
-                    (0..4).try_fold(f64::MAX, |best, _| Ok::<_, std::io::Error>(best.min(all.run(0, &jobs, &latent)?.1 / jobs.len() as f64)))
-                };
-                let (one, many) = (time(1)?, time(rows)?);
-                let row = ((many - one) / (rows - 1) as f64).max(0.0);
-                cpu[kind] = ((one - row).max(0.0), row);
-            }
-            self.seats.iter().for_each(|s| s.pace.set(Pace { cpu, ..s.pace.get() }));
-        }
-        // Only now, as it keeps the driver busy for a while and would spoil these times. The rest of the system keeps a quarter
-        // of what is free for sure.
-        let free = crate::cpu::memory::available_ram().unwrap_or(0) as usize;
-        all.memory_from(&self.e.locked_memory(free / 4 * 3));
-        // Initial placement fetches one expert at a time. When every matrix fits,
-        // queue the ranked reads now so the drive can work ahead of those copies.
-        // Smaller caches must wait for placement to know which experts to skip.
-        let early = !streamed && all.fits_in_ram();
-        if early {
-            all.warm(|_| false);
-        }
-        let mut room = Vec::with_capacity(self.seats.len());
-        for (i, seat) in self.seats.iter().enumerate() {
-            seat.e.synchronize()?;
-            let free = self.e.free(i, false)?;
-            seat.whole.set(free + seat.e.stats().live_bytes);
-            seat.staged.set(if self.streamed.get() || free > 2 * RESERVE { STAGED } else { FEW });
-            *seat.staging.borrow_mut() = Some(Staging::new(&seat.e, largest * seat.staged.get())?);
-            // The copies of another stream need memory that is surely there.
-            seat.e.synchronize()?;
-            room.push(self.e.free(i, false)?.saturating_sub(RESERVE).min(limit));
-        }
-        let mut layers = vec![0; all.layers()];
-        all.ids().for_each(|((layer, _), p)| layers[layer] += p.layout().1);
-        *self.homes.borrow_mut() = homes(&layers, &room);
-
-        let (mut blocks, homes) = (self.blocks.borrow_mut(), self.homes.borrow());
-        let mut card = Card { late: None, room: Room::Any, e: &self.e, homes: &homes, blocks: &mut blocks, all, ahead: &self.ahead };
-        let places = all.ids().map(|(id, p)| {
-            (id, vram::Place { card: homes[id.0], shape: p.layout().1, bytes: p.layout().1 })
-        });
-        let limits = Limits { reserve: RESERVE, promised: 0, card: limit };
-        let mut v = Vram::new(&card, places, limits)?;
-        if let Some(v) = &mut v {
-            v.place(&mut card, &all.usage, usize::MAX, usize::MAX, true)?;
-        }
-        if !streamed && !early { all.warm(|id| v.as_ref().is_some_and(|v| v.get(id).is_some())); }
-        *self.vram.borrow_mut() = v;
-        Ok(())
-    }
-}
-
-/// Splits experts that are not in VRAM, most used first: how many of them to copy to the GPU. Both sides run at the
-/// same time, so the best split is where they take equally long.
-fn split(rows: &[usize], copy: f64, (expert, row): (f64, f64)) -> usize {
-    let cost = |&n: &usize| expert + n as f64 * row;
-    let mut cpu = rows.iter().map(cost).sum::<f64>();
-    let mut gpu = 0.0;
-    for (i, n) in rows.iter().enumerate() {
-        let less = cost(n);
-        if gpu + copy >= cpu || (gpu + copy).max(cpu - less) >= gpu.max(cpu) {
-            return i;
-        }
-        gpu += copy;
-        cpu -= less;
-    }
-    rows.len()
 }
 
 pub struct DeltaLayer {
@@ -912,8 +756,8 @@ impl Compute for Cuda {
         }
         let out = self.e.output(m.output_width() / n * 32)?;
         let width = u32::try_from(n).map_err(io::Error::other)?;
-        self.e.0.run(super::ops::Op::Matvec {
-            w, x: &x.0, y: &out.0, transposed_width: Some(width),
+        self.e.0.run(super::ops::Op::TransposedQ8 {
+            w, x: &x.0, y: &out.0, width,
         })?;
         Ok(out)
     }
@@ -990,7 +834,7 @@ impl Compute for Cuda {
         Streams::matched(&self.e, q, k, value, n, width)
     }
     fn activate(&self, x: &Vector, a: Activation) -> Result<Vector> {
-        self.e.activate(x, a.sigmoid, a.share, a.scale)
+        self.e.activate(x, a)
     }
     fn gated(&self, x: &Vector, gate: &Vector, _: usize) -> Result<Vector> {
         self.e.gated(None, x, gate)
@@ -1125,34 +969,10 @@ impl Compute for Cuda {
         RowCache::new(&self.e, s, capacity)
     }
     fn short(&self) -> bool {
-        let vram = self.vram.borrow();
-        let mut give = false;
-        for (i, seat) in self.seats.iter().enumerate() {
-            let (before, row) = seat.scratch.get();
-            seat.scratch.set((before, row / 2 * 3));
-            seat.fits.set((0, 0));
-            give |= vram.as_ref().is_some_and(|v| v.bytes_on(i) > 0);
-        }
-        give
+        self.beside.short(self)
     }
     fn most(&self) -> usize {
-        let vram = self.vram.borrow();
-        let rows = |(i, seat): (usize, &Seat)| {
-            let live = seat.e.stats().live_bytes;
-            // Experts give way to a chunk in `make_room`. Dense weights and caches do not.
-            let experts = vram.as_ref().map_or(0, |v| v.bytes_on(i));
-            if experts > 0 && seat.whole.get() > 0 {
-                let shared = seat.whole.get().saturating_sub(live.saturating_sub(experts));
-                if experts >= RESERVE || shared >= 4 * RESERVE {
-                    return seat.beside_experts(shared);
-                }
-            }
-            let fixed = live;
-            // The buffers of the pass lie in one block, whose gaps take little.
-            let row = seat.scratch.get().1 / 8 * 9;
-            if seat.whole.get() == 0 { usize::MAX } else { (seat.whole.get().saturating_sub(fixed + LEFT + ONCE) / row).max(32) }
-        };
-        self.seats.iter().enumerate().map(rows).min().unwrap_or(usize::MAX)
+        self.beside.most(self)
     }
     fn taken(&self) -> usize {
         self.e.stats().live_bytes
@@ -1177,6 +997,12 @@ impl Compute for Cuda {
     }
 
     fn experts(&self, all: &mut Experts, layer: usize, bias: &[f32], scores: &Vector, latent: &Vector, during: &mut dyn FnMut() -> Result<()>) -> Result<Vector> {
+        if let Some(other) = self.beside.of(layer) {
+            // The mixer and the shared expert run here meanwhile.
+            let (scores, latent) = (self.e.read_later(scores)?, self.e.read_later(latent)?);
+            during()?;
+            return self.e.upload(&other.run(all, layer, bias, &scores.wait()?, &latent.wait()?)?);
+        }
         let home = self.homes.borrow().get(layer).copied().unwrap_or(0);
         let seat = &self.seats[home];
         if home == 0 {
@@ -1187,16 +1013,84 @@ impl Compute for Cuda {
         })
     }
 
-    /// Frees expert slots of the first GPU until `bytes` fit beside the reserve.
     fn room(&self, all: &Experts, bytes: usize) -> Result<()> {
-        self.arrived(true)?;
-        if let Some(v) = &mut *self.vram.borrow_mut() {
-            let mut card = Card { late: None, room: Room::Exact, e: &self.e, homes: &self.homes.borrow(), blocks: &mut self.blocks.borrow_mut(), all, ahead: &self.ahead };
-            v.shrink(&mut card, &all.usage, 0, bytes.saturating_add(RESERVE))?;
-        }
-        Ok(())
+        ExpertStore::room(self, all, bytes)
     }
     fn make_room(&self, all: &mut Experts, n: usize) -> Result<()> {
+        self.beside.make_room(self, all, n)
+    }
+    fn place_streamed(&self, all: &mut Experts, budget: usize) -> Result<usize> {
+        // Every token uses the dense weights. Keep most space for them,
+        // and stage selected experts without prefetching the file.
+        let slots = (budget / 8).min(256 << 20).min(self.limit);
+        self.beside.open(self, all, slots, true)?;
+        Ok(budget - slots)
+    }
+    fn place(&self, all: &mut Experts, n: usize) -> Result<()> {
+        if n == 0 { self.beside.open(self, all, self.limit, false) } else { self.beside.follow(self, all, n) }
+    }
+}
+
+impl ExpertStore for Cuda {
+    fn measure(&self, all: &mut Experts, limit: usize, streamed: bool) -> Result<Vec<usize>> {
+        let largest = all.ids().map(|(_, p)| p.layout().1).max().unwrap_or(0);
+        self.streamed.set(streamed && all.routing.used <= STAGED);
+        if !self.streamed.get() {
+            // How fast copies to each GPU are, from one staging block.
+            for seat in &self.seats {
+                let (e, data) = (&seat.e, vec![0; largest * STAGED]);
+                let b = e.block(data.len())?;
+                e.fill(&b, 0, &data)?;
+                e.synchronize()?;
+                let t = Instant::now();
+                e.fill(&b, 0, &data)?;
+                e.synchronize()?;
+                let mut pace = seat.pace.get();
+                pace.copy = t.elapsed().as_secs_f64() / data.len() as f64;
+                seat.pace.set(pace);
+            }
+            let cpu = HostPace::measure(all)?;
+            self.seats.iter().for_each(|s| s.pace.set(Pace { cpu, ..s.pace.get() }));
+        }
+        // Only now, as it keeps the driver busy for a while and would spoil these times. The rest of the system keeps a quarter
+        // of what is free for sure.
+        let free = crate::cpu::memory::available_ram().unwrap_or(0) as usize;
+        all.memory_from(&self.e.locked_memory(free / 4 * 3));
+        self.seats.iter().enumerate().map(|(i, seat)| {
+            seat.e.synchronize()?;
+            let free = self.e.free(i, false)?;
+            seat.whole.set(free + seat.e.stats().live_bytes);
+            seat.staged.set(if self.streamed.get() || free > 2 * RESERVE { STAGED } else { FEW });
+            *seat.staging.borrow_mut() = Some(Staging::new(&seat.e, largest * seat.staged.get())?);
+            // The copies of another stream need memory that is surely there.
+            seat.e.synchronize()?;
+            let free = self.e.free(i, false)?.saturating_sub(RESERVE).min(limit);
+            Ok(if self.e.takes_experts(i) { free } else { 0 })
+        }).collect()
+    }
+    fn reads(&self, all: &Experts) -> Vec<usize> {
+        all.bytes(|_| true)
+    }
+    fn open(&self, all: &Experts, limit: usize, homes: Vec<usize>) -> Result<()> {
+        self.allocation.set((0, 0));
+        let mut blocks = self.blocks.borrow_mut();
+        let card = Card { late: None, room: Room::Any, e: &self.e, homes: &homes, blocks: &mut blocks, all, ahead: &self.ahead };
+        let places = all.ids().filter(|(id, _)| homes[id.0] != AWAY).map(|(id, p)| {
+            (id, vram::Place { card: homes[id.0], shape: p.layout().1, bytes: p.layout().1 })
+        });
+        *self.vram.borrow_mut() = Vram::new(&card, places, Limits { reserve: RESERVE, promised: 0, card: limit })?;
+        *self.homes.borrow_mut() = homes;
+        Ok(())
+    }
+    fn fill(&self, all: &Experts) -> Result<()> {
+        let Some(v) = &mut *self.vram.borrow_mut() else { return Ok(()) };
+        let mut card = Card { late: None, room: Room::Any, e: &self.e, homes: &self.homes.borrow(), blocks: &mut self.blocks.borrow_mut(), all, ahead: &self.ahead };
+        v.place(&mut card, &all.usage, usize::MAX, usize::MAX, true)
+    }
+    fn has(&self, id: Id) -> bool {
+        self.vram.borrow().as_ref().is_some_and(|v| v.get(id).is_some())
+    }
+    fn make_room(&self, all: &Experts, n: usize) -> Result<()> {
         // Only a block that no copy goes to can give its memory back.
         self.arrived(n >= 32)?;
         for (i, seat) in self.seats.iter().enumerate() {
@@ -1214,24 +1108,14 @@ impl Compute for Cuda {
         }
         Ok(())
     }
-    fn place_streamed(&self, all: &mut Experts, budget: usize) -> Result<usize> {
-        // Every token uses the dense weights. Keep most space for them,
-        // and stage selected experts without prefetching the file.
-        let slots = (budget / 8).min(256 << 20).min(self.limit);
-        self.open_vram(all, slots, true)?;
-        Ok(budget - slots)
-    }
-    fn place(&self, all: &mut Experts, n: usize) -> Result<()> {
-        if n == 0 {
-            return self.open_vram(all, self.limit, false);
-        }
+    fn observe(&self, all: &mut Experts, n: usize) -> Result<()> {
         self.caught_up(all)?;
         if n >= 32 {
             self.seats.iter().for_each(|s| s.fitted(n));
         }
-        if !all.usage.advance(n) {
-            return Ok(());
-        }
+        Ok(())
+    }
+    fn follow(&self, all: &Experts, n: usize) -> Result<()> {
         self.arrived(true)?;
         if let Some(v) = &mut *self.vram.borrow_mut() {
             // A long prompt took slots away. Tokens after it bring them back, as many as one call fills.
@@ -1241,8 +1125,60 @@ impl Compute for Cuda {
             v.place(&mut card, &all.usage, v.swaps_after(n), if n >= 32 { 2 } else { 16 }, false)?;
             self.sent(late)?;
         }
-        all.usage.age();
         Ok(())
+    }
+    /// Of the first GPU.
+    fn room(&self, all: &Experts, bytes: usize) -> Result<()> {
+        self.arrived(true)?;
+        if let Some(v) = &mut *self.vram.borrow_mut() {
+            let mut card = Card { late: None, room: Room::Exact, e: &self.e, homes: &self.homes.borrow(), blocks: &mut self.blocks.borrow_mut(), all, ahead: &self.ahead };
+            v.shrink(&mut card, &all.usage, 0, bytes.saturating_add(RESERVE))?;
+        }
+        Ok(())
+    }
+    fn short(&self) -> bool {
+        let vram = self.vram.borrow();
+        let mut give = false;
+        for (i, seat) in self.seats.iter().enumerate() {
+            let (before, row) = seat.scratch.get();
+            seat.scratch.set((before, row / 2 * 3));
+            seat.fits.set((0, 0));
+            give |= vram.as_ref().is_some_and(|v| v.bytes_on(i) > 0);
+        }
+        give
+    }
+    fn most(&self) -> usize {
+        let vram = self.vram.borrow();
+        let rows = |(i, seat): (usize, &Seat)| {
+            let live = seat.e.stats().live_bytes;
+            // Experts give way to a chunk in `make_room`. Dense weights and caches do not.
+            let experts = vram.as_ref().map_or(0, |v| v.bytes_on(i));
+            if experts > 0 && seat.whole.get() > 0 {
+                let shared = seat.whole.get().saturating_sub(live.saturating_sub(experts));
+                if experts >= RESERVE || shared >= 4 * RESERVE {
+                    return chunk_beside_experts(shared, seat.scratch.get().1);
+                }
+            }
+            let fixed = live;
+            // The buffers of the pass lie in one block, whose gaps take little.
+            let row = seat.scratch.get().1 / 8 * 9;
+            if seat.whole.get() == 0 { usize::MAX } else { (seat.whole.get().saturating_sub(fixed + LEFT + ONCE) / row).max(32) }
+        };
+        self.seats.iter().enumerate().map(rows).min().unwrap_or(usize::MAX)
+    }
+    fn usage(&self) -> (usize, usize) {
+        self.vram.borrow().as_ref().map_or((0, 0), Vram::usage)
+    }
+    fn jobs(&self) -> (u64, u64) {
+        let (cpu, all) = self.allocation.get();
+        (cpu as u64, all as u64)
+    }
+    fn run(&self, all: &mut Experts, layer: usize, bias: &[f32], scores: &[f32], latent: &[f32]) -> Result<Vec<f32>> {
+        let before = self.e.component("experts");
+        let y = self.experts_on(&self.seats[0], all, layer, bias, &self.e.upload(scores)?, &self.e.upload(latent)?, &mut || Ok(()))?;
+        let y = self.e.download(&y);
+        self.e.component(before);
+        y
     }
 }
 
@@ -1303,7 +1239,7 @@ impl Cuda {
             return self.stage(seat, all, layer, latent, &misses, &resident, zero);
         }
         misses.sort_by_key(|m| std::cmp::Reverse(m.1.len()));
-        let kind = usize::from(rows >= 32);
+        let kind = HostPace::kind(rows);
         let take = if rows <= relay::ROWS && !misses.is_empty() {
             let sizes: Vec<_> = misses.iter().map(|m| (all.place(layer, m.0).len(), m.1.len())).collect();
             let take = self.costs(seat)?.count(&sizes);
@@ -1313,7 +1249,7 @@ impl Cuda {
             let pace = seat.pace.get();
             let uses: Vec<usize> = misses.iter().map(|m| m.1.len()).collect();
             let each = misses.iter().map(|m| all.place(layer, m.0).len()).sum::<usize>() / misses.len().max(1);
-            split(&uses, each as f64 * pace.copy, pace.cpu[kind])
+            split(&uses, each as f64 * pace.copy, pace.cpu.0[kind])
         };
         let (copied, rest) = misses.split_at(take);
         // Only compact the rows when the full latent was too large to send in advance.
@@ -1354,19 +1290,11 @@ impl Cuda {
         let ((y, took), sum) = if copied.is_empty() {
             (batch.run()?, sum)
         } else {
-            let mut coordinator = seat.coordinator.borrow_mut();
-            if coordinator.is_none() {
-                *coordinator = Some(Worker::new("prompt experts", |batch: HostBatch| {
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| batch.run()))
-                        .unwrap_or_else(|_| Err(bad("expert thread panicked")))
-                })?);
-            }
-            let cpu = coordinator.as_mut().ok_or_else(|| bad("missing expert worker"))?;
-            let (cpu, gpu) = cpu.both(batch, || self.stage(seat, all, layer, latent, copied, &[], sum));
+            let (cpu, gpu) = seat.coordinator.borrow_mut().both(batch, || self.stage(seat, all, layer, latent, copied, &[], sum))?;
             (cpu?, gpu?)
         };
         let mut pace = seat.pace.get();
-        pace.learn(kind, rest.len(), used, took);
+        pace.cpu.learn(kind, rest.len(), used, took);
         seat.pace.set(pace);
         let y = e.upload(&y)?;
         if y.elements() == latent.elements() {
@@ -1394,68 +1322,61 @@ impl Cuda {
         }
         out
     }
-    /// What `sample` needs for these filters. Nothing if they change nothing.
-    pub(crate) fn processor(&self, vocab: usize, options: &Filters) -> Result<Option<Processor>> {
-        options.validate(vocab)?;
-        (options != &Filters::default()).then(|| Processor::new(&self.e, vocab, options)).transpose()
+}
+
+impl Gpu for Cuda {
+    const NAME: &'static str = super::NAME;
+    const TIMED: bool = true;
+    type Team = Team;
+    type Processor = Processor;
+
+    fn open(gpus: &[i32], shares: &[f64]) -> Result<Team> {
+        Team::open(gpus, shares)
     }
-    /// The next token of each reply, from its scores.
-    pub(crate) fn sample(&self, on: &mut [(&mut Option<Processor>, Vector, Sampling)]) -> Result<Vec<u32>> {
-        for (filters, scores, sampling) in on.iter_mut() {
-            if let Some(p) = filters {
-                p.apply(&self.e, scores, *sampling)?;
-            }
-        }
-        let all: Vec<_> = on.iter().map(|(_, scores, sampling)| (scores, *sampling)).collect();
-        let tokens = self.e.sample_each(&all)?;
-        for ((filters, ..), &token) in on.iter_mut().zip(&tokens) {
-            if let Some(p) = filters {
-                p.chosen(token);
-            }
-        }
-        Ok(tokens)
+    fn open_specs(specs: &[crate::gpu::DeviceSpec], split: &crate::engine::gpu::Split) -> Result<Team> {
+        Team::open_specs(crate::gpu::BackendKind::Cuda, specs, split)
+    }
+    fn free(team: &Team) -> Result<Vec<u64>> {
+        team.unused()
+    }
+    fn on(team: Team, limit: usize) -> Self {
+        Cuda::on(team, limit)
+    }
+    fn space(&self) -> Result<[u64; 2]> {
+        Ok([self.e.total_bytes()?, self.e.available_bytes()?])
+    }
+    fn used(&self) -> Vec<[usize; 2]> {
+        self.e.used_with(self.slots().into_iter(), &self.beside)
+    }
+    fn resident(&self) -> (usize, usize) {
+        self.resident()
+    }
+    fn cpu_frac(&self) -> Option<f64> {
+        Cuda::cpu_frac(self)
+    }
+    fn finish(&self) -> Result<()> {
+        self.e.finish()
+    }
+    fn timelines(&self, on: bool) -> Result<Vec<Vec<Spent>>> {
+        self.e.timelines(on)
+    }
+    fn is_timed(&self) -> bool {
+        self.e.is_timed()
+    }
+    fn processor(&self, vocab: usize, options: &Filters) -> Result<Option<Processor>> {
+        self.e.processor(vocab, options)
+    }
+    fn sample(&self, on: &mut [(&mut Option<Processor>, Vector, Sampling)]) -> Result<Vec<u32>> {
+        self.e.sample_filtered(on)
     }
 }
 
-/// A sequence with its sampling filters.
-pub struct CudaSequence {
-    pub text: Sequence<Cuda>,
-    processor: Option<Processor>,
-}
-
-impl<M: Decoder<Cuda>> CausalModel for M {
-    type Sequence = CudaSequence;
-    fn sequence(&self, capacity: u32) -> Result<CudaSequence> {
-        self.room(self.sequence_bytes(capacity))?;
-        Ok(CudaSequence { text: Decoder::sequence(self, capacity)?, processor: None })
-    }
-    fn prefill(&self, state: &mut CudaSequence, tokens: &[u32], observe: &mut dyn FnMut()) -> Result<()> {
-        for part in tokens.chunks(CHUNK) {
-            self.read(&mut [(&mut state.text, part)])?;
-            part.iter().for_each(|_| observe());
-        }
-        Ok(())
-    }
-    fn step(&self, state: &mut CudaSequence, token: u32, sampling: Option<Sampling>) -> Result<Option<u32>> {
-        let hidden = self.read(&mut [(&mut state.text, &[token])])?;
-        let Some(sampling) = sampling else {
-            return Ok(None);
-        };
-        let scores = self.logits(&hidden, 0)?;
-        Ok(self.compute().sample(&mut [(&mut state.processor, scores, sampling)])?.pop())
-    }
-    fn configure(&self, state: &mut CudaSequence, options: &Filters) -> Result<()> {
-        state.processor = self.compute().processor(self.vocab(), options)?;
-        Ok(())
-    }
-    fn is_stop(&self, token: u32) -> bool {
-        Decoder::is_stop(self, token)
-    }
-}
+pub type CudaSequence = crate::gpu::GpuSequence<Cuda>;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::compute::Sequence;
 
     #[test]
     #[ignore = "needs a GPU"]
@@ -1505,7 +1426,7 @@ mod tests {
             let mut warm = false;
             for (gpu, cpu) in [(5., 3), (0., 0), (1., 2), (5., 3), (0., 0), (0., 0)] {
                 self.allocation.set((0, 0));
-                self.seats[0].pace.set(Pace { gpu, hidden: 0., copy: 0., setup: 0., cpu: [(1., 0.); 2] });
+                self.seats[0].pace.set(Pace { gpu, hidden: 0., copy: 0., setup: 0., cpu: HostPace([(1., 0.); 2]) });
                 let before = self.e.stats();
                 let out = self.relayed(&self.seats[0], all, 0, &[], &scores, &input, &mut || Ok(())).unwrap().unwrap();
                 let after = self.e.stats();
@@ -1536,7 +1457,7 @@ mod tests {
             let mut last = None;
             for copy in [3., 1., 1., 0., 1.] {
                 let bytes = all.place(0, 0).len() as f64;
-                seat.pace.set(Pace { gpu: 0., hidden: 0., copy: copy / bytes, setup: 0., cpu: [(1., 0.); 2] });
+                seat.pace.set(Pace { gpu: 0., hidden: 0., copy: copy / bytes, setup: 0., cpu: HostPace([(1., 0.); 2]) });
                 let before = self.e.stats();
                 let out = self.experts_on(seat, all, 0, &[], &scores, &input, &mut || Ok(())).unwrap();
                 let after = self.e.stats();
@@ -1555,21 +1476,16 @@ mod tests {
 
     #[test]
     fn layers_go_where_there_is_room() {
+        let homes = |layers: &[usize], room: &[usize]| crate::engine::gpu::homes(layers, room, |_, _| true);
         assert_eq!(homes(&[10; 4], &[40, 100]), [0; 4]);
         assert_eq!(homes(&[10; 4], &[20, 20]), [0, 1, 0, 1]);
         assert_eq!(homes(&[10; 4], &[39, 0]), [0; 4]);
         assert_eq!(homes(&[10; 3], &[0, 0]), [0; 3]);
         assert_eq!(homes(&[10; 3], &[0, 5]), [1; 3]);
+        // Where a GPU has no kernels for a layer, another one takes it.
+        assert_eq!(crate::engine::gpu::homes(&[10; 4], &[90, 20], |gpu, l| gpu == 1 || l != 2), [0, 0, 1, 0]);
         // Three times the room, three times the layers.
         assert_eq!(homes(&[10; 8], &[10, 30]).iter().filter(|h| **h == 1).count(), 6);
-    }
-    #[test]
-    fn misses_split_where_both_sides_take_equally_long() {
-        assert_eq!(split(&[1, 1, 1], 1.0, (0.0, 0.1)), 0);
-        assert_eq!(split(&[100, 50, 1], 1.0, (0.0, 1.0)), 2);
-        assert_eq!(split(&[4, 4, 4, 4], 4.0, (0.0, 1.0)), 2);
-        assert_eq!(split(&[4, 4, 4, 4], 4.0, (4.0, 0.0)), 2);
-        assert_eq!(split(&[], 1.0, (0.0, 1.0)), 0);
     }
 }
 

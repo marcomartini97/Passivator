@@ -2,7 +2,7 @@
 use crate::{
     cpu::{
         ops::{sigmoid, softmax_in_place, swiglu_in_place, top_k},
-        packed::{MatrixView, Product},
+        packed::{MatrixView, Product, in_ranges, products},
         quant::{BlockQ8K, QK_K, WeightKind, quantize_q8_k_vec},
     },
     experts::{
@@ -46,7 +46,7 @@ impl Place {
         self.len() == 0
     }
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Form {
     /// One run. Capped squared ReLU between two matrices.
     Exl3 { up: Exl3Slice, down: Exl3Slice },
@@ -122,8 +122,8 @@ fn gate(g: &mut [f32], u: &mut [f32], cap: f32) {
     }
     swiglu_in_place(g, u);
 }
-/// Rows of a matrix that a thread takes at a time: a few microseconds of work.
-const RANGE: usize = 128;
+/// Values between the two products of experts that are not EXL3, at most, unless a single expert has more.
+const BETWEEN: usize = 16 << 20;
 
 /// Notes what a pass of `rows` rows used.
 pub(crate) fn count(usage: &mut Usage, layer: usize, rows: usize, picks: &Picks) {
@@ -148,7 +148,7 @@ impl Experts {
                 let shapes = first.iter().map(|&k| (k, r.latent, r.width)).chain([(down, r.width, r.latent)]);
                 p.runs.len() == first.len() + 1
                     && p.runs.iter().zip(shapes).all(|(m, (kind, cols, rows))| {
-                        let kind = WeightKind::from_gguf(kind).filter(|&k| k == WeightKind::F32 || cols.is_multiple_of(QK_K));
+                        let kind = WeightKind::from_gguf(kind).filter(|&k| matches!(k, WeightKind::F32 | WeightKind::F16 | WeightKind::BF16) || cols.is_multiple_of(QK_K));
                         kind.and_then(|k| k.row_bytes(cols)).is_some_and(|n| n * rows == m.len)
                     })
             }
@@ -225,12 +225,12 @@ impl Experts {
     pub(crate) fn memory_from(&self, source: &Arc<crate::sys::pool::Source>) {
         self.ram.memory_from(source);
     }
-    #[cfg(backend = "cuda")]
+    #[cfg(any(backend = "cuda", backend = "vulkan"))]
     pub(crate) fn fits_in_ram(&self) -> bool {
         self.ram.fits_all(self.places.iter().map(|p| p.runs.len()).sum())
     }
     /// Fills free RAM in the background, the most used experts first. It pauses while passes fetch.
-    #[cfg(backend = "cuda")]
+    #[cfg(any(backend = "cuda", backend = "vulkan"))]
     pub(crate) fn warm(&self, skip: impl Fn((usize, usize)) -> bool) {
         let n = self.routing.per_layer;
         let mut ids: Vec<usize> = (0..self.places.len()).filter(|i| !skip((i / n, i % n))).collect();
@@ -251,11 +251,18 @@ impl Stock {
     pub(crate) fn place(&self, layer: usize, e: usize) -> &Place {
         &self.places[layer * self.routing.per_layer + e]
     }
-    #[cfg(backend = "cuda")]
+    #[cfg(any(backend = "cuda", backend = "vulkan"))]
     pub(crate) fn ids(&self) -> impl Iterator<Item = ((usize, usize), &Place)> {
         self.places.iter().enumerate().map(|(i, p)| ((i / self.routing.per_layer, i % self.routing.per_layer), p))
     }
 
+    /// Bytes that the experts of each layer take in VRAM, without those that `runs` leaves out.
+    #[cfg(any(backend = "cuda", backend = "vulkan"))]
+    pub(crate) fn bytes(&self, runs: impl Fn(&Place) -> bool) -> Vec<usize> {
+        let mut layers = vec![0; self.layers()];
+        self.ids().filter(|(_, p)| runs(p)).for_each(|((layer, _), p)| layers[layer] += p.layout().1);
+        layers
+    }
     /// The runs of each expert, from RAM or on their way there. `keep`: whether RAM should hold on to them.
     pub(crate) fn fetch(&self, layer: usize, ids: &[usize], keep: &[bool]) -> Result<Vec<Vec<Held>>> {
         let places = || ids.iter().map(|&e| self.place(layer, e));
@@ -266,9 +273,15 @@ impl Stock {
         places().map(all).collect::<Option<Vec<_>>>().ok_or_else(|| bad("no room in RAM for an expert"))
     }
     /// VRAM serves this one now, so RAM gives it up first.
-    #[cfg(backend = "cuda")]
+    #[cfg(any(backend = "cuda", backend = "vulkan"))]
     pub(crate) fn demote(&self, layer: usize, e: usize) {
         self.ram.demote(&self.place(layer, e).runs);
+    }
+
+    /// Experts of a layer that `fetch` can hold together.
+    pub(crate) fn at_once(&self, layer: usize) -> usize {
+        let size = self.places[layer * self.routing.per_layer].len() + 4 * 4096 * 3;
+        (self.ram.capacity() / size / 2).max(1)
     }
 
     /// The weighted sum of some experts for each of the `latent` rows, and the seconds it took without the wait for
@@ -285,8 +298,7 @@ impl Stock {
         let long = latent.len() / a >= 32;
         let keep: Vec<bool> = jobs.iter().map(|j| !long || j.1.len() > 1).collect();
         // As many at a time as RAM surely has room for.
-        let size = self.places[layer * self.routing.per_layer].len() + 4 * 4096 * 3;
-        let group = (self.ram.capacity() / size / 2).clamp(1, jobs.len());
+        let group = self.at_once(layer).min(jobs.len());
         let codes = self.codes(jobs, latent);
         for (jobs, (ids, keep)) in jobs.chunks(group).zip(ids.chunks(group).zip(keep.chunks(group))) {
             let held = self.fetch(layer, ids, keep)?;
@@ -294,18 +306,18 @@ impl Stock {
                 return Err(bad("reading an expert failed"));
             }
             let start = std::time::Instant::now();
-            let one = |i: usize| self.one(self.place(layer, ids[i]), &held[i], jobs[i].1, latent, &codes);
-            let few = 2 * jobs.len() <= parallel::threads();
-            let split = if few { self.split(layer, ids, &held, jobs, latent).or_else(|| self.ranges(layer, ids, &held, jobs, latent, &codes)) } else { None };
-            let done = split.unwrap_or_else(|| parallel::map(jobs.len(), one));
-            for (out, job) in done.into_iter().zip(jobs) {
-                let out = out.ok_or_else(|| bad("reading an expert failed"))?;
-                for (y, &(row, w)) in out.chunks_exact(a).zip(job.1) {
-                    for (s, y) in sum[row as usize * a..][..a].iter_mut().zip(y) {
-                        *s += w * y;
-                    }
-                }
+            let done = self.gguf(layer, ids, &held, jobs, latent, &codes).unwrap_or_else(|| self.exl3(layer, ids, &held, jobs, latent));
+            let done = done.ok_or_else(|| bad("reading an expert failed"))?;
+            // What each row gets, in the order of the experts.
+            let mut parts = vec![vec![]; latent.len() / a];
+            for (out, job) in done.iter().zip(jobs) {
+                out.chunks_exact(a).zip(job.1).for_each(|(y, &(row, w))| parts[row as usize].push((y, w)));
             }
+            parallel::chunks(&mut sum, a, |row, sum| {
+                for (y, w) in &parts[row] {
+                    sum.iter_mut().zip(*y).for_each(|(s, y)| *s += w * y);
+                }
+            });
             seconds += start.elapsed().as_secs_f64();
         }
         Ok((sum, seconds))
@@ -315,7 +327,7 @@ impl Stock {
     fn codes(&self, jobs: &[Job], latent: &[f32]) -> Vec<Vec<BlockQ8K>> {
         let a = self.routing.latent;
         // Experts of one model may differ in type, but not in whether they are packed.
-        let packed = |p: &Place| p.form.kinds().0.iter().any(|&k| k != 0);
+        let packed = |p: &Place| p.form.kinds().0.iter().any(|&k| WeightKind::from_gguf(k).is_some_and(WeightKind::coded));
         if !packed(&self.places[0]) || !a.is_multiple_of(QK_K) {
             return vec![vec![]; latent.len() / a];
         }
@@ -341,97 +353,84 @@ impl Stock {
         Some(exl3::banded(&products, |_| ()).into_iter().map(Some).collect())
     }
 
-    /// A few experts that are not EXL3, in ranges of rows of all of them: a loop for what goes up and one for what goes down.
-    /// None when one has another format or its bytes could not be read.
-    fn ranges(&self, layer: usize, ids: &[usize], held: &[Vec<Held>], jobs: &[Job], latent: &[f32], codes: &[Vec<BlockQ8K>]) -> Option<Vec<Option<Vec<f32>>>> {
-        let (a, b, cap) = (self.routing.latent, self.routing.width, self.routing.cap);
-        let mut products = Vec::with_capacity(jobs.len());
-        for ((&e, held), job) in ids.iter().zip(held).zip(jobs) {
-            let form = &self.place(layer, e).form;
-            if matches!(form, Form::Exl3 { .. }) {
-                return None;
+    /// EXL3 experts: a few are each on all threads, many each on one. None when bytes could not be read.
+    fn exl3(&self, layer: usize, ids: &[usize], held: &[Vec<Held>], jobs: &[Job], latent: &[f32]) -> Option<Vec<Vec<f32>>> {
+        let few = 2 * jobs.len() <= parallel::threads();
+        let split = if few { self.split(layer, ids, held, jobs, latent) } else { None };
+        split.unwrap_or_else(|| parallel::map(jobs.len(), |i| self.one(self.place(layer, ids[i]), &held[i], jobs[i].1, latent))).into_iter().collect()
+    }
+
+    /// Experts of any other type, on the products that all matrices use. None if they are EXL3, and within it when bytes could not
+    /// be read.
+    fn gguf(&self, layer: usize, ids: &[usize], held: &[Vec<Held>], jobs: &[Job], latent: &[f32], codes: &[Vec<BlockQ8K>]) -> Option<Option<Vec<Vec<f32>>>> {
+        if ids.iter().any(|&e| matches!(self.place(layer, e).form, Form::Exl3 { .. })) {
+            return None;
+        }
+        let (mut done, mut from) = (Vec::with_capacity(jobs.len()), 0);
+        while from < jobs.len() {
+            let (mut to, mut size) = (from, 0);
+            while to < jobs.len() && (to == from || size + jobs[to].1.len() * self.routing.width <= BETWEEN) {
+                size += jobs[to].1.len() * self.routing.width;
+                to += 1;
             }
-            let (first, down) = form.kinds();
+            let Some(some) = self.some(layer, &ids[from..to], &held[from..to], &jobs[from..to], latent, codes) else { return Some(None) };
+            done.extend(some);
+            from = to;
+        }
+        Some(Some(done))
+    }
+    /// A loop over ranges of rows of all these experts for what goes up, and one for what goes down.
+    fn some(&self, layer: usize, ids: &[usize], held: &[Vec<Held>], jobs: &[Job], latent: &[f32], codes: &[Vec<BlockQ8K>]) -> Option<Vec<Vec<f32>>> {
+        let (a, b, cap) = (self.routing.latent, self.routing.width, self.routing.cap);
+        let (mut ups, mut downs) = (Vec::with_capacity(jobs.len()), Vec::with_capacity(jobs.len()));
+        for ((&e, held), job) in ids.iter().zip(held).zip(jobs) {
+            let (first, down) = self.place(layer, e).form.kinds();
             let coded: Vec<&[BlockQ8K]> = job.1.iter().map(|r| &codes[r.0 as usize][..]).collect();
             let xs: Vec<&[f32]> = job.1.iter().map(|r| &latent[r.0 as usize * a..][..a]).collect();
             let floats = cap > 0. && first.len() == 2;
             let up = first.iter().zip(held).map(|(&k, h)| Some(Product::new(MatrixView::new(WeightKind::from_gguf(k)?, b, a, h.get()?)?, &coded, &xs, floats)));
-            let down = MatrixView::new(WeightKind::from_gguf(down)?, a, b, held[first.len()].get()?)?;
-            products.push((up.collect::<Option<Vec<_>>>()?, down, floats));
+            ups.push(up.collect::<Option<Vec<_>>>()?);
+            downs.push((MatrixView::new(WeightKind::from_gguf(down)?, a, b, held[first.len()].get()?)?, floats));
         }
-        // Row ranges of `size` of all outputs, which `f(job, start, outs)` fills.
-        let fill = |width: usize, f: &(dyn Fn(usize, usize, &mut [&mut [f32]]) + Sync)| {
-            let mut outs: Vec<Vec<f32>> = jobs.iter().map(|j| vec![0.0; j.1.len() * width]).collect();
-            let mut parts = Vec::new();
-            for (i, out) in outs.iter_mut().enumerate() {
-                let mut rows: Vec<_> = out.chunks_exact_mut(width).map(|o| o.chunks_mut(RANGE)).collect();
-                parts.extend((0..width.div_ceil(RANGE)).map(|n| (i, n * RANGE, rows.iter_mut().filter_map(Iterator::next).collect::<Vec<_>>())));
-            }
-            parallel::chunks(&mut parts, 1, |_, p| f(p[0].0, p[0].1, &mut p[0].2));
-            outs
-        };
-        let mid = fill(b, &|i, start, outs| {
-            let n = outs[0].len();
-            products[i].0[0].rows(start..start + n, outs);
-            let Some(up) = products[i].0.get(1) else {
+        let sizes: Vec<_> = ups.iter().map(|u| u[0].size()).collect();
+        let mid = in_ranges(&sizes, |i, rows, outs| {
+            let n = rows.len();
+            ups[i][0].rows(rows.clone(), outs);
+            let Some(up) = ups[i].get(1) else {
                 return outs.iter_mut().for_each(|o| activate(o, cap));
             };
             let mut other = vec![0.0; outs.len() * n];
-            up.rows(start..start + n, &mut other.chunks_exact_mut(n).collect::<Vec<_>>());
+            up.rows(rows, &mut other.chunks_exact_mut(n).collect::<Vec<_>>());
             for (g, u) in outs.iter_mut().zip(other.chunks_exact_mut(n)) {
                 gate(g, u, cap);
             }
         });
         let coded = parallel::map(jobs.len(), |i| {
-            let plain = matches!(products[i].1.kind, WeightKind::F32 | WeightKind::Low(_)) || products[i].2 && matches!(products[i].1.kind, WeightKind::Grid(_));
+            let (view, floats) = downs[i];
+            let plain = !view.kind.coded() || floats && matches!(view.kind, WeightKind::Grid(_));
             mid[i].chunks_exact(b).map(|m| if plain { vec![] } else { quantize_q8_k_vec(m) }).collect::<Vec<_>>()
         });
-        let downs: Vec<_> = products.iter().zip(&mid).zip(&coded).map(|((p, mid), coded)| {
+        let downs: Vec<_> = downs.iter().zip(&mid).zip(&coded).map(|((&(view, floats), mid), coded)| {
             let codes: Vec<&[BlockQ8K]> = coded.iter().map(Vec::as_slice).collect();
-            Product::new(p.1, &codes, &mid.chunks_exact(b).collect::<Vec<_>>(), p.2)
+            Product::new(view, &codes, &mid.chunks_exact(b).collect::<Vec<_>>(), floats)
         }).collect();
-        Some(fill(a, &|i, start, outs| downs[i].rows(start..start + outs[0].len(), outs)).into_iter().map(Some).collect())
+        Some(products(&downs))
     }
 
-    /// One expert on the rows that use it. None when its bytes could not be read.
-    fn one(&self, p: &Place, held: &[Held], rows: &[(u32, f32)], latent: &[f32], codes: &[Vec<BlockQ8K>]) -> Option<Vec<f32>> {
+    /// One EXL3 expert on the rows that use it. None when its bytes could not be read.
+    fn one(&self, p: &Place, held: &[Held], rows: &[(u32, f32)], latent: &[f32]) -> Option<Vec<f32>> {
         let (a, b) = (self.routing.latent, self.routing.width);
+        let Form::Exl3 { up, down } = p.form else { return None };
         let xs: Vec<&[f32]> = rows.iter().map(|&(row, _)| &latent[row as usize * a..][..a]).collect();
         let mut out = vec![0.0; xs.len() * a];
-        match p.form {
-            Form::Exl3 { up, down } => {
-                let data = held[0].get()?;
-                let act = |x: &mut [f32]| activate(x, self.routing.cap);
-                let mut scratch = ExpertScratch::default();
-                if !exl3::expert((up, data, 1.0), (down, data, 1.0), a, b, &xs, act, &mut scratch, &mut out) {
-                    let mut mid = vec![0.0; xs.len() * b];
-                    exl3::matmul(up, data, a, b, &xs.concat(), xs.len(), &mut mid, 1.0);
-                    act(&mut mid);
-                    exl3::matmul(down, data, b, a, &mid, xs.len(), &mut out, 1.0);
-                }
-            }
-            Form::Gated { .. } | Form::Plain { .. } => {
-                let (first, down) = p.form.kinds();
-                let coded: Vec<&[BlockQ8K]> = rows.iter().map(|r| &codes[r.0 as usize][..]).collect();
-                let mul = |run: usize, kind: u32, cols: usize, rows: usize, codes: &[&[BlockQ8K]], xs: &[&[f32]], y: &mut [f32]| {
-                    let view = MatrixView::new(WeightKind::from_gguf(kind)?, rows, cols, held[run].get()?)?;
-                    let mut out = y.chunks_exact_mut(rows).collect::<Vec<_>>();
-                    Product::new(view, codes, xs, self.routing.cap > 0. && first.len() == 2).all(&mut out);
-                    Some(())
-                };
-                let mut mid = vec![0.0; xs.len() * b];
-                mul(0, first[0], a, b, &coded, &xs, &mut mid)?;
-                if let Some(&up) = first.get(1) {
-                    let mut other = vec![0.0; xs.len() * b];
-                    mul(1, up, a, b, &coded, &xs, &mut other)?;
-                    gate(&mut mid, &mut other, self.routing.cap);
-                } else {
-                    activate(&mut mid, self.routing.cap);
-                }
-                let mids: Vec<&[f32]> = mid.chunks_exact(b).collect();
-                let coded: Vec<Vec<BlockQ8K>> = mids.iter().map(|m| if down == 0 { vec![] } else { quantize_q8_k_vec(m) }).collect();
-                mul(first.len(), down, b, a, &coded.iter().map(Vec::as_slice).collect::<Vec<_>>(), &mids, &mut out)?;
-            }
+        let data = held[0].get()?;
+        let act = |x: &mut [f32]| activate(x, self.routing.cap);
+        let mut scratch = ExpertScratch::default();
+        if !exl3::expert((up, data, 1.0), (down, data, 1.0), a, b, &xs, act, &mut scratch, &mut out) {
+            let mut mid = vec![0.0; xs.len() * b];
+            exl3::matmul(up, data, a, b, &xs.concat(), xs.len(), &mut mid, 1.0);
+            act(&mut mid);
+            exl3::matmul(down, data, b, a, &mid, xs.len(), &mut out, 1.0);
         }
         Some(out)
     }
@@ -440,5 +439,71 @@ impl Drop for Experts {
     fn drop(&mut self) {
         // The next start then ranks from scratch.
         let _ = self.usage.save();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quant::blocks::{floats, layout};
+
+    /// Experts that come from RAM, alone or many at once, for one row or for many, against the equations.
+    /// Types whose products round their inputs to 8 bits have wider limits.
+    #[test]
+    fn misses_are_right_in_every_format() {
+        let (a, b, n) = (256usize, 512usize, 5usize);
+        for (kind, near) in [(0u32, 1e-4), (1, 1e-4), (30, 1e-4), (8, 0.07), (12, 0.07), (13, 0.07), (14, 0.07), (10, 1e-3), (11, 1e-3), (18, 0.07), (23, 0.07), (2, 1e-3), (crate::basalt::MXFP8, 1e-3)] {
+            for gated in [true, false] {
+                let (weights, bytes) = layout(kind).unwrap();
+                let (len, runs) = (a * b / weights * bytes, if gated { 3 } else { 2 });
+                let mut random = crate::engine::testing::Random(kind + 5);
+                let value = |r: &mut crate::engine::testing::Random| 0.1 * r.unit();
+                let data: Vec<u8> = match kind {
+                    0 => (0..n * runs * len / 4).flat_map(|_| value(&mut random).to_le_bytes()).collect(),
+                    1 => (0..n * runs * len / 2).flat_map(|_| crate::quant::half::from_f32(value(&mut random)).to_le_bytes()).collect(),
+                    30 => (0..n * runs * len / 2).flat_map(|_| ((value(&mut random).to_bits() >> 16) as u16).to_le_bytes()).collect(),
+                    // Four scales near 1, then codes.
+                    crate::basalt::MXFP8 => (0..n * runs * len).map(|i| if i % 132 < 4 { 120 + (random.bits() >> 8) as u8 % 6 } else { (random.bits() >> 8) as u8 & 0xbf }).collect(),
+                    // Bytes below this one keep all scales small and finite.
+                    _ => (0..n * runs * len).map(|_| (random.bits() >> 8) as u8 % 60).collect(),
+                };
+                let path = std::env::temp_dir().join(format!("passivator-misses-{}-{kind}-{gated}", std::process::id()));
+                std::fs::write(&path, &data).unwrap();
+                let form = if gated { Form::Gated { gate: kind, up: kind, down: kind } } else { Form::Plain { up: kind, down: kind } };
+                let run = |i: usize| Matrix { file: 0, offset: (i * len) as u64, len };
+                let places = (0..n).map(|e| Place { form, runs: (0..runs).map(|r| run(e * runs + r)).collect() }).collect();
+                let cap = if gated { 0. } else { 8. };
+                let r = Routing { per_layer: n, used: 2, latent: a, width: b, scale: 1., softmax: false, cap };
+                let all = Experts::open("misses", &[path.as_path()], places, r, 1 << 26).unwrap();
+                let _ = std::fs::remove_file(&path);
+                let latent: Vec<f32> = (0..40 * a).map(|_| random.unit()).collect();
+                let w: Vec<Vec<f32>> = data.chunks(len).map(|d| floats(kind, d).unwrap()).collect();
+                let times = |w: &[f32], x: &[f64]| -> Vec<f64> { w.chunks(x.len()).map(|w| w.iter().zip(x).map(|(w, x)| f64::from(*w) * x).sum()).collect() };
+                let one = |e: usize, row: u32| {
+                    let x: Vec<f64> = latent[row as usize * a..][..a].iter().map(|&x| x.into()).collect();
+                    let w = &w[e * runs..][..runs];
+                    let mut mid = times(&w[0], &x);
+                    if gated {
+                        mid.iter_mut().zip(times(&w[1], &x)).for_each(|(g, u)| *g *= u / (1. + (-*g).exp()));
+                    } else {
+                        mid.iter_mut().for_each(|v| *v = (f64::from(cap) * (*v / f64::from(cap)).tanh()).max(0.).powi(2));
+                    }
+                    times(&w[runs - 1], &mid)
+                };
+                for uses in [vec![vec![(3u32, 1f32)]], vec![(0..40).map(|r| (r, 0.5)).collect(), vec![(39, 0.25), (1, 1.)], vec![], (5..9).map(|r| (r, 2.)).collect(), vec![(7, 1.)]]] {
+                    let jobs: Vec<Job> = uses.iter().enumerate().map(|(e, u)| (e, u.as_slice())).collect();
+                    let got = all.run(0, &jobs, &latent).unwrap().0;
+                    let mut want = vec![0f64; latent.len()];
+                    for (e, uses) in &jobs {
+                        for &(row, w) in *uses {
+                            want[row as usize * a..][..a].iter_mut().zip(one(*e, row)).for_each(|(s, y)| *s += f64::from(w) * y);
+                        }
+                    }
+                    let size = want.iter().fold(0f64, |m, v| m.max(v.abs()));
+                    let off = got.iter().zip(&want).fold(0f64, |m, (g, w)| m.max((f64::from(*g) - w).abs()));
+                    assert!(size > 0. && off <= near * size, "type {kind}, gated {gated}, {} experts: off by {off} of {size}", jobs.len());
+                }
+            }
+        }
     }
 }

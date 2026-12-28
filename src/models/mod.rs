@@ -1,4 +1,4 @@
-//! Parts of model families that need no GPU. The dense Qwen3 adapter is `crate::qwen3`.
+//! Parts of model families that need no GPU.
 pub mod hy41;
 pub mod lfm3;
 pub mod nemochonk;

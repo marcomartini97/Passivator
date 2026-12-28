@@ -7,7 +7,7 @@
 use crate::{engine::shelf::{self, Bytes}, quant::half};
 use std::{io, str::FromStr, sync::OnceLock};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Format {
     #[default]
     F32,
@@ -230,7 +230,7 @@ impl Rows {
         let data = &self.bytes[i * self.stride()..][..self.stride()];
         let scale = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
         match self.format {
-            Format::F16 => buffer.iter_mut().enumerate().for_each(|(i, o)| *o = half::read(data, i)),
+            Format::F16 => half::read_all(data, buffer),
             Format::Uniform(bits) => {
                 let top = ((1i32 << (bits - 1)) - 1) as f32;
                 let size = 4 + GROUP * bits as usize / 8;

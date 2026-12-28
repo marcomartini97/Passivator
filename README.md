@@ -1,6 +1,6 @@
 # Passivator
 
-Passivator is a lean LLM inference engine written in Rust. It uses only the standard library, and its GPU kernels are Rust too, compiled for NVIDIA cards with Oxide. There are no dependency crates and no external runtime: only the CUDA driver.
+Passivator is a lean LLM inference engine written in Rust. It uses only the standard library, and its GPU kernels are Rust too, compiled for NVIDIA cards with Oxide. A second backend runs the same models on other cards through Vulkan compute. One program holds both, `--gpus` chooses, and one model can [run on both at once](#cuda-and-vulkan-together). Without a card, or with `--cpu`, everything runs on the CPU. There are no dependency crates and no external runtime: only the CUDA or Vulkan driver.
 
 It is made to run mixture-of-experts models that are larger than the VRAM of one consumer card, and serves them through an OpenAI-compatible HTTP API.
 
@@ -54,7 +54,7 @@ Levels 2 and 3 are not implemented. The standard does not define the level 1 pay
 
 ## Models
 
-Qwen 3 (dense and MoE), Qwen 4, NemoChonk (Mistral 5 Nano), Hy4.1 Flash and LFM3. Not every feature works with every model.
+Qwen 4, NemoChonk (Mistral 5 Nano), Hy4.1 Flash and LFM3. Not every feature works with every model.
 
 ## Cards
 
@@ -69,12 +69,47 @@ The program holds kernels for several generations of cards and takes the ones fo
 
 FP4 and FP8 go this way for more than 32 tokens at a time and matrices of at least 1,024 rows, but not yet for the experts of a mixture. Only the RTX 20 kernels have been timed. The others were checked on such a card with equivalent instructions.
 
+### Vulkan
+
+The differences to CUDA:
+
+- `--gpus` and `--split` distribute large matrices and expert layers. Transfers between devices pass through host memory. Small, head-specific and EXL3 dense matrices stay on the first device.
+- `--profile` and `--flame` use GPU timestamps. On queues without timestamps they measure elapsed time with a wait around each dispatch.
+- The GPU chooses experts. Layers with all experts resident in a common layout run entirely on that device. Other layers return the choices and input rows to the CPU once. In a prompt, some of the misses in supported formats are copied to the GPU and the CPU runs the others, split so that both should finish together. When a single token is computed, misses run on the CPU.
+- Matrices in formats without a Vulkan kernel become half floats, or floats if their values are too large, and take more memory.
+- Vulkan uses the driver's current memory budget with `VK_EXT_memory_budget`. On drivers without it, the estimate excludes other programs. For a shared card, set `--experts-mib`.
+
+### CUDA and Vulkan together
+
+One model can share GPUs of both backends, such as an NVIDIA card with CUDA and an AMD or Intel card with Vulkan:
+
+```sh
+target/release/passivator run model.gguf "The capital of Italy is" --gpus 0:cuda,1:vulkan
+```
+
+`passivator devices` lists the numbers. The first GPU leads: it runs all that is not shared. The others share the large matrices and the experts, as `--split` says:
+
+- `all`, the default, shares both. It makes room for models that are too large for one card, but writing can be several times slower, as every shared product is waited for. `all:3,1` gives the first GPU three times as much of the matrices.
+- `experts` gives each GPU the experts of some layers. It writes faster, but the first GPU needs room for all the matrices.
+
+Rows pass between the backends through host memory, once there and once back for each shared matrix or layer of experts. Experts that fit in no VRAM run in RAM or are copied to the GPU of their layer, as on a single card.
+
+Each GPU may have a limit of VRAM in MiB. Both backends can then also share one card, which is useful for tests:
+
+```sh
+target/release/passivator run model.gguf "The capital of Italy is" --gpus 0:cuda=5200,0:vulkan=2000 --split experts
+```
+
+The limit covers weights, experts, caches and the memory of passes, but not the few hundred MiB that the driver needs itself. Without limits, two backends on one card take memory from each other until one of them runs out.
+
+This was tested with both backends on one RTX 2080 SUPER, in both orders, but not yet with two different cards.
+
 ## Installation
 
 You need:
 
-- x86-64 Linux
-- an NVIDIA card of the RTX 20 or GTX 16 series or newer, with driver 580 or newer (`libcuda.so`)
+- x86-64 Linux, or Windows 10 or newer ([its own steps](#windows))
+- an NVIDIA card of the RTX 20 or GTX 16 series or newer, with driver 580 or newer (`libcuda.so`), or another card with a Vulkan driver, or none for the CPU alone
 - `git` and [rustup](https://rustup.rs)
 
 **1. Install Rust 1.99.1** with the parts that Oxide needs:
@@ -102,7 +137,44 @@ This puts `librustc_codegen_cuda.so` in `~/.cargo/cuda-oxide`, where the build l
 cargo +1.99.1 build --release --offline
 ```
 
-The program is `target/release/passivator`. If the build warns that it was "built without the cuda backend", the driver or Oxide was not found, and the program can only inspect files and count tokens. `--features cpu` makes that smaller build on purpose.
+The program is `target/release/passivator`. The build adds each backend that this machine has the parts for, and warns about one that it leaves out:
+
+| Backend | Needs |
+|---|---|
+| CUDA | `libcuda.so` of the NVIDIA driver, and Oxide from step 2 |
+| Vulkan | `libvulkan.so` of the Vulkan loader. Some distributions have it in a package for development, such as `libvulkan-dev` |
+
+For Vulkan alone, step 2 and the additional parts of step 1 are not needed. The finished program needs the libraries of all backends that it was built with. Without any of them, the program runs everything on the CPU, and needs only Rust.
+
+### Windows
+
+Install [rustup](https://rustup.rs) with the C++ build tools that it asks for, then in the folder of Passivator:
+
+```sh
+rustup toolchain install 1.99.1
+cargo +1.99.1 build --release --offline
+```
+
+The program is `target\release\passivator.exe`. The build looks for the drivers in `C:\Windows\System32`:
+
+| Backend | Needs |
+|---|---|
+| CUDA | `nvcuda.dll` of the NVIDIA driver, and the kernels from a build on Linux: copy its folder `target/oxide` to the same place. They must be from the same source, and are the same for both systems |
+| Vulkan | `vulkan-1.dll`, which comes with the graphics driver |
+
+Linux can also build it, with MinGW-w64 and `rustup target add x86_64-pc-windows-gnu --toolchain 1.99.1`:
+
+```sh
+cargo +1.99.1 build --release --offline --target x86_64-pc-windows-gnu
+```
+
+Such a program has the backends of the machine that built it, and does not start on one without their DLLs.
+
+What differs on Windows:
+
+- Sessions over Unix sockets are not available.
+- With the usual NVIDIA driver (WDDM), CUDA does not let the GPU wait for experts that the CPU runs. The CPU then chooses the experts of each layer, which can be slower if they do not all fit in VRAM.
+- It was tested with Wine on the CPU and with Vulkan, but not yet on Windows itself, and CUDA not at all.
 
 ## Running
 
@@ -128,6 +200,9 @@ Any OpenAI-compatible client works with `http://127.0.0.1:8080/v1` as its addres
 
 | Option | Meaning |
 |---|---|
+| `--gpus <0:cuda or 0:vulkan>` | which GPU, as `passivator devices` lists them. `0` alone, the default, means CUDA if there is such a card, otherwise Vulkan. Several, such as `0:cuda,1:vulkan`, share the model, also [across backends](#cuda-and-vulkan-together). `0:cuda=6000` uses at most 6000 MiB of its VRAM |
+| `--cpu` | runs all on the CPU, whatever `--gpus` says. The default if there is no card. It is slower, and `--profile` does not work there |
+| `--split <all, matrices or experts>` | what several GPUs share: rows of large matrices, layers of experts or both (default). `all:3,1` gives the first three times as much of the matrices |
 | `--ctx <tokens>` | longest text (default 4096) |
 | `--kv <format>` | format of keys and values, such as `f16` (default), `q8` or `q4` |
 | `--parallel <n>` | replies written at the same time (default 4) |
@@ -136,13 +211,6 @@ Any OpenAI-compatible client works with `http://127.0.0.1:8080/v1` as its addres
 | `--chats-dir <folder>` | where idle chats go when their RAM is full |
 | `--mmproj <file>` | image projector, for models that read images |
 | `--oecp-socket <path>` | socket for OECP level 1 |
-
-Qwen 3 files take none of these options, and use `text` in place of `run`:
-
-```sh
-target/release/passivator text qwen3.gguf 64 "The capital of Italy is"
-target/release/passivator serve qwen3.gguf 127.0.0.1:8080
-```
 
 The first replies of a large model are slower, until its experts have been read from the drive. `passivator --help` lists all commands and options, and [API.md](API.md) describes the server.
 

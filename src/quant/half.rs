@@ -27,6 +27,30 @@ pub fn from_f32(v: f32) -> u16 {
     from_f64(v.into())
 }
 
+/// As many values from the start of `bytes` as `out` has room for.
+pub fn read_all(bytes: &[u8], out: &mut [f32]) {
+    let bytes = &bytes[..2 * out.len()];
+    #[cfg(target_arch = "x86_64")]
+    if crate::sys::cpu::fma_f16c() {
+        return wide::read_all(bytes, out);
+    }
+    out.iter_mut().enumerate().for_each(|(i, o)| *o = read(bytes, i));
+}
+#[cfg(target_arch = "x86_64")]
+mod wide {
+    use crate::sys::simd::{load_u16x8, store_f32x8};
+    crate::sys::cpu::on_cpu! { fma_f16c =>
+        pub(super) fn read_all(bytes: &[u8], out: &mut [f32]) {
+            let (eights, rest) = out.as_chunks_mut::<8>();
+            let (halves, last) = bytes.as_chunks::<16>();
+            for (o, b) in eights.iter_mut().zip(halves) {
+                let b = b.as_chunks::<2>().0;
+                store_f32x8(o, std::arch::x86_64::_mm256_cvtph_ps(load_u16x8(&std::array::from_fn(|i| u16::from_le_bytes(b[i])))));
+            }
+            rest.iter_mut().enumerate().for_each(|(i, o)| *o = super::read(last, i));
+        }
+    }
+}
 /// Half `i` of little-endian `bytes`.
 #[inline]
 pub fn read(bytes: &[u8], i: usize) -> f32 {
@@ -57,5 +81,15 @@ mod tests {
             [65519.9, 65520.0, -1e300].map(from_f64),
             [0x7bff, 0x7c00, 0xfc00]
         );
+    }
+
+    #[test]
+    fn many_at_once_are_the_same() {
+        let bytes: Vec<u8> = (0..=u16::MAX).flat_map(u16::to_le_bytes).collect();
+        for n in [0, 5, 8, 65535, 65536] {
+            let mut all = vec![0.0; n];
+            read_all(&bytes, &mut all);
+            assert!(all.iter().enumerate().all(|(i, v)| v.to_bits() == read(&bytes, i).to_bits() || v.is_nan() && read(&bytes, i).is_nan()));
+        }
     }
 }

@@ -1,9 +1,9 @@
 //! Texts that had to leave the memory of the GPU. Their state waits in RAM, or in a file if there is a folder for it, so that a
 //! conversation that comes back is copied and not read again. Only the process that wrote such a file can read it: it has no
-//! name any more once it is open, and is gone with the process.
+//! name any more once it is open, or on Windows is closed to others, and is gone with the process.
 use super::rows::Area;
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{Error, Read, Result, Seek, SeekFrom, Write},
     path::PathBuf,
     rc::Rc,
@@ -193,9 +193,16 @@ impl Shelf {
         options.read(true).write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        // To read, write and delete, for nobody else, and FILE_FLAG_DELETE_ON_CLOSE. The system closes it after a crash too.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.access_mode(0xc001_0000).share_mode(0).custom_flags(0x0400_0000);
+        }
         let file = Rc::new(options.open(&path)?);
         // An open file stays until it is closed.
-        fs::remove_file(&path)?;
+        #[cfg(not(windows))]
+        std::fs::remove_file(&path)?;
         let (mut out, mut at) = (&*file, 0);
         let mut new = vec![];
         for part in self.all[i].saved.parts() {
@@ -235,6 +242,7 @@ impl Shelf {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use std::fs;
 
     /// A text without any layers but one of `size` bytes.
     pub fn text(text: &[u32], size: usize) -> Saved {
@@ -290,7 +298,8 @@ pub mod tests {
             s.put(1, text(&[n, 2, 3, 4, 5, 6, 7 + n], 100));
         }
         assert_eq!(s.all.iter().map(|e| e.filed).collect::<Vec<_>>(), [true, true, false]);
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        // Windows shows them until they are closed.
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), if cfg!(windows) { 2 } else { 0 });
         for n in [2, 1, 3] {
             let (bytes, tokens) = get(&mut s, 1, &[n, 2, 3, 4, 5, 6, 7 + n, 0]).unwrap();
             assert_eq!((bytes, tokens), ((0..100).map(|i| i + 7).collect(), 7));

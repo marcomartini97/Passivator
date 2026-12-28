@@ -121,6 +121,7 @@ fn reads_tensors_across_parts() {
             .to_string()
             .contains("open part 1")
     );
+    drop(pack); // Windows keeps open files.
     std::fs::remove_file(second).unwrap();
     assert!(Pack::open(&path).is_err());
 }

@@ -75,10 +75,10 @@ const fn spread<const N: usize>(from: &[u16; N], bits: u32, values: &[u8]) -> [u
 }
 const PAIR: [u8; 4] = [8, 25, 43, 0];
 const TRIPLE: [u8; 8] = [4, 12, 20, 28, 36, 44, 52, 62];
-static TWO_256: [u64; 256] = spread(&grids::TWO_256, 2, &PAIR);
-static TWO_512: [u64; 512] = spread(&grids::TWO_512, 2, &PAIR);
+pub(crate) static TWO_256: [u64; 256] = spread(&grids::TWO_256, 2, &PAIR);
+pub(crate) static TWO_512: [u64; 512] = spread(&grids::TWO_512, 2, &PAIR);
 static TWO_1024: [u64; 1024] = spread(&grids::TWO_1024, 2, &PAIR);
-static THREE_256: [u64; 256] = spread(&grids::THREE_256, 3, &TRIPLE);
+pub(crate) static THREE_256: [u64; 256] = spread(&grids::THREE_256, 3, &TRIPLE);
 static THREE_512: [u64; 512] = spread(&grids::THREE_512, 3, &[1, 3, 5, 7, 9, 11, 13, 15]);
 // An eighth is added to these or taken from them, so they are kept in eighths.
 static ONE_UP: [u64; 2048] = spread(&grids::ONE_2048, 2, &[-7i8 as u8, 1, 9, 0]);
@@ -190,6 +190,13 @@ pub(crate) fn group(kind: Kind, b: &[u8], i: usize) -> Group {
     }
 }
 
+/// Eight weights of IQ1_M in eighths, by a byte and the three bits above it. The fourth says which way they are shifted.
+#[inline(always)]
+pub(crate) fn one_m(low: u8, high: u8) -> u64 {
+    let table = if high & 8 == 0 { &ONE_UP } else { &ONE_DOWN };
+    table[usize::from(low) | usize::from(high & 7) << 8]
+}
+
 /// Reads one block. `b` has `kind.bytes()` bytes.
 #[inline]
 pub fn read(kind: Kind, b: &[u8], out: &mut Codes) {
@@ -215,10 +222,8 @@ pub fn read(kind: Kind, b: &[u8], out: &mut Codes) {
             let bits: [u8; 2] = (0..4).fold(0, |s, i| s | (of(i) >> 12) << (4 * i)).to_le_bytes();
             *unit = half::read(&bits, 0) / 8.0;
             eights.for_each(|(i, o)| {
-                let high = usize::from(b[32 + i / 2] >> (4 * (i % 2)));
                 scales[i / 2] = (of(i / 8) >> (3 * (i / 2 % 4)) & 7) as i16 * 2 + 1;
-                let table = if high & 8 == 0 { &ONE_UP } else { &ONE_DOWN };
-                *o = table[usize::from(b[i]) | (high & 7) << 8].to_le_bytes().map(u8::cast_signed);
+                *o = one_m(b[i], b[32 + i / 2] >> (4 * (i % 2))).to_le_bytes().map(u8::cast_signed);
             });
         }
         Kind::MxFour => {
@@ -273,7 +278,7 @@ pub(crate) fn ordinary(kind: Kind, b: &mut [u8]) {
 
 /// IQ1_S, which shares its table with IQ1_M: a byte for eight weights, and for each 32 a word with three more bits for each
 /// byte, a scale and which way the levels are shifted.
-pub(super) fn one_s(b: &[u8; 50], out: &mut [f32; BLOCK]) {
+pub(crate) fn one_s(b: &[u8; 50], out: &mut [f32; BLOCK]) {
     let unit = half::read(b, 0);
     for (g, out) in out.as_chunks_mut::<32>().0.iter_mut().enumerate() {
         let word = usize::from(u16::from_le_bytes([b[34 + 2 * g], b[35 + 2 * g]]));
@@ -395,8 +400,10 @@ mod tests {
             }
             let w = floats(kind, &data);
             let x: Vec<f32> = (0..3 * cols).map(|_| next() as f32 / 128.0 - 1.0).collect();
-            // The products read the vector in 8 bits, so compare with that.
+            // Most products read the vector in 8 bits, so compare with that.
+            let coded = crate::cpu::quant::WeightKind::Grid(kind).coded();
             let rounded: Vec<f32> = quantize_q8_k_vec(&x).iter().flat_map(|b| b.qs.map(|q| b.d * f32::from(q))).collect();
+            let rounded = if coded { rounded } else { x.clone() };
             let y = Matrix::new(id, cols, rows, data).unwrap().mul(&x);
             for (i, y) in y.iter().enumerate() {
                 let (w, x) = (&w[i % rows * cols..][..cols], &rounded[i / rows * cols..][..cols]);

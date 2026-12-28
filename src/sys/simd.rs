@@ -25,12 +25,20 @@ load! {
     load_u32x8 u32 as u32, 8;
     load_i8x32 i8 as u8, 32;
     load_i16x16 i16 as u16, 16;
+    load_u16x16 u16 as u16, 16;
 }
 
 #[target_feature(enable = "avx2")]
 #[inline]
 pub fn load_i8x16(a: &[i8; 16]) -> __m128i {
     let word = |i: usize| i64::from_le_bytes(a.as_chunks::<8>().0[i].map(i8::cast_unsigned));
+    _mm_set_epi64x(word(1), word(0))
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+pub fn load_u16x8(a: &[u16; 8]) -> __m128i {
+    let word = |i: usize| a.as_chunks::<4>().0[i].iter().rev().fold(0, |bits, &v| bits << 16 | u64::from(v)) as i64;
     _mm_set_epi64x(word(1), word(0))
 }
 

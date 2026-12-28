@@ -1,6 +1,6 @@
 #![cfg_attr(feature = "portable-simd", feature(portable_simd, f16))]
 #![deny(unsafe_code)]
-//! Model indexing, placement, CPU fast path and optional CUDA execution.
+//! Model indexing, placement, CPU fast path and optional CUDA and Vulkan execution.
 pub mod cpu;
 #[path = "files/basalt.rs"]
 pub mod basalt;
@@ -33,7 +33,6 @@ pub mod quant;
 pub mod sys;
 pub mod tensor;
 pub mod vision;
-#[cfg(backend = "cuda")]
 pub mod gpu;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -87,13 +86,10 @@ mod tests {
 }
 
 pub mod flame;
-#[cfg(backend = "cuda")]
+pub use gpu::options as gpu_options;
 pub mod generation;
-#[cfg(backend = "cuda")]
-#[path = "models/qwen3.rs"]
-pub mod qwen3;
 
 pub mod tokenizer;
 
-#[cfg(backend = "cuda")]
+pub use gpu::profile;
 pub mod api;

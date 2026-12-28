@@ -1,6 +1,40 @@
 //! Where the time of a profile went, as text: by component of the model, or by kernel.
-use super::{Spent, Work};
 use std::{fmt::Write, time::Duration};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Work {
+    Kernel,
+    Copy,
+    /// A copy while kernels run.
+    Beside,
+    /// The GPU waits for the CPU's answer, or for copies.
+    Wait,
+    /// Nothing was queued.
+    Idle,
+}
+/// All the work of one kind and name in one component of the model.
+#[derive(Clone, Copy, Debug)]
+pub struct Spent {
+    pub part: &'static str,
+    pub name: &'static str,
+    pub kind: Work,
+    pub count: u64,
+    pub seconds: f64,
+    pub bytes: usize,
+}
+
+impl Spent {
+    pub(crate) fn record(self, all: &mut Vec<Self>) {
+        match all.iter_mut().find(|a| (a.kind, a.name, a.part) == (self.kind, self.name, self.part)) {
+            Some(a) => {
+                a.count += self.count;
+                a.seconds += self.seconds;
+                a.bytes += self.bytes;
+            }
+            None => all.push(self),
+        }
+    }
+}
 
 /// What the lines of a profile stand for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,10 +139,7 @@ impl Tally {
         self.spent.resize_with(self.spent.len().max(spent.len()), Vec::new);
         for (all, new) in self.spent.iter_mut().zip(spent) {
             for s in new {
-                match all.iter_mut().find(|a| (a.kind, a.name, a.part) == (s.kind, s.name, s.part)) {
-                    Some(a) => (a.count, a.seconds, a.bytes) = (a.count + s.count, a.seconds + s.seconds, a.bytes + s.bytes),
-                    None => all.push(s),
-                }
+                s.record(all);
             }
         }
     }

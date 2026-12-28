@@ -581,6 +581,7 @@ pub(crate) mod tests {
         Image { width, height, rgb }
     }
     /// The rows of both kinds for images of several sizes, on `o` and on the CPU.
+    #[cfg(any(backend = "cuda", backend = "vulkan"))]
     pub(crate) fn same_as_on_the_cpu<C: Eyes>(o: &C, most: f64) {
         for kind in [Kind::Qwen, Kind::Pixtral] {
             let c = shape(kind);

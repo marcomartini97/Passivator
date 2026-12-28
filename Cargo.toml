@@ -8,8 +8,6 @@ publish = false
 autotests = false
 
 [features]
-# Builds without the cuda backend, also where it could be built.
-cpu = []
 portable-simd = []
 
 [dependencies]
@@ -25,3 +23,7 @@ path = "tests/decoding.rs"
 [[test]]
 name = "gpu_ops"
 path = "tests/gpu_ops.rs"
+
+[[test]]
+name = "backend"
+path = "tests/backend.rs"

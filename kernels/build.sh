@@ -28,7 +28,7 @@ one() { # name, source, options
     rustc +1.99.1 --crate-name "$name" --extern cuda_device=../libcuda_device.rlib --crate-type lib --edition 2024 -O "$@" --emit=link,dep-info \
         -Zcodegen-backend="$oxide" "../../../kernels/src/$source.rs"
     # A barrier that the compiler copied into both arms of a branch would hang the GPU.
-    calls=$(grep -c 'sync_threads();' "../../../kernels/src/$source.rs" || true)
+    calls=$(grep -c 'barrier();' "../../../kernels/src/$source.rs" || true)
     bars=$(grep -c 'bar\.sync' "$name.ptx" || true)
     if { [ "$source" = relay ] || [ "$source" = residual ] || [ "$source" = latent ]; } && [ "$bars" -ne "$calls" ]; then
         rm "$name.ptx"

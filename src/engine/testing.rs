@@ -57,6 +57,23 @@ fn again<C: super::compute::Compute, M: super::compute::Decoder<C>>(one: &mut su
     one.reset();
 }
 
+/// An embedding is the row whose product with the output matrix, `scores`, gives the scores after the last token. Getting it leaves
+/// the text as it was.
+pub fn embeds<C: super::compute::Compute, M: super::compute::Decoder<C>>(mut text: super::text::Text<C, M>, ids: &[u32], limit: f32, scores: impl Fn(&M, &[f32]) -> Vec<f32>) {
+    use super::Model;
+    let (own, other) = ids.split_at(ids.len() / 3);
+    text.read(own).unwrap();
+    let first = text.embedding(ids).unwrap();
+    assert_eq!(text.embedding(other).unwrap().len(), first.len());
+    let far = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    // Experts that changed places in between can round in another way.
+    assert!(far(&text.embedding(ids).unwrap(), &first) < limit, "another one the second time");
+    assert_eq!(text.toks(), own);
+    assert!(text.embedding(&[]).is_err());
+    let (got, want) = (scores(text.model(), &first), text.read(other).unwrap());
+    assert!(got.len() == want.len() && far(&got, &want) < limit, "off by {}", far(&got, &want));
+}
+
 /// Drives two empty texts of a model as other programs do (`session`). Everything has to come out as it does token by token.
 pub(crate) fn drive<C: super::compute::Compute, M: super::compute::Decoder<C>>(mut one: super::text::Text<C, M>, mut two: super::text::Text<C, M>, ids: &[u32]) {
     use super::{Model, session::{MOST, Session}};

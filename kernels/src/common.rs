@@ -1,6 +1,18 @@
 //! What several files of kernels use.
 #![allow(dead_code, unused_macros, unused_imports)]
-use cuda_device::{float::*, warp};
+#[path = "blocks.rs"]
+pub(crate) mod blocks;
+#[path = "portable.rs"]
+pub(crate) mod portable;
+#[path = "selection.rs"]
+pub(crate) mod selection;
+#[path = "math.rs"]
+pub(crate) mod math;
+#[path = "cuda.rs"]
+pub(crate) mod device;
+pub(crate) use device::mma_two;
+
+use crate::common::device::{float::*, subgroup};
 
 /// The body once for every value of `$i`, which is a constant in it. Arrays with such indexes can stay in registers.
 macro_rules! each {
@@ -20,7 +32,7 @@ macro_rules! unrolled {
     ($i:ident < $n:expr, $body:block) => {{
         let mut $i = 0;
         while $i < $n {
-            cuda_device::thread::__unroll_config(0);
+            $crate::common::device::unroll(0);
             $body
             $i += 1;
         }
@@ -28,21 +40,6 @@ macro_rules! unrolled {
 }
 pub(crate) use unrolled;
 
-/// `c + a[0] * b[0] + a[1] * b[1]` on the tensor cores, each product as `wmma::mma_m16n8k8_f32_f16` has it. The files that use
-/// this are compiled again with `deep`, for the cards that `src/gpu/driver.rs` names, where one instruction does both.
-///
-/// # Safety
-/// All lanes of the warp call it together.
-#[inline(always)]
-pub(crate) unsafe fn mma_two(c: [f32; 4], a: [[u32; 2]; 2], b: [u32; 2]) -> [f32; 4] {
-    // SAFETY: the caller brings all lanes, and `deep` is only compiled for cards with the instruction.
-    unsafe {
-        #[cfg(deep)]
-        return cuda_device::wmma::mma_m16n8k16_f32_f16(c, [a[0][0], a[0][1], a[1][0], a[1][1]], b);
-        #[cfg(not(deep))]
-        cuda_device::wmma::mma_m16n8k8_f32_f16(cuda_device::wmma::mma_m16n8k8_f32_f16(c, a[0], b[0]), a[1], b[1])
-    }
-}
 
 /// Run `i` of up to eight: the state of a sequence, its first row and how many it has.
 #[inline(always)]
@@ -59,12 +56,12 @@ pub(crate) fn run(i: usize, states: [u64; 8], rows: [u64; 8]) -> (*mut f32, usiz
 // Each block consists of one full warp. Every lane receives the reduction.
 #[inline(always)]
 pub(crate) fn sum(mut x: f32) -> f32 {
-    let mut stride = 16;
+    let mut stride = subgroup::WIDTH / 2;
     while stride != 0 {
-        x += warp::shuffle_down_f32_sync(u32::MAX, x, stride);
+        x += subgroup::shuffle_down(x, stride);
         stride >>= 1;
     }
-    warp::shuffle_f32_sync(u32::MAX, x, 0)
+    subgroup::shuffle(x, 0)
 }
 
 /// Rounds 32 neighbouring values, one of each lane, to signed bytes with a scale of their own. `at`: which of the `n` values
@@ -78,7 +75,7 @@ pub(crate) unsafe fn round(v: f32, at: usize, n: usize, out: *mut u8) {
     let mut most = if v < 0. { -v } else { v };
     let mut apart = 16;
     while apart > 0 {
-        let other = warp::shuffle_f32_sync(u32::MAX, most, lane ^ apart);
+        let other = subgroup::shuffle(most, lane ^ apart);
         most = if other > most { other } else { most };
         apart /= 2;
     }
@@ -89,7 +86,7 @@ pub(crate) unsafe fn round(v: f32, at: usize, n: usize, out: *mut u8) {
     let mut sum = byte as i8 as i32 as f32;
     let mut apart = 16;
     while apart > 0 {
-        sum += warp::shuffle_f32_sync(u32::MAX, sum, lane ^ apart);
+        sum += subgroup::shuffle(sum, lane ^ apart);
         apart /= 2;
     }
     if lane == 0 {
@@ -103,27 +100,15 @@ pub(crate) unsafe fn half(p: *const u8) -> f32 {
     *(p as *const f16) as f32
 }
 
-// The low six bits of the first eight bytes encode the first four
-// scales and minima. Their top two bits extend the last four pairs.
-#[inline(always)]
-pub(crate) unsafe fn coefficient(p: *const u8, g: usize, minimum: usize) -> f32 {
-    let b = *p.add((g & 3) + 4 * minimum);
-    if g < 4 {
-        (b & 63) as f32
-    } else {
-        let nibble = (*p.add(g + 4) >> (minimum * 4)) & 15;
-        (nibble | ((b >> 6) << 4)) as f32
-    }
-}
 
 #[inline(always)]
 pub(crate) fn exp(x: f32) -> f32 {
-    ex2_approx_f32(x * core::f32::consts::LOG2_E)
+    math::exp(x)
 }
 
 #[inline(always)]
 pub(crate) fn sigmoid(x: f32) -> f32 {
-    1. / (1. + exp(-x))
+    math::sigmoid(x)
 }
 
 /// max(0, c * tanh(x / c)) squared.

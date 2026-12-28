@@ -14,7 +14,7 @@
 #![allow(unsafe_op_in_unsafe_fn, clippy::too_many_arguments)]
 use common::*;
 use core::f32::math::mul_add;
-use cuda_device::{thread, warp, wmma};
+use crate::common::device::{local_id, group_id, subgroup, wmma};
 use tile::*;
 mod common;
 mod tile;
@@ -57,8 +57,8 @@ fn e4m3(v: f32) -> u8 {
 // SAFETY: ops::small checks `rows * cols` floats of `x` and room for `all * cols` bytes and `all * cols / 32` floats in `out`.
 #[unsafe(no_mangle)]
 pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_small_rows(x: *const f32, out: *mut u8, cols: u32, rows: u32, all: u32, kind: u32) {
-    let (id, steps, all) = (thread::threadIdx_x() as usize, cols as usize / WIDE, all as usize);
-    let (at, lane) = (thread::blockIdx_x() as usize * 8 + id / 32, id % 32);
+    let (id, steps, all) = (local_id() as usize, cols as usize / WIDE, all as usize);
+    let (at, lane) = (group_id() as usize * 8 + id / 32, id % 32);
     let (row, step) = (at / steps, at % steps);
     if row >= all {
         return;
@@ -66,7 +66,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_small_rows(x: *co
     let v = if row < rows as usize { *x.add(row * cols as usize + step * WIDE + lane) } else { 0. };
     let mut most = if v < 0. { -v } else { v };
     unrolled!(i < 5, {
-        let other = warp::shuffle_f32_sync(u32::MAX, most, lane as u32 ^ (1 << i));
+        let other = subgroup::shuffle(most, lane as u32 ^ (1 << i));
         most = if other > most { other } else { most };
     });
     let top = if kind == FP8 { 448. } else { 127. };
@@ -84,9 +84,9 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_small_rows(x: *co
 // SAFETY: ops::small checks `rows * stride` bytes of `w` and room for `all * cols` bytes and `all * cols / 32` words in `out`.
 #[unsafe(no_mangle)]
 pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_small_weights(w: *const u8, out: *mut u8, cols: u32, rows: u32, all: u32, stride: u32, kind: u32) {
-    let (id, steps, all) = (thread::threadIdx_x() as usize, cols as usize / WIDE, all as usize);
+    let (id, steps, all) = (local_id() as usize, cols as usize / WIDE, all as usize);
     // A warp has 128 columns of a row, and a lane four of them.
-    let (at, lane, parts) = (thread::blockIdx_x() as usize * 8 + id / 32, id % 32, steps.div_ceil(4));
+    let (at, lane, parts) = (group_id() as usize * 8 + id / 32, id % 32, steps.div_ceil(4));
     let (row, step, word) = (at / parts, at % parts * 4 + lane / 8, lane % 8);
     if row >= all || step >= steps {
         return;
@@ -238,7 +238,7 @@ unsafe fn tile<const KIND: u32>(w: *const u8, x: *const u8, [steps, tall, high]:
 pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_small_product(
     w: *const u8, x: *const u8, y: *mut f32, cols: u32, height: u32, rows: u32, pitch: u32, tall: u32, kind: u32, split: u32,
 ) {
-    let (id, block, steps) = (thread::threadIdx_x() as usize, thread::blockIdx_x() as usize, cols as usize / WIDE);
+    let (id, block, steps) = (local_id() as usize, group_id() as usize, cols as usize / WIDE);
     let (warp, lane) = (id / 32, id % 32);
     let (at, warps) = if split != 0 {
         (corner(block as u32, rows), SPLIT)

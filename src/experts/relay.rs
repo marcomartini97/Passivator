@@ -25,7 +25,7 @@ pub(crate) const INPUT: usize = 80;
 pub(crate) const MOST_USED: usize = 32;
 pub(crate) const MOST_EXPERTS: usize = 1024;
 /// The most rows of a pass.
-pub(crate) const ROWS: usize = 8;
+pub(crate) use super::ROWS;
 /// A GPU that has not come to a layer by then has failed.
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -33,7 +33,7 @@ pub(crate) fn spacing(width: usize) -> usize {
     INPUT + (2 * width).next_multiple_of(16)
 }
 
-pub(crate) type Batch = Vec<(usize, Vec<(u32, f32)>)>;
+pub(crate) use super::split::Batch;
 
 /// Cost in seconds for the two branches of a decode layer.
 #[derive(Clone, Copy, Default)]

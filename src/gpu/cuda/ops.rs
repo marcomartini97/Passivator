@@ -44,7 +44,6 @@ pub(crate) enum Op<'a> {
     Matmul { w: &'a Buffer, from: usize, kind: u32, cols: u32, height: u32, x: &'a Buffer, y: &'a Buffer, rows: u32 },
     /// `pairs` holds `used` (row of `x`, weight) pairs for each output row, checked by `Engine::pairs`.
     Gather { x: &'a Buffer, pairs: &'a super::rows::Pairs, base: &'a Buffer, out: &'a Buffer, width: u32 },
-    LayerNorm { x: &'a Buffer, gain: &'a Buffer, bias: &'a Buffer, out: &'a Buffer, width: u32, rows: u32, eps: f32 },
     Capped { x: &'a Buffer, n: u32, cap: f32 },
     /// The queries, keys and values of all heads of `qkv`, `[patch][q, k, v][head][value]`, as `kernels/src/image.rs` lays them
     /// out for so many `panels` of eight patches. `turns` has a cosine and a sine for each pair of a head's values, for each
@@ -113,11 +112,6 @@ pub(crate) enum Op<'a> {
     LatentAttend { q: &'a Buffer, near: &'a Buffer, angles: &'a Buffer, cache: &'a Stored, sinks: &'a Buffer, sparse: Option<Keys<'a>>, out: &'a Buffer, heads: u32, apart: u32, at: u32, start: u32, rows: u32, window: u32 },
     WriteEach { x: &'a Buffer, strengths: &'a Buffer, update: &'a Buffer, width: u32, rows: u32, streams: u32 },
     Matched { q: &'a Buffer, k: &'a Buffer, value: &'a Buffer, out: &'a Buffer, width: u32, rows: u32, streams: u32 },
-    Activate { x: &'a Buffer, out: &'a Buffer, n: u32, sigmoid: bool, share: f32, scale: f32 },
-    /// A value of `gate` for `each` values of `x`. Added to `base`, if any.
-    /// `x * y`, value by value.
-    Times { x: &'a Buffer, y: &'a Buffer, out: &'a Buffer, n: u32 },
-    Gated { base: Option<&'a Buffer>, x: &'a Buffer, gate: &'a Buffer, out: &'a Buffer, n: u32, each: u32 },
     /// The two steps of the gated units of a table. `x` has `x_rows` rows.
     UnitsIn { table: &'a Units, x: &'a Buffer, x_rows: u32, out: &'a Buffer },
     UnitsOut { table: &'a Units, x: &'a Buffer, out: &'a Buffer },
@@ -129,21 +123,7 @@ pub(crate) enum Op<'a> {
     Collect { c: &'a super::relay::Choice<'a>, x: &'a Buffer, pairs: &'a Buffer, out: &'a Buffer },
     /// Matrix `which` (gate, up, down) of the parts of a table, times their rows of `x`, on the tensor cores.
     UnitProducts { table: &'a Parts, which: usize, x: &'a Buffer, x_rows: u32, out: &'a Buffer },
-    /// `op` as in the kernel, with the shape that `transform_shape` checked.
-    Transform { x: &'a Buffer, other: &'a Buffer, out: &'a Buffer, len: u32, others: u32, blocks: u32, n: u32, op: u32, eps: f32 },
-    /// `kv_heads` zero: [head][token][value], or else [token][head][value].
-    Attention { q: &'a Buffer, k: &'a Buffer, v: &'a Buffer, out: &'a Buffer, heads: u32, width: u32, tokens: u32, kv_heads: u32 },
-    Matvec { w: &'a super::Weight, x: &'a Buffer, y: &'a Buffer, transposed_width: Option<u32> },
-    Embedding { w: &'a super::Weight, out: &'a Buffer, token: u32 },
-    /// The best of `n` scores by group, then the best of the groups.
-    Select { x: &'a Buffer, scratch: &'a Buffer, out: &'a Buffer, n: u32, groups: u32, temperature: f32, seed: u32 },
-    Route { scores: &'a Buffer, plan: &'a Buffer, count: u32, used: u32 },
-    /// The matrices of a bank that the plan names, times `x`, or each its own row of `x` with `down`.
-    Expert { bank: &'a super::Weight, x: &'a Buffer, plan: &'a Buffer, out: &'a Buffer, used: u32, down: bool },
-    Combine { x: &'a Buffer, plan: &'a Buffer, out: &'a Buffer, width: u32, used: u32 },
-    /// `state`: a bias, then a count for each score.
-    Adjust { scores: &'a Buffer, state: &'a Buffer, n: u32, last: u32, frequency: f32, presence: f32 },
-    Nucleus { scores: &'a Buffer, n: u32, temperature: f32, p: f32 },
+    TransposedQ8 { w: &'a super::Weight, x: &'a Buffer, y: &'a Buffer, width: u32 },
 }
 
 /// Which keys the rows read.
@@ -186,7 +166,7 @@ static ZERO: u32 = 0;
 /// Whether `kernels/src/packed.rs` can read rows of this type and length.
 pub(super) fn tensor_cores(kind: u32, cols: u32) -> bool {
     let step = if matches!(kind, 0..=8 | 30 | 42 | 130..=134) { 64 } else { 256 };
-    cols <= 1 << 15 && cols.is_multiple_of(step) && (matches!(kind, 0..=3 | 6..=8 | 10..=14 | 16..=18 | 21..=23 | 29 | 30 | 39 | 42 | 130..=134 | crate::gpu::EIGHT | crate::gpu::SIX))
+    cols <= 1 << 15 && cols.is_multiple_of(step) && (matches!(kind, 0..=3 | 6..=8 | 10..=14 | 16..=18 | 21..=23 | 29 | 30 | 39 | 42 | 130..=134 | super::EIGHT | super::SIX))
 }
 /// Values of a latent, as in `kernels/src/latent.rs`.
 pub(crate) const LATENT: u32 = 512;
@@ -205,11 +185,11 @@ fn has_table(kind: u32) -> bool {
 }
 /// The types that `gated_read` takes.
 pub(super) fn gated_read(kind: u32) -> bool {
-    matches!(kind, 12 | 13 | 23 | crate::gpu::EIGHT | crate::gpu::SIX)
+    matches!(kind, 12 | 13 | 23 | super::EIGHT | super::SIX)
 }
 /// Bytes of a row.
 fn stride(kind: u32, cols: u32) -> io::Result<u32> {
-    crate::gpu::bytes(kind, &[cols.into()]).and_then(|n| u32::try_from(n).map_err(io::Error::other))
+    super::bytes(kind, &[cols.into()]).and_then(|n| u32::try_from(n).map_err(io::Error::other))
 }
 
 /// The most half floats of a matrix in panels at a time. Few in tests, so that they make several parts.
@@ -413,7 +393,7 @@ impl Device {
             j.y.forget();
             let w = match j.w {
                 Some(w) if parts.is_none() => {
-                    let need = crate::gpu::bytes(j.kind, &[cols as u64, j.height as u64])?;
+                    let need = super::bytes(j.kind, &[cols as u64, j.height as u64])?;
                     if !w.belongs(self) || need > w.size() as u64 {
                         return Err(bad("short matrix"));
                     }
@@ -459,7 +439,7 @@ impl Device {
             // SAFETY: every buffer was checked above, and the kernel stops at `rows` times the rows of each matrix.
             return unsafe { self.launch_warps(Kernel::FloatRows, n.div_ceil(warps), warps, &mut args) };
         }
-        let small = jobs.iter().all(|j| matches!(j.kind, 0 | crate::gpu::EIGHT));
+        let small = jobs.iter().all(|j| matches!(j.kind, 0 | super::EIGHT));
         // About as many warps as the GPU can hold. Packed weights of most types take four rows at once.
         let four = !small && jobs.iter().any(packed);
         let each = if four { 4 } else { (total * u64::from(count) / u64::from(64 * self.cores())).clamp(1, 4) as u32 };
@@ -494,12 +474,84 @@ impl Device {
 
     /// Columns and rows of `count` matrices of a type with a kernel, which their buffer holds.
     fn packed(self: &Rc<Self>, w: &super::Weight, count: u64) -> io::Result<(u32, u32)> {
-        let need = crate::gpu::bytes(w.kind, &[w.dims[0], w.dims[1], count])?;
-        if !crate::gpu::readable(w.kind) || !w.buffer.belongs(self) || need > w.buffer.size() as u64 {
+        let need = super::bytes(w.kind, &[w.dims[0], w.dims[1], count])?;
+        if !super::readable(w.kind) || !w.buffer.belongs(self) || need > w.buffer.size() as u64 {
             return Err(bad("unsupported or short matrix"));
         }
         let size = |n: u64| u32::try_from(n).map_err(io::Error::other);
         Ok((size(w.dims[0])?, size(w.dims[1])?))
+    }
+
+    /// Lower checked operations to the CUDA ABI. Rounded companions belong to the CUDA allocation.
+    pub(super) fn dispatch(self: &Rc<Self>, dispatch: super::Dispatch<'_>) -> io::Result<()> {
+        use super::standard::{Command, Map, Pointwise};
+        let (command, out) = dispatch.parts();
+        let o = out.ptr;
+        // SAFETY: the shared Engine checked ownership and all extents and provided a private output.
+        // Each argument list follows the entry point of the same name in kernels/src/device.rs.
+        match command {
+            Command::LayerNorm { x, gain, bias, width, rows, eps } => {
+                unsafe { self.launch(Kernel::LayerNorm, rows, args![x.ptr, gain.ptr, bias.ptr, o, width, eps]) }
+            }
+            Command::Pointwise { x, n, op } => {
+                let (code, b, each, share, scale, base) = match op {
+                    Pointwise::Activate(a) => (u32::from(a.sigmoid), 0, 1, a.share, a.scale, 0),
+                    Pointwise::Multiply(y) => (3, y.ptr, 1, 1., 1., 0),
+                    Pointwise::Gated { gate, each, base } => (2, gate.ptr, each, 1., 1., base.map_or(0, |v| v.ptr)),
+                };
+                let r = self.beside(out, n)?;
+                unsafe { self.launch(Kernel::Pointwise, n.div_ceil(32), args![x.ptr, b, o, n, code, each, share, scale, base, r]) }
+            }
+            Command::Select { x, count, stripes, options } => {
+                let (t, seed) = (options.temperature, options.seed);
+                unsafe { self.launch(Kernel::Select, stripes.max(1), args![x.ptr, o, count, stripes, t, seed]) }
+            }
+            Command::Route { scores, count, used } => {
+                unsafe { self.launch(Kernel::Route, 1, args![scores.ptr, o, count, used]) }
+            }
+            Command::Expert { bank, x, plan, used, down } => {
+                let (cols, rows, down) = (bank.dims[0] as u32, bank.dims[1] as u32, u32::from(down));
+                unsafe { self.launch(Kernel::Expert, used * rows, args![bank.buffer.ptr, x.ptr, plan.ptr, o, cols, rows, bank.kind, down]) }
+            }
+            Command::Combine { x, plan, width, used } => {
+                unsafe { self.launch(Kernel::Combine, width.div_ceil(32), args![x.ptr, plan.ptr, o, width, used]) }
+            }
+            Command::Adjust { state, n, last, frequency, presence } => {
+                out.forget();
+                unsafe { self.launch(Kernel::Adjust, n.div_ceil(32), args![o, state.ptr, n, last, frequency, presence]) }
+            }
+            Command::Nucleus { work, n, groups, shift, reduce, temperature, p } => {
+                out.forget();
+                let (blocks, reduce) = (if reduce { 1 } else { groups }, u32::from(reduce));
+                unsafe { self.launch(Kernel::Nucleus, blocks, args![o, n, temperature, p, work.ptr, groups, shift, reduce]) }
+            }
+            Command::Map { x, other, width, rows, op } => {
+                let (x, b, len) = (x.ptr, other.ptr, width * rows);
+                let (blocks, n, code, parameter, r) = match op {
+                    Map::RmsNorm { epsilon } => {
+                        let r = if width.is_multiple_of(32) { self.beside(out, len)? } else { 0 };
+                        return unsafe { self.launch(Kernel::RowNorm, rows, args![x, b, o, r, width, rows, epsilon]) };
+                    }
+                    Map::Rope { split, position } => (rows, width, if split { 4u32 } else { 1 }, position, 0u64),
+                    Map::SwiGlu { cap } => (len.div_ceil(32), len, 2, cap, self.beside(out, len)?),
+                    Map::Add => (len.div_ceil(32), len, 3, 0., 0),
+                };
+                unsafe { self.launch(Kernel::Transform, blocks, args![x, b, o, n, code, parameter, r]) }
+            }
+            Command::Attention { q, k, v, heads, width, tokens, kv_heads } => {
+                let group = if kv_heads == 0 { 1 } else { heads / kv_heads };
+                unsafe { self.launch(Kernel::Attention, heads, args![q.ptr, k.ptr, v.ptr, o, width, tokens, kv_heads, group]) }
+            }
+            Command::Product { w, x, cols, rows, batch } => {
+                if batch != 1 {
+                    return Err(bad("batched CUDA projections use matmul"));
+                }
+                unsafe { self.launch(Kernel::Matvec, rows, args![w.buffer.ptr, x.ptr, o, cols, w.kind]) }
+            }
+            Command::Embedding { w, token, width } => {
+                unsafe { self.launch(Kernel::Embedding, width.div_ceil(32), args![w.buffer.ptr, o, token, width, w.kind]) }
+            }
+        }
     }
 
     pub(super) fn run(self: &Rc<Self>, op: Op<'_>) -> io::Result<()> {
@@ -546,8 +598,8 @@ impl Device {
             Op::Products { jobs, parts, x, cols, rows } => self.products(jobs, parts, x, cols, rows),
             Op::Matmul { w, from, kind, cols, height, x, y, rows } => {
                 y.forget();
-                let need = crate::gpu::bytes(kind, &[cols as u64, height as u64])?;
-                if !crate::gpu::readable(kind) || !w.belongs(self) || !from.is_multiple_of(16) || (from as u64).checked_add(need).is_none_or(|end| end > w.size() as u64) {
+                let need = super::bytes(kind, &[cols as u64, height as u64])?;
+                if !super::readable(kind) || !w.belongs(self) || !from.is_multiple_of(16) || (from as u64).checked_add(need).is_none_or(|end| end > w.size() as u64) {
                     return Err(bad("unsupported or short matrix"));
                 }
                 self.holds(x, &[rows, cols])?;
@@ -572,7 +624,7 @@ impl Device {
                     let (w, x, y) = (at, h.ptr, y.ptr);
                     return unsafe { self.launch(kernel, n, args![w, NONE, NONE, x, y, cols, height, stride, rows, kind, ZERO]) };
                 }
-                if matches!(kind, crate::gpu::EIGHT | crate::gpu::SIX) {
+                if matches!(kind, super::EIGHT | super::SIX) {
                     return Err(bad("the input is not aligned"));
                 }
                 let n = blocks(&[rows, height])?;
@@ -592,15 +644,6 @@ impl Device {
                 let n = blocks(&[pairs.rows, width.div_ceil(32)])?;
                 let (x, p, b, o) = (x.ptr, pairs.buffer.ptr, base.ptr, out.ptr);
                 unsafe { self.launch(Kernel::Gather, n, args![x, p, b, o, width, pairs.used]) }
-            }
-            Op::LayerNorm { x, gain, bias, out, width, rows, eps } => {
-                out.forget();
-                self.holds(x, &[rows, width])?;
-                self.holds(out, &[rows, width])?;
-                self.holds(gain, &[width])?;
-                self.holds(bias, &[width])?;
-                let (x, g, b, o) = (x.ptr, gain.ptr, bias.ptr, out.ptr);
-                unsafe { self.launch(Kernel::LayerNorm, blocks(&[rows])?, args![x, g, b, o, width, eps]) }
             }
             Op::Capped { x, n, cap } => {
                 self.holds(x, &[n])?;
@@ -1204,7 +1247,7 @@ impl Device {
                 out.forget();
                 let (cols, all) = self.packed(w, 1)?;
                 let height = all / heads.max(1);
-                if !matches!(w.kind, 8 | crate::gpu::EIGHT) || heads == 0 || !all.is_multiple_of(heads) || height == 0 || !height.is_multiple_of(32) || !cols.is_multiple_of(32) || cols > apart {
+                if !matches!(w.kind, 8 | super::EIGHT) || heads == 0 || !all.is_multiple_of(heads) || height == 0 || !height.is_multiple_of(32) || !cols.is_multiple_of(32) || cols > apart {
                     return Err(bad("unsuitable matrices of heads"));
                 }
                 self.holds(x, &[rows, heads, apart])?;
@@ -1308,34 +1351,6 @@ impl Device {
                 let (q, k, v, o) = (q.ptr, k.ptr, value.ptr, out.ptr);
                 unsafe { self.launch(Kernel::Matched, blocks(&[rows, streams])?, args![q, k, v, o, width, streams]) }
             }
-            Op::Activate { x, out, n, sigmoid, share, scale } => {
-                self.holds(x, &[n])?;
-                self.holds(out, &[n])?;
-                let (x, b, o, op, each) = (x.ptr, 0u64, out.ptr, u32::from(sigmoid), 1u32);
-                let r = self.beside(out, n)?;
-                unsafe { self.launch(Kernel::Pointwise, n.div_ceil(32), args![x, b, o, n, op, each, share, scale, NONE, r]) }
-            }
-            Op::Times { x, y, out, n } => {
-                [x, y, out].iter().try_for_each(|b| self.holds(b, &[n]))?;
-                let (x, y, o, none, op, one, unit) = (x.ptr, y.ptr, out.ptr, 0u64, 3u32, 1u32, 1f32);
-                let r = self.beside(out, n)?;
-                unsafe { self.launch(Kernel::Pointwise, n.div_ceil(32), args![x, y, o, n, op, one, unit, unit, none, r]) }
-            }
-            Op::Gated { base, x, gate, out, n, each } => {
-                if let Some(b) = base {
-                    self.holds(b, &[n])?;
-                }
-                let base = base.map_or(0, |b| b.ptr);
-                if each == 0 {
-                    return Err(bad("a gate for no value"));
-                }
-                self.holds(x, &[n])?;
-                self.holds(out, &[n])?;
-                self.holds(gate, &[n.div_ceil(each)])?;
-                let (x, g, o, op, one) = (x.ptr, gate.ptr, out.ptr, 2u32, 1f32);
-                let r = self.beside(out, n)?;
-                unsafe { self.launch(Kernel::Pointwise, n.div_ceil(32), args![x, g, o, n, op, each, one, one, base, r]) }
-            }
             Op::UnitsIn { table: t, x, x_rows, out } => {
                 out.forget();
                 self.holds(&t.jobs, &[t.count, 8])?;
@@ -1426,119 +1441,19 @@ impl Device {
                 }
                 Ok(())
             }
-            Op::Transform { x, other, out, len, others, blocks, n, op, eps } => {
-                out.forget();
-                self.holds(x, &[len])?;
-                self.holds(out, &[len])?;
-                self.holds(other, &[others])?;
-                let (x, b, o) = (x.ptr, other.ptr, out.ptr);
-                let r = if op == 2 || op == 0 && n.is_multiple_of(32) { self.beside(out, len)? } else { 0 };
-                if op == 0 {
-                    return unsafe { self.launch(Kernel::RowNorm, blocks, args![x, b, o, r, n, blocks, eps]) };
-                }
-                unsafe { self.launch(Kernel::Transform, blocks, args![x, b, o, n, op, eps, r]) }
-            }
-            Op::Attention { q, k, v, out, heads, width, tokens, kv_heads } => {
-                out.forget();
-                let count = if kv_heads == 0 { heads } else { kv_heads };
-                if width > 256 || !heads.is_multiple_of(count) {
-                    return Err(bad("incompatible attention dimensions"));
-                }
-                self.holds(q, &[heads, width])?;
-                self.holds(out, &[heads, width])?;
-                self.holds(k, &[tokens, count, width])?;
-                self.holds(v, &[tokens, count, width])?;
-                let (q, k, v, o, group) = (q.ptr, k.ptr, v.ptr, out.ptr, heads / count);
-                unsafe { self.launch(Kernel::Attention, blocks(&[heads])?, args![q, k, v, o, width, tokens, kv_heads, group]) }
-            }
-            Op::Matvec { w, x, y, transposed_width } => {
+            Op::TransposedQ8 { w, x, y, width } => {
                 y.forget();
                 let (cols, height) = self.packed(w, 1)?;
-                let (cols, grid, outputs, kind) = if let Some(width) = transposed_width {
-                    if w.kind != 8 || cols != 32 || width == 0 || !width.is_multiple_of(4) || !height.is_multiple_of(width) {
-                        return Err(bad("invalid Q8_0 transpose"));
-                    }
-                    let groups = height / width;
-                    (width, groups, groups.checked_mul(32).ok_or_else(|| bad("too many outputs"))?, 0xffff_ff08)
-                } else {
-                    (cols, height, height, w.kind)
-                };
-                self.holds(x, &[cols])?;
-                self.holds(y, &[outputs])?;
-                let (a, x, y) = (w.buffer.ptr, x.ptr, y.ptr);
+                if w.kind != 8 || cols != 32 || width == 0 || !width.is_multiple_of(4) || !height.is_multiple_of(width) {
+                    return Err(bad("invalid Q8_0 transpose"));
+                }
+                let groups = height / width;
+                self.holds(x, &[width])?;
+                self.holds(y, &[groups, 32])?;
+                let (a, x, y, kind) = (w.buffer.ptr, x.ptr, y.ptr, 0xffff_ff08u32);
                 // SAFETY: packed checks the input weight range. A transposed
                 // warp consumes width blocks and writes exactly 32 floats.
-                unsafe { self.launch(Kernel::Matvec, blocks(&[grid])?, args![a, x, y, cols, kind]) }
-            }
-            Op::Embedding { w, out, token } => {
-                let (cols, height) = self.packed(w, 1)?;
-                if token >= height {
-                    return Err(bad("token outside vocabulary"));
-                }
-                self.holds(out, &[cols])?;
-                let (a, o, kind) = (w.buffer.ptr, out.ptr, w.kind);
-                unsafe { self.launch(Kernel::Embedding, cols.div_ceil(32), args![a, o, token, cols, kind]) }
-            }
-            Op::Select { x, scratch, out, n, groups, temperature, seed } => {
-                self.holds(x, &[n])?;
-                self.holds(scratch, &[groups, 2])?;
-                self.holds(out, &[1])?;
-                let (x, s, o, zero) = (x.ptr, scratch.ptr, out.ptr, 0u32);
-                unsafe {
-                    self.launch(Kernel::Select, blocks(&[groups])?, args![x, s, n, groups, temperature, seed])?;
-                    self.launch(Kernel::Select, 1, args![s, o, groups, zero, temperature, seed])
-                }
-            }
-            Op::Route { scores, plan, count, used } => {
-                self.holds(scores, &[count])?;
-                self.holds(plan, &[used, 2])?;
-                let (s, p) = (scores.ptr, plan.ptr);
-                unsafe { self.launch(Kernel::Route, 1, args![s, p, count, used]) }
-            }
-            Op::Expert { bank, x, plan, out, used, down } => {
-                // `Route` names no expert that the bank does not have, as long as it chose among no more.
-                let (cols, rows) = self.packed(bank, bank.dims.get(2).copied().unwrap_or(1))?;
-                self.holds(x, &[if down { used } else { 1 }, cols])?;
-                self.holds(plan, &[used, 2])?;
-                self.holds(out, &[used, rows])?;
-                let (w, x, p, o, kind, down) = (bank.buffer.ptr, x.ptr, plan.ptr, out.ptr, bank.kind, u32::from(down));
-                unsafe { self.launch(Kernel::Expert, blocks(&[used, rows])?, args![w, x, p, o, cols, rows, kind, down]) }
-            }
-            Op::Combine { x, plan, out, width, used } => {
-                self.holds(x, &[used, width])?;
-                self.holds(plan, &[used, 2])?;
-                self.holds(out, &[width])?;
-                let (x, p, o) = (x.ptr, plan.ptr, out.ptr);
-                unsafe { self.launch(Kernel::Combine, width.div_ceil(32), args![x, p, o, width, used]) }
-            }
-            Op::Adjust { scores, state, n, last, frequency, presence } => {
-                self.holds(scores, &[n])?;
-                self.holds(state, &[2, n])?;
-                let (s, t) = (scores.ptr, state.ptr);
-                unsafe { self.launch(Kernel::Adjust, n.div_ceil(32), args![s, t, n, last, frequency, presence]) }
-            }
-            Op::Nucleus { scores, n, temperature, p } => {
-                self.holds(scores, &[n])?;
-                // Counts up to 2^24 are exact in the warp scans, as for Select.
-                if n > 1 << 24 {
-                    return Err(bad("invalid vocabulary size"));
-                }
-                let groups = n.div_ceil(256).min(2048);
-                let scratch = self.allocate(4 * (4 + 4 * groups as usize), true)?;
-                let (s, work) = (scores.ptr, scratch.ptr);
-                let pass = |shift: u32, reduce: u32| {
-                    let blocks = if reduce == 0 { groups } else { 1 };
-                    // SAFETY: Nucleus takes one warp per group or a single reduction warp.
-                    // The checked scores and four header words plus four planes of partials
-                    // stay on this stream through the last pass.
-                    unsafe { self.launch(Kernel::Nucleus, blocks, args![s, n, temperature, p, work, groups, shift, reduce]) }
-                };
-                // Peak, two score bits per round, boundary ties, then mask.
-                for shift in (0..=32).rev().step_by(2).chain([33]) {
-                    pass(shift, 0)?;
-                    pass(shift, 1)?;
-                }
-                pass(34, 0)
+                unsafe { self.launch(Kernel::Matvec, blocks(&[groups])?, args![a, x, y, width, kind]) }
             }
         }
     }

@@ -5,25 +5,25 @@ use super::{
 };
 use crate::{
     engine::{
-        shelf::{Limits, Saved, Shelf},
         Model,
         compute::Decoder,
+        gpu::Gpu,
+        ngram::Drafts,
+        shelf::{Limits, Saved, Shelf},
         rows::Area,
         sched::{Batch, End, Request, Sched, Turn, Writer},
-        ngram::Drafts,
         session::{Counts, MOST, Said, Session},
         text::{Part, Text},
     },
-    experts::relay,
-    generation::{CausalModel, Finish, Pending},
-    gpu::{Filters, Processor, Sampling, Spent, compute::Cuda},
+    experts::ROWS,
+    generation::{Finish, Pending},
+    gpu::{Filters, Sampling, Spent},
     tokenizer::Tokenizer,
     vision::view::{Picture, Sight},
 };
 use std::{
     collections::HashMap,
     io::{self, Result},
-    rc::Rc,
     sync::{Arc, atomic::AtomicBool, mpsc::{Receiver, Sender}},
     time::{Duration, Instant},
 };
@@ -60,6 +60,7 @@ pub type See<M> = Box<dyn Fn(&M, &[Area], &[Sight]) -> Result<<M as Batch>::Extr
 pub(super) enum Call {
     Write(Box<Ask>),
     Embed(Vec<u32>, Sender<Result<Vec<f32>>>),
+    #[cfg_attr(not(unix), allow(dead_code))] // They come over Unix sockets.
     Session(Order),
 }
 /// One reply to write.
@@ -348,12 +349,12 @@ fn advance(s: &mut Sampling) {
     s.seed = s.seed.wrapping_add(0x9e3779b9);
 }
 
-pub struct Choice {
+pub struct Choice<C: Gpu> {
     sampling: Sampling,
-    filters: Option<Processor>,
+    filters: Option<C::Processor>,
 }
-impl<M: Decoder<Cuda>> Batch for Text<Cuda, M> {
-    type Choice = Choice;
+impl<C: Gpu, M: Decoder<C>> Batch for Text<C, M> {
+    type Choice = Choice<C>;
     type Extra = Vec<Picture>;
     fn pass(on: &mut [Turn<Self>]) -> Result<Vec<Vec<u32>>> {
         let Some(model) = on.first().map(|t| t.model.shared_model()) else {
@@ -368,7 +369,7 @@ impl<M: Decoder<Cuda>> Batch for Text<Cuda, M> {
                 if t.ids.len() == 1 {
                     // Keep copies on the GPU routing path, including the input row.
                     let most = if alone && model.experts().is_some() {
-                        (t.most - 1).min(relay::ROWS - 1)
+                        (t.most - 1).min(ROWS - 1)
                     } else { t.most - 1 };
                     draft = t.model.copied(last, most, texts);
                     if draft.is_empty() && alone {
@@ -446,7 +447,7 @@ impl<M: Decoder<Cuda>> Batch for Text<Cuda, M> {
         self.show(prompt.len(), images)
     }
     fn rows(&self) -> usize {
-        relay::ROWS
+        ROWS
     }
     fn first_rows(&self) -> usize {
         // read_together can select the final row of a full prompt chunk.
@@ -485,102 +486,21 @@ impl<M: Decoder<Cuda>> Batch for Text<Cuda, M> {
 }
 /// Tokens of prompts in one pass while replies wait for it: a longer pass is faster, but they stand still for longer.
 const BESIDE: usize = 1024;
-impl<M: Decoder<Cuda>> Host for Text<Cuda, M> {
-    fn choice(&self, sampling: Sampling, filters: &Filters) -> Result<Choice> {
+impl<C: Gpu, M: Decoder<C>> Host for Text<C, M> {
+    fn choice(&self, sampling: Sampling, filters: &Filters) -> Result<Choice<C>> {
         Ok(Choice { sampling, filters: self.model().compute().processor(self.model().vocab(), filters)? })
     }
     fn session(&mut self) -> Option<&mut dyn Session> {
         Some(self)
     }
+    fn embedding(&self, ids: &[u32]) -> Result<Vec<f32>> {
+        Text::embedding(self, ids)
+    }
     fn memory(&self) -> Result<[u64; 2]> {
-        let e = self.model().compute().engine();
-        Ok([e.total_bytes()?, e.available_bytes()?])
+        self.model().compute().space()
     }
     fn spent(&self) -> Result<Option<Vec<Vec<Spent>>>> {
         let o = self.model().compute();
-        if o.engine().is_timed() { o.team().timelines(true).map(Some) } else { Ok(None) }
-    }
-}
-
-/// A model with a cache of its own, which serves one reply at a time and keeps nothing for the next.
-pub struct Alone<M: CausalModel> {
-    model: Rc<M>,
-    context: usize,
-    text: Vec<u32>,
-    state: Option<M::Sequence>,
-    embed: fn(&M, &[u32]) -> Result<Vec<f32>>,
-}
-impl<M: CausalModel> Alone<M> {
-    pub fn new(model: Rc<M>, context: usize, embed: fn(&M, &[u32]) -> Result<Vec<f32>>) -> Self {
-        Self { model, context, text: vec![], state: None, embed }
-    }
-}
-impl<M: CausalModel> Model for Alone<M> {
-    fn toks(&self) -> &[u32] {
-        &self.text
-    }
-    fn ctx(&self) -> usize {
-        self.context
-    }
-    fn reset(&mut self) {
-        (self.text, self.state) = (vec![], None);
-    }
-    fn rewind(&mut self, n: usize) -> Result<()> {
-        if n == self.text.len() { Ok(()) } else { Err(io::Error::other("this model cannot go back")) }
-    }
-    fn reusable(&self, _: &[u32]) -> usize {
-        0
-    }
-    fn chunk(&self) -> usize {
-        64
-    }
-    fn read(&mut self, _: &[u32]) -> Result<Vec<f32>> {
-        Err(io::Error::other("this model chooses its tokens itself"))
-    }
-    fn step(&mut self, id: u32) -> Result<Vec<f32>> {
-        self.read(&[id])
-    }
-}
-impl<M: CausalModel> Batch for Alone<M> {
-    /// The filters, until the sequence has them.
-    type Choice = (Sampling, Option<Filters>);
-    type Extra = ();
-    fn pass(on: &mut [Turn<Self>]) -> Result<Vec<Vec<u32>>> {
-        let one = |t: &mut Turn<Self>| {
-            let state = t.model.state.as_mut().ok_or_else(|| io::Error::other("no sequence"))?;
-            t.model.text.extend(t.ids);
-            let Some((sampling, filters)) = &mut t.choice else {
-                t.model.model.prefill(state, t.ids, &mut || {})?;
-                return Ok(vec![]);
-            };
-            let (&last, before) = t.ids.split_last().ok_or_else(|| io::Error::other("nothing to read"))?;
-            if let Some(f) = filters.take() {
-                t.model.model.configure(state, &f)?;
-            }
-            t.model.model.prefill(state, before, &mut || {})?;
-            let id = t.model.model.step(state, last, Some(*sampling))?;
-            advance(sampling);
-            Ok(id.into_iter().collect())
-        };
-        on.iter_mut().map(one).collect()
-    }
-    fn ends(&self, token: u32) -> bool {
-        self.model.is_stop(token)
-    }
-    fn begin(&mut self, most: usize) -> Result<()> {
-        self.state = Some(self.model.sequence(most as u32)?);
-        Ok(())
-    }
-}
-impl<M: CausalModel> Host for Alone<M> {
-    fn choice(&self, sampling: Sampling, filters: &Filters) -> Result<Self::Choice> {
-        Ok((sampling, Some(filters.clone())))
-    }
-    /// Its cache has room for the whole reply from the start.
-    fn unasked(&self) -> usize {
-        1024
-    }
-    fn embedding(&self, ids: &[u32]) -> Result<Vec<f32>> {
-        (self.embed)(&self.model, ids)
+        if o.is_timed() { o.timelines(true).map(Some) } else { Ok(None) }
     }
 }

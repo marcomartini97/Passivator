@@ -1,11 +1,11 @@
 use super::*;
-use crate::{engine::sched::{Batch, Turn}, gpu::Filters, qwen3::Qwen3, tokenizer};
+use crate::{cpu::kv::Format, engine::{sched::{Batch, Turn}, text}, gpu::Filters, models::qwen4::{Options, Qwen4}, tokenizer};
 use std::{cell::RefCell, rc::Rc, thread};
 use wire::Frame;
 
 /// A front without a model behind it, and what it asks for.
 pub(super) fn front(name: &str) -> (Front, mpsc::Receiver<Call>) {
-    let (_, meta) = crate::gguf::read_with_metadata(io::Cursor::new(fixture::bytes())).unwrap();
+    let (_, meta) = crate::gguf::read_with_metadata(io::Cursor::new(fixture::bytes(tokenizer::alphabet()))).unwrap();
     let (calls, inbox) = mpsc::channel();
     let tokenizer = Arc::new(Tokenizer::new(&meta).unwrap());
     (Front { tokenizer, chat: Chat::default(), cutter: None, context: 512, unasked: usize::MAX, name: name.into(), metrics: Default::default(), calls }, inbox)
@@ -130,15 +130,26 @@ fn clients_are_served_together() {
 }
 
 #[test]
-#[ignore = "requires NVIDIA GPU"]
-fn requests() {
+fn requests_on_the_cpu() {
+    requests(|| crate::cpu::compute::Cpu);
+}
+#[cfg(any(backend = "cuda", backend = "vulkan"))]
+#[test]
+#[ignore = "requires GPU"]
+fn requests_on_the_gpu() {
+    requests(|| crate::gpu::DefaultCompute::new(&crate::gpu::Engine::new(0).unwrap(), usize::MAX));
+}
+fn requests<C: crate::engine::gpu::Gpu>(compute: impl FnOnce() -> C + Send + 'static) {
     let (front, inbox) = front("test");
     let stats = front.metrics.clone();
     let metrics = stats.clone();
     let model = thread::spawn(move || {
-        let engine = crate::gpu::Engine::new(0).unwrap();
-        let model = Rc::new(Qwen3::load(&engine, io::Cursor::new(fixture::bytes())).unwrap());
-        host::run(vec![Alone::new(model, 512, Qwen3::embedding)], inbox, &metrics, None, Default::default());
+        let path = std::env::temp_dir().join(format!("passivator-api-check-{}-{}.gguf", C::NAME, std::process::id()));
+        std::fs::write(&path, fixture::bytes(tokenizer::alphabet())).unwrap();
+        let model = Rc::new(Qwen4::open(&path, compute(), Options { ram: 1 << 20, formats: (Format::F16, Format::F16), smaller: true, head: None }).unwrap());
+        let _ = std::fs::remove_file(&path);
+        let t = text::Text::new(model, text::Options { context: 512, chunk: 64, drafts: 0, copies: 0 }).unwrap();
+        host::run(vec![t], inbox, &metrics, None, Default::default());
     });
     let call = |path: &str, s: &str| ask(&front, path, s).unwrap();
     let body = call(
@@ -620,7 +631,7 @@ mod sessions {
     fn other_programs_drive_a_text() {
         let (front, inbox) = front("test");
         let mut models: Vec<Next> = (0..3).map(|_| Next::default()).collect();
-        let about = About { socket: Some("unused".into()), kv: "f16".into(), architecture: "next".into(), profile: None };
+        let about = About { socket: Some("unused".into()), kv: "f16".into(), architecture: "next".into(), ..Default::default() };
         let card = Arc::new(super::super::card(&mut models, &front.tokenizer, "test".into(), 100, "127.0.0.1:80".parse().unwrap(), about).unwrap());
         assert!(super::super::card(&mut models[..1], &front.tokenizer, "test".into(), 100, card.addr, card.about.clone()).is_err());
         let metrics = front.metrics.clone();

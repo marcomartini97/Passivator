@@ -472,11 +472,27 @@ impl<C: Compute, M: Decoder<C>> Text<C, M> {
         }
         Ok(())
     }
+    /// What the model makes of another text: the normed hidden row after its last token. This text does not change.
+    pub fn embedding(&self, ids: &[u32]) -> Result<Vec<f32>> {
+        let model = &self.model;
+        let tokens = u32::try_from(ids.len()).map_err(io::Error::other)?;
+        model.room(model.sequence_bytes(tokens))?;
+        let mut seq = model.sequence(tokens)?;
+        let (mut left, mut last) = (ids, None);
+        while !left.is_empty() {
+            let (part, rest) = left.split_at(self.chunk().min(left.len()));
+            left = rest;
+            last = Some((model.read(&mut [(&mut seq, part)])?, part.len()));
+        }
+        let (hidden, n) = last.ok_or_else(|| io::Error::other("nothing to read"))?;
+        let all = model.compute().host(&model.features(&hidden)?)?;
+        Ok(all[all.len() / n * (n - 1)..].to_vec())
+    }
     fn scores(&self, hidden: &C::Row, row: usize) -> Result<Vec<f32>> {
         let o = self.model.compute();
         o.within("output", || o.host(&self.model.logits(hidden, row)?))
     }
-    fn clear(&mut self) -> Result<()> {
+    pub(super) fn clear(&mut self) -> Result<()> {
         // The old state goes first, so that there is room for the new one.
         self.marks.clear();
         self.solid = 0;

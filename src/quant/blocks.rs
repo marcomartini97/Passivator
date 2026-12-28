@@ -2,7 +2,9 @@
 //!
 //! A type has a number. Those below 128 and 143 are the ones of GGML, whatever file the tensor comes from. The files only say
 //! where the bytes are.
-use super::{grids, half, iq, mxfp8::e4m3, ternary, trellis};
+#[cfg(test)]
+use super::grids;
+use super::{half, iq, mxfp8::e4m3, ternary, trellis};
 use crate::cpu::{low_bits::Encoding, quant as cpu};
 use std::io::{Error, ErrorKind, Result};
 
@@ -79,11 +81,12 @@ pub fn divides(kind: u32) -> bool {
     layout(kind).is_some()
 }
 
+#[cfg(test)]
 fn float(b: &[u8], i: usize) -> f32 {
     f32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]])
 }
 /// A scale of NVFP4, whose codes have twice their value here. As in GGML, one that is no number counts as zero.
-fn small_scale(code: u8) -> f32 {
+pub(crate) fn small_scale(code: u8) -> f32 {
     if code & 127 == 127 { 0. } else { e4m3(code & 127) * 0.5 }
 }
 /// The two codes of a byte, the low half first.
@@ -91,7 +94,8 @@ fn halves(b: u8) -> [usize; 2] {
     [usize::from(b & 15), usize::from(b >> 4)]
 }
 
-/// One block of the types that have no faster decoder.
+/// One block of some types, a weight at a time: what the decoders are tested against.
+#[cfg(test)]
 pub(crate) fn decode(kind: u32, b: &[u8], out: &mut [f32]) {
     match kind {
         2 | 3 | 6 | 7 | 20 => {

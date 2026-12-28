@@ -3,7 +3,7 @@
 #![feature(f16)]
 #![allow(unsafe_op_in_unsafe_fn, clippy::too_many_arguments)]
 use common::*;
-use cuda_device::{dotprod::dp4a_s32, float::rsqrt_approx_f32, shared::SharedArray, thread, warp};
+use crate::common::device::{dotprod::dp4a_s32, float::rsqrt_approx_f32, shared::SharedArray, local_id, group_id, barrier, subgroup};
 use packed::*;
 mod common;
 #[path = "../../src/quant/grids.rs"]
@@ -26,7 +26,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_write_norm(
     x: *mut f32, strengths: *const f32, update: *const f32, gain: *const f32, out: *mut f32, rounded: *mut u8,
     width: u32, rows: u32, streams: u32, only_sigmoid: u32, share: f32, scale: f32, eps: f32,
 ) {
-    let (block, lane, n) = (thread::blockIdx_x() as usize, thread::threadIdx_x() as usize, width as usize);
+    let (block, lane, n) = (group_id() as usize, local_id() as usize, width as usize);
     let (row, s) = (block / streams as usize, block % streams as usize);
     let (x, gain, update) = (x.add((s * rows as usize + row) * n), gain.add(s * n), update.add(row * n));
     let sums = (*(&raw mut SUMS)).as_mut_ptr();
@@ -55,7 +55,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_write_norm(
     }
     // All lanes of a warp write the same.
     *sums.add(lane / 32) = sum(squares);
-    thread::sync_threads();
+    barrier();
     let mut total = 0.;
     unrolled!(w < 8, { total += *sums.add(w); });
     let r = rsqrt_approx_f32(total / width as f32 + eps);
@@ -81,7 +81,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_gated_read(
     x: *const f32, low: *const f32, up: *const u8, out: *mut f32, rounded: *mut u8,
     kind: u32, stride: u32, width: u32, rows: u32, streams: u32, only_sigmoid: u32, share: f32, scale: f32,
 ) {
-    let (block, id, n, stride) = (thread::blockIdx_x() as usize, thread::threadIdx_x() as usize, width as usize, stride as usize);
+    let (block, id, n, stride) = (group_id() as usize, local_id() as usize, width as usize, stride as usize);
     let (lane, first, row) = (id % 32, block % (n / 32) * 32, block / (n / 32));
     let band = (*(&raw mut BAND)).as_mut_ptr();
     // As `round` does it, with a scale for four lanes.
@@ -97,7 +97,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_gated_read(
         most = if a > most { a } else { most };
     });
     unrolled!(h < 2, {
-        let other = warp::shuffle_f32_sync(u32::MAX, most, lane as u32 ^ (1 << h));
+        let other = subgroup::shuffle(most, lane as u32 ^ (1 << h));
         most = if other > most { other } else { most };
     });
     let (to, unit) = (if most > 0. { 127. / most } else { 0. }, most * (1. / 127.));
@@ -135,7 +135,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_gated_read(
     let mean = 1. / streams as f32;
     // All lanes of a warp write the same.
     unrolled!(d < 4, { *band.add(4 * (id / 32) + d) = total[d] * mean; });
-    thread::sync_threads();
+    barrier();
     if id < 32 {
         let (y, at) = (*band.add(lane), row * n + first + lane);
         *out.add(at) = y;
@@ -156,7 +156,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_mixed_read(
     gain: *const f32, out: *mut f32, factors: *mut f32, rounded: *mut u8, width: u32, rows: u32, kinds: u32, eps: f32, floor: f32,
     magnitude: f32,
 ) {
-    let (row, id, n) = (thread::blockIdx_x() as usize, thread::threadIdx_x() as usize, width as usize);
+    let (row, id, n) = (group_id() as usize, local_id() as usize, width as usize);
     let (rows, kinds, steps) = (rows as usize, kinds as usize, n / 256);
     let writes = !update.is_null() && !strengths.is_null();
     let totals = (*(&raw mut TOTALS)).as_mut_ptr();
@@ -194,7 +194,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_mixed_read(
         *totals.add(8 * f + id / 32) = sum(dot);
         f += 1;
     }
-    thread::sync_threads();
+    barrier();
     let mut all = 0.;
     unrolled!(w < 8, { all += *totals.add(8 * 16 + w); });
     let shrink = rsqrt_approx_f32(all / (4 * width) as f32 + eps);
@@ -214,9 +214,9 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_mixed_read(
     squares = 0.;
     unrolled!(j < 16, { squares += y[j] * y[j]; });
     let squares = sum(squares);
-    thread::sync_threads();
+    barrier();
     *totals.add(8 * 17 + id / 32) = squares;
-    thread::sync_threads();
+    barrier();
     let mut all = 0.;
     unrolled!(w < 8, { all += *totals.add(8 * 17 + w); });
     let shrink = rsqrt_approx_f32(all / width as f32 + eps);

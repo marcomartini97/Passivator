@@ -934,6 +934,10 @@ pub trait Decoder<C: Compute> {
     fn encode_image(&self, _: &crate::vision::encoder::Patches) -> Result<Vec<f32>> { Err(bad("no embedded image encoder")) }
     /// The normed hidden rows of all sequences, in order.
     fn pass(&self, on: &mut Batch<C>, spans: &[Span], embedded: &[f32], experts: Option<&mut Experts>) -> Result<C::Row>;
+    /// The rows that the output matrix gets for these hidden rows, all normed.
+    fn features(&self, hidden: &C::Row) -> Result<C::Row> {
+        Ok(hidden.clone())
+    }
     /// Scores of the vocabulary for `n` hidden rows from `row` on.
     fn scores(&self, hidden: &C::Row, row: usize, n: usize) -> Result<C::Row>;
     /// Scores of the vocabulary for hidden row `row`.

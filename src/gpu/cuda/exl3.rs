@@ -216,7 +216,7 @@ impl Engine {
 }
 
 /// A dense projection. Its tables are kept, by number of input rows.
-pub(crate) struct Dense {
+pub struct Dense {
     piece: Piece,
     tables: RefCell<HashMap<u32, Rc<Table>>>,
 }

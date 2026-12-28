@@ -490,6 +490,12 @@ mod tests {
     fn cpu_matches_the_equations() {
         matches_the_equations(Cpu);
     }
+    #[cfg(backend = "vulkan")]
+    #[test]
+    #[ignore = "requires Vulkan"]
+    fn vulkan_matches_the_equations() {
+        matches_the_equations(crate::gpu::vulkan::compute::Vulkan::new(&crate::gpu::vulkan::Engine::new(0).unwrap(), 0));
+    }
     #[cfg(backend = "cuda")]
     #[test]
     #[ignore = "requires NVIDIA GPU"]

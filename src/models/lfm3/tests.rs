@@ -272,6 +272,14 @@ fn others_can_drive_it<C: Compute>(c: C, _: f64) {
     let text = || Text::new(m.clone(), Options { context: 300, chunk: 32, drafts: 0, copies: 4 }).unwrap();
     crate::engine::testing::drive(text(), text(), &ids(60, 6));
 }
+fn texts_have_embeddings<C: Compute>(c: C, limit: f64) {
+    let f = folder();
+    let text = Text::new(open(&f, c, "f16"), Options { context: 300, chunk: 32, drafts: 0, copies: 0 }).unwrap();
+    crate::engine::testing::embeds(text, &ids(75, 6), 10.0 * limit as f32, |m, x| {
+        let o = &m.compute;
+        o.host(&o.mul(&m.head, &o.row(x).unwrap()).unwrap()).unwrap()
+    });
+}
 fn a_small_model_helps<C: Compute + 'static>(c: C, _: f64) {
     let f = folder();
     let m = open(&f, c, "f16");
@@ -285,6 +293,10 @@ fn texts_share_memory<C: Compute>(c: C, limit: f64) {
     let ids = ids(70, 6);
     let want = f.scores(&ids);
     let mut texts = Text::group(m, options, 2, 0).unwrap();
+    use crate::engine::session::Session;
+    let sample = self::ids(270, 7);
+    assert!(texts[0].room(sample.len()).unwrap());
+    assert!(texts[0].calibrate(&sample).unwrap() >= 1);
     for t in &mut texts {
         close(&t.read(&ids).unwrap(), &want[69], limit, "a text of a group");
     }
@@ -340,6 +352,13 @@ fn too_little_memory_splits_a_pass<C: Compute>(o: C, limit: f64) {
     assert_eq!(tight.read(&mut [(&mut s, &long)]).err().unwrap().kind(), std::io::ErrorKind::OutOfMemory);
 }
 
+/// A model on the GPUs of a list, with small matrices split too.
+#[cfg(backend = "vulkan")]
+fn pair<C: crate::engine::gpu::Gpu>(gpus: &str, small: impl Fn(C::Team) -> C::Team) -> C {
+    let specs: Vec<_> = gpus.split(',').map(|s| s.parse().unwrap()).collect();
+    C::on(small(C::open_specs(&specs, &Default::default()).unwrap()), 0)
+}
+
 macro_rules! check { ($($name:ident)*) => { mod cpu { $(#[test] fn $name() { super::$name(super::Cpu, 1e-4) })* } #[cfg(backend = "cuda")] mod gpu {
     fn cuda() -> crate::gpu::compute::Cuda { crate::gpu::compute::Cuda::new(&crate::gpu::Engine::new(0).unwrap(), 0) }
     $(#[test] #[ignore = "requires NVIDIA GPU"] fn $name() { super::$name(cuda(), 1e-2) })*
@@ -353,6 +372,25 @@ macro_rules! check { ($($name:ident)*) => { mod cpu { $(#[test] fn $name() { sup
         }
         $(#[test] #[ignore = "requires NVIDIA GPU"] fn $name() { super::super::$name(two(), 1e-2) })*
     }
+} #[cfg(backend = "vulkan")] mod vulkan {
+    fn card() -> crate::gpu::vulkan::compute::Vulkan { crate::gpu::vulkan::compute::Vulkan::new(&crate::gpu::vulkan::Engine::new(0).unwrap(), 0) }
+    $(#[test] #[ignore = "requires Vulkan"] fn $name() { super::$name(card(), 1e-2) })*
+    /// One GPU as two, both with Vulkan.
+    mod split {
+        fn two() -> crate::gpu::vulkan::compute::Vulkan { super::super::pair("vulkan:0,vulkan:0", |t: crate::gpu::vulkan::Team| t.least(1)) }
+        $(#[test] #[ignore = "requires Vulkan"] fn $name() { super::super::$name(two(), 1e-2) })*
+    }
+}
+/// One GPU as two, where each backend has a part of the matrices.
+#[cfg(all(backend = "cuda", backend = "vulkan"))] mod mixed {
+    mod vulkan_beside_cuda {
+        fn two() -> crate::gpu::compute::Cuda { super::super::pair("cuda:0,vulkan:0", |t: crate::gpu::cuda::Team| t.least(1)) }
+        $(#[test] #[ignore = "requires NVIDIA GPU and Vulkan"] fn $name() { super::super::$name(two(), 1e-2) })*
+    }
+    mod cuda_beside_vulkan {
+        fn two() -> crate::gpu::vulkan::compute::Vulkan { super::super::pair("vulkan:0,cuda:0", |t: crate::gpu::vulkan::Team| t.least(1)) }
+        $(#[test] #[ignore = "requires NVIDIA GPU and Vulkan"] fn $name() { super::super::$name(two(), 1e-2) })*
+    }
 } }; }
 check! {
     any_parts_match_the_equations
@@ -362,6 +400,7 @@ check! {
     texts_share_memory
     a_saved_text_goes_on
     others_can_drive_it
+    texts_have_embeddings
     a_small_model_helps
     too_little_memory_splits_a_pass
 }

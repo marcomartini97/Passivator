@@ -62,6 +62,7 @@ impl LatentShape {
         row * slide::held(self.window, tokens) as usize + self.index.map_or(0, |i| 4 * i.width as usize * tokens.div_ceil(i.ratio) as usize)
     }
     /// The rows from `start` on up to `end`, in runs that read either everything or by the index.
+    #[cfg(backend = "cuda")]
     pub(crate) fn runs(&self, start: u32, end: u32) -> impl Iterator<Item = (u32, u32, bool)> {
         let turn = self.index.map_or(u32::MAX, |i| i.first()).clamp(start, end);
         [(start, turn, false), (turn, end, true)].into_iter().filter(|r| r.0 < r.1)

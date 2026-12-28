@@ -1,5 +1,4 @@
 //! The model-independent decoding loop, driven by a counting model. Needs no GPU.
-#![cfg(backend = "cuda")]
 use passivator::generation::{CausalModel, generate};
 use passivator::gpu::Sampling;
 use std::{cell::RefCell, io};

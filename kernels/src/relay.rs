@@ -7,7 +7,7 @@
 #![feature(f16)]
 #![allow(unsafe_op_in_unsafe_fn, clippy::too_many_arguments)]
 use common::*;
-use cuda_device::{fence, shared::SharedArray, thread};
+use crate::common::device::{fence, shared::SharedArray, local_id, group_id, barrier};
 mod common;
 
 const PICKS: usize = 16;
@@ -32,7 +32,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_choose(
     letters: *mut u32, experts: u32, used: u32, width: u32, softmax: u32, scale: f32, number: u32, spacing: u32,
     back: *const [u64; 4], back_parts: *mut [u64; 4],
 ) {
-    let (row, lane) = (thread::blockIdx_x() as usize, thread::threadIdx_x() as usize);
+    let (row, lane) = (group_id() as usize, local_id() as usize);
     let (experts, used, width) = (experts as usize, used as usize, width as usize);
     let (keys, best, missing) = ((*(&raw mut KEYS)).as_mut_ptr(), (*(&raw mut BEST)).as_mut_ptr(), (*(&raw mut MISSING)).as_mut_ptr());
     let good = (*(&raw mut GOOD)).as_mut_ptr();
@@ -63,7 +63,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_choose(
         *keys.add(e) = if bias.is_null() { x } else { sigmoid(x) + *bias.add(e) };
         e += 256;
     }
-    thread::sync_threads();
+    barrier();
     // The best of each 32 experts, then the best of those.
     let mut e = lane;
     while e < experts {
@@ -77,7 +77,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_choose(
         }
         e += 256;
     }
-    thread::sync_threads();
+    barrier();
     let (all, mut c) = (groups * used, lane);
     while c < all {
         let ([mine, e], mut rank, mut from) = (*good.add(c), 0, 0);
@@ -94,7 +94,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_choose(
         }
         c += 256;
     }
-    thread::sync_threads();
+    barrier();
     // Without a bias the keys are the scores, and close by.
     let score = |e: usize| if bias.is_null() { *keys.add(e) } else { *scores.add(e) };
     // One step without a barrier within: with two, the compiler would give the other lanes a barrier of their own, and all
@@ -133,7 +133,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_choose(
             }
         }
     }
-    thread::sync_threads();
+    barrier();
     if *missing == 0 {
         // Nobody has to answer.
         if lane == 0 && !table.is_null() {
@@ -147,7 +147,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_choose(
         i += 256;
     }
     fence::threadfence_system();
-    thread::sync_threads();
+    barrier();
     if lane == 0 {
         letter.write_volatile(number);
     }
@@ -157,8 +157,8 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_choose(
 #[unsafe(no_mangle)]
 pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_collect(x: *const f32, pairs: *const u32, letters: *const u32, out: *mut f32, width: u32, used: u32, spacing: u32) {
     let bands = width.div_ceil(32) as usize;
-    let (block, width, used) = (thread::blockIdx_x() as usize, width as usize, used as usize);
-    let (row, i) = (block / bands, block % bands * 32 + thread::threadIdx_x() as usize);
+    let (block, width, used) = (group_id() as usize, width as usize, used as usize);
+    let (row, i) = (block / bands, block % bands * 32 + local_id() as usize);
     if i >= width {
         return;
     }

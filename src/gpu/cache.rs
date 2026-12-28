@@ -1,18 +1,24 @@
-use super::*;
+use super::{
+    DefaultDevice,
+    device::{Buffer, Device},
+    layers::Linear,
+    standard::{Engine, FeedForward, Layer, Map, RmsNorm, Vector},
+};
+use std::io;
 
 /// One layer of one sequence. Storage is [token, kv_head, channel].
-pub struct KvCache {
-    engine: Engine,
-    keys: Buffer,
-    values: Buffer,
+pub struct KvCache<D: Device = DefaultDevice> {
+    engine: Engine<D>,
+    keys: D::Buffer,
+    values: D::Buffer,
     width: usize,
     heads: u32,
     tokens: u32,
     capacity: u32,
     stride: usize,
 }
-impl Engine {
-    pub fn kv_cache(&self, heads: u32, width: usize, capacity: u32) -> io::Result<KvCache> {
+impl<D: Device> Engine<D> {
+    pub fn kv_cache(&self, heads: u32, width: usize, capacity: u32) -> io::Result<KvCache<D>> {
         if heads == 0 || !(1..=256).contains(&width) || capacity == 0 {
             return Err(io::Error::other("invalid KV cache dimensions"));
         }
@@ -33,28 +39,9 @@ impl Engine {
             stride,
         })
     }
-    // kv_heads == 0 denotes the head-major host compatibility layout.
-    pub(super) fn attend(
-        &self,
-        query: &Vector,
-        keys: &Buffer,
-        values: &Buffer,
-        width: usize,
-        tokens: u32,
-        kv_heads: u32,
-    ) -> io::Result<Vector> {
-        let heads = rows(query.elements(), width)?;
-        self.check(&query.0)?;
-        self.check(keys)?;
-        self.check(values)?;
-        let output = self.output(query.elements())?;
-        let (q, out) = (&*query.0, &*output.0);
-        self.0.run(Op::Attention { q, k: keys, v: values, out, heads, width: width as u32, tokens, kv_heads })?;
-        Ok(output)
-    }
 }
-impl KvCache {
-    pub(crate) fn rewind(&mut self, position: u32) {
+impl<D: Device> KvCache<D> {
+    pub fn rewind(&mut self, position: u32) {
         self.tokens = self.tokens.min(position);
     }
     pub fn tokens(&self) -> u32 {
@@ -67,7 +54,7 @@ impl KvCache {
         self.tokens = 0;
     }
     /// Append a projected key and value without copying them through host memory.
-    pub fn append(&mut self, key: &Vector, value: &Vector) -> io::Result<()> {
+    pub fn append(&mut self, key: &Vector<D>, value: &Vector<D>) -> io::Result<()> {
         self.engine.check(&key.0)?;
         self.engine.check(&value.0)?;
         if self.tokens == self.capacity {
@@ -83,7 +70,7 @@ impl KvCache {
         Ok(())
     }
     /// Contiguous groups of query heads may share a KV head.
-    pub fn attend(&self, query: &Vector) -> io::Result<Vector> {
+    pub fn attend(&self, query: &Vector<D>) -> io::Result<Vector<D>> {
         self.engine.attend(
             query,
             &self.keys,
@@ -98,12 +85,12 @@ impl KvCache {
 /// Shared projections for causal multi-head, grouped-query or multi-query decode.
 /// Each sequence supplies its own cache. Optional adjacent-pair RoPE frequencies
 /// are multiplied by the current token position on the GPU.
-pub struct SelfAttention {
-    pub query: Linear,
-    pub key: Linear,
-    pub value: Linear,
-    pub output: Linear,
-    pub frequencies: Option<Vector>,
+pub struct SelfAttention<D: Device = DefaultDevice> {
+    pub query: Linear<D>,
+    pub key: Linear<D>,
+    pub value: Linear<D>,
+    pub output: Linear<D>,
+    pub frequencies: Option<Vector<D>>,
 }
 /// Independent query/key normalization and rotary layout choices.
 #[derive(Clone, Copy, Default)]
@@ -112,26 +99,36 @@ pub enum RotaryLayout {
     Adjacent,
     SplitHalf,
 }
-#[derive(Clone, Copy, Default)]
-pub struct AttentionOptions<'a> {
-    pub norm: Option<&'a QueryKeyNorm>,
+pub struct AttentionOptions<'a, D: Device = DefaultDevice> {
+    pub norm: Option<&'a QueryKeyNorm<D>>,
     pub rotary: RotaryLayout,
 }
-
-pub struct QueryKeyNorm {
-    pub query: RmsNorm,
-    pub key: RmsNorm,
+impl<D: Device> Clone for AttentionOptions<'_, D> {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
-impl SelfAttention {
-    pub fn step(&self, cache: &mut KvCache, x: &Vector) -> io::Result<Vector> {
+impl<D: Device> Copy for AttentionOptions<'_, D> {}
+impl<D: Device> Default for AttentionOptions<'_, D> {
+    fn default() -> Self {
+        Self { norm: None, rotary: RotaryLayout::default() }
+    }
+}
+
+pub struct QueryKeyNorm<D: Device = DefaultDevice> {
+    pub query: RmsNorm<D>,
+    pub key: RmsNorm<D>,
+}
+impl<D: Device> SelfAttention<D> {
+    pub fn step(&self, cache: &mut KvCache<D>, x: &Vector<D>) -> io::Result<Vector<D>> {
         self.step_with(cache, x, AttentionOptions::default())
     }
     fn step_with(
         &self,
-        cache: &mut KvCache,
-        x: &Vector,
-        options: AttentionOptions<'_>,
-    ) -> io::Result<Vector> {
+        cache: &mut KvCache<D>,
+        x: &Vector<D>,
+        options: AttentionOptions<'_, D>,
+    ) -> io::Result<Vector<D>> {
         let e = &cache.engine.clone();
         let width = cache.width;
         let q_width = self.query.output_width();
@@ -156,13 +153,12 @@ impl SelfAttention {
             k = n.key.forward(e, &k)?;
         }
         if let Some(freq) = &self.frequencies {
-            let layout = match options.rotary {
-                RotaryLayout::Adjacent => 1,
-                RotaryLayout::SplitHalf => 4,
+            let op = Map::Rope {
+                split: matches!(options.rotary, RotaryLayout::SplitHalf),
+                position: cache.tokens as f32,
             };
-            let pos = cache.tokens as f32;
-            q = e.transform(&q, freq, width, layout, pos)?;
-            k = e.transform(&k, freq, width, layout, pos)?;
+            q = e.transform(&q, freq, width, op)?;
+            k = e.transform(&k, freq, width, op)?;
         }
         cache.append(&k, &v)?;
         let result = cache.attend(&q).and_then(|a| self.output.forward(e, &a));
@@ -175,22 +171,22 @@ impl SelfAttention {
 
 /// Pre-normalized decoder block. The feed-forward implementation can be
 /// replaced without changing attention, residuals or per-sequence state.
-pub struct DecoderBlock<F = FeedForward> {
-    pub before_attention: RmsNorm,
-    pub attention: SelfAttention,
-    pub before_ffn: RmsNorm,
+pub struct DecoderBlock<F = FeedForward<DefaultDevice>, D: Device = DefaultDevice> {
+    pub before_attention: RmsNorm<D>,
+    pub attention: SelfAttention<D>,
+    pub before_ffn: RmsNorm<D>,
     pub ffn: F,
 }
-impl<F: Layer> DecoderBlock<F> {
-    pub fn step(&self, cache: &mut KvCache, x: &Vector) -> io::Result<Vector> {
+impl<D: Device, F: Layer<D>> DecoderBlock<F, D> {
+    pub fn step(&self, cache: &mut KvCache<D>, x: &Vector<D>) -> io::Result<Vector<D>> {
         self.step_with(cache, x, AttentionOptions::default())
     }
     pub fn step_with(
         &self,
-        cache: &mut KvCache,
-        x: &Vector,
-        options: AttentionOptions<'_>,
-    ) -> io::Result<Vector> {
+        cache: &mut KvCache<D>,
+        x: &Vector<D>,
+        options: AttentionOptions<'_, D>,
+    ) -> io::Result<Vector<D>> {
         let e = cache.engine.clone();
         if self.before_attention.gain.elements() != x.elements()
             || self.before_ffn.gain.elements() != x.elements()

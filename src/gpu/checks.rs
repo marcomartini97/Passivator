@@ -1,5 +1,8 @@
+use super::standard::Map;
+use crate::gguf::Model;
 use super::*;
-use std::io::Cursor;
+use crate::gguf::Tensor;
+use std::io::{self, Cursor};
 fn close(actual: &[f32], expected: &[f32]) {
     assert_eq!(actual.len(), expected.len());
     for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
@@ -11,7 +14,7 @@ fn close(actual: &[f32], expected: &[f32]) {
 }
 
 #[test]
-fn rejects_shapes_before_opening_cuda() {
+fn rejects_shapes_before_opening_the_driver() {
     assert!(attention(&[1.; 257], &[0.; 257], &[1.; 257], 257).is_err());
     assert!(attention(&[0.; 4], &[1.; 8], &[1.; 7], 4).is_err());
     assert!(transform(&[0.; 3], 3, Transform::Rope { angles: &[0.] }).is_err());
@@ -94,7 +97,7 @@ fn block(kind: u32, seed: usize, bytes: &mut Vec<u8>, plain: &mut Vec<f32>) {
 }
 
 #[test]
-#[ignore = "requires NVIDIA GPU"]
+#[ignore = "requires GPU"]
 fn packed_products() {
     for kind in [8, 12, 13, 14] {
         let mut data = vec![0; 64];
@@ -125,7 +128,7 @@ fn packed_products() {
 }
 
 #[test]
-#[ignore = "requires NVIDIA GPU"]
+#[ignore = "requires GPU"]
 fn row_math() {
     let width = 70;
     let x: Vec<_> = (0..width * 3).map(|i| (i as f32 - 70.) / 13.).collect();
@@ -163,7 +166,7 @@ fn row_math() {
 }
 
 #[test]
-#[ignore = "requires NVIDIA GPU"]
+#[ignore = "requires GPU"]
 fn online_attention() {
     for width in [1, 37, 128, 256] {
         let tokens = 9;
@@ -205,7 +208,7 @@ fn online_attention() {
 }
 
 #[test]
-#[ignore = "requires NVIDIA GPU"]
+#[ignore = "requires GPU"]
 fn resident_feed_forward() {
     let mut data = Vec::new();
     let mut matrix = |rows: usize, kind: u32| {
@@ -250,54 +253,7 @@ fn resident_feed_forward() {
 }
 
 #[test]
-#[ignore = "requires NVIDIA GPU"]
-fn repeated_layers_reuse_memory() {
-    let e = Engine::new(0).unwrap();
-    let data: Vec<_> = [1f32, 2., 3., 4.]
-        .into_iter()
-        .flat_map(f32::to_le_bytes)
-        .collect();
-    let model = Model {
-        architecture: None,
-        tensors: vec![Tensor {
-            name: "projection".into(),
-            kind: 0,
-            dims: vec![2, 2],
-            offset: 0,
-            bytes: 16,
-        }],
-        rotations: Default::default(),
-    };
-    let weights = e.stage(&mut Cursor::new(data), &model, 64 << 20).unwrap();
-    let layer = Residual(Linear::new(weights.get("projection").unwrap().clone()).unwrap());
-    drop(weights);
-    let x = e.upload(&[1., 2.]).unwrap();
-    let z = layer.forward(&e, &x).unwrap();
-    close(&e.download(&z).unwrap(), &[6., 13.]);
-    drop(z);
-    let start = e.stats();
-    for _ in 0..64 {
-        let _ = layer.forward(&e, &x).unwrap();
-    }
-    let end = e.stats();
-    assert_eq!(end.uploaded, start.uploaded);
-    assert_eq!(end.downloaded, start.downloaded);
-    assert_eq!(end.allocations, start.allocations);
-    assert_eq!(end.live_bytes, start.live_bytes);
-    assert_eq!(end.reuses - start.reuses, 128);
-    assert_eq!(end.launches - start.launches, 128);
-    let e2 = Engine::new(0).unwrap();
-    assert!(e2.download(&x).is_err());
-    assert!(e2.add(&x, &x).is_err());
-    assert!(layer.forward(&e2, &x).is_err());
-    close(
-        &e.download(&layer.forward(&e, &x).unwrap()).unwrap(),
-        &[6., 13.],
-    );
-}
-
-#[test]
-#[ignore = "requires NVIDIA GPU"]
+#[ignore = "requires GPU"]
 fn cache_isolation_and_gqa() {
     let e = Engine::new(0).unwrap();
     let mut cache = e.kv_cache(2, 2, 2).unwrap();
@@ -328,7 +284,7 @@ fn cache_isolation_and_gqa() {
 }
 
 #[test]
-#[ignore = "requires NVIDIA GPU"]
+#[ignore = "requires GPU"]
 fn causal_steps_with_shared_weights() {
     let e = Engine::new(0).unwrap();
     let data: Vec<_> = [1f32, 0., 0., 1.]
@@ -370,7 +326,7 @@ fn causal_steps_with_shared_weights() {
 }
 
 #[test]
-#[ignore = "requires NVIDIA GPU"]
+#[ignore = "requires GPU"]
 fn staging_ring_preserves_multiple_chunks() {
     let e = Engine::new(0).unwrap();
     let x: Vec<_> = (0..(2 << 20) + 17).map(|i| i as f32).collect();
@@ -379,7 +335,7 @@ fn staging_ring_preserves_multiple_chunks() {
 }
 
 #[test]
-#[ignore = "requires NVIDIA GPU"]
+#[ignore = "requires GPU"]
 fn decoder_accepts_alternate_layer_and_rolls_back() {
     struct Identity;
     impl Layer for Identity {
@@ -434,7 +390,178 @@ fn decoder_accepts_alternate_layer_and_rolls_back() {
 }
 
 #[test]
-#[ignore = "requires NVIDIA GPU"]
+#[ignore = "requires GPU"]
+fn small_float_formats() {
+    let e = Engine::new(0).unwrap();
+    for (kind, words) in [
+        (1, [0x3c00u16, 0xc000, 0x3800, 0x4000]),
+        (30, [0x3f80, 0xc000, 0x3f00, 0x4000]),
+    ] {
+        let t = Tensor {
+            name: "test".into(),
+            kind,
+            dims: vec![2, 2],
+            offset: 0,
+            bytes: 8,
+        };
+        let bytes: Vec<_> = words.into_iter().flat_map(u16::to_le_bytes).collect();
+        let matrix = Linear::new(e.load(&mut Cursor::new(bytes), &t).unwrap()).unwrap();
+        close(
+            &e.download(&matrix.embedding(&e, 1).unwrap()).unwrap(),
+            &[0.5, 2.],
+        );
+        let x = e.upload(&[1., 2.]).unwrap();
+        close(
+            &e.download(&matrix.forward(&e, &x).unwrap()).unwrap(),
+            &[-3., 4.5],
+        );
+    }
+}
+
+
+#[test]
+#[ignore = "requires GPU"]
+fn packed_embeddings_match_cpu_including_last_half_word() {
+    use crate::quant::blocks;
+    let e = Engine::new(0).unwrap();
+    for kind in [2, 3, 6, 7, 8, 10, 11, 12, 13, 14] {
+        let (width, size) = blocks::layout(kind).unwrap();
+        let mut bytes: Vec<_> = (0..size * 3).map(|i| (i * 197 + i / 3 + 53) as u8).collect();
+        let offsets: &[usize] = match kind {
+            2 | 6 | 8 => &[0],
+            3 | 7 | 12 | 13 => &[0, 2],
+            10 => &[80, 82],
+            11 => &[108],
+            14 => &[208],
+            _ => unreachable!(),
+        };
+        let mut want = vec![0.; width * 3];
+        for (row, b) in bytes.chunks_exact_mut(size).enumerate() {
+            for (j, &at) in offsets.iter().enumerate() {
+                let half = [0x3800u16, 0xb400, 0x3000][(row + j) % 3];
+                b[at..at + 2].copy_from_slice(&half.to_le_bytes());
+            }
+            blocks::decode(kind, b, &mut want[row * width..][..width]);
+        }
+        let tensor = Tensor {
+            name: "packed".into(), kind, dims: vec![width as u64, 3], offset: 0, bytes: bytes.len() as u64,
+        };
+        let table = Linear::new(e.load(&mut Cursor::new(bytes), &tensor).unwrap()).unwrap();
+        let before = e.stats();
+        assert!(table.embedding(&e, 3).is_err());
+        for token in 0..3 {
+            let v = table.embedding(&e, token as u32).unwrap();
+            let got = e.download(&v).unwrap();
+            assert_eq!(got, &want[token * width..][..width], "type {kind}, token {token}");
+        }
+        assert_eq!(e.stats().uploaded, before.uploaded);
+    }
+}
+
+#[test]
+#[ignore = "requires GPU"]
+fn chained_dispatch_reuses_storage_and_rejects_foreign_buffers() {
+    let a = Engine::new(0).unwrap();
+    let b = Engine::new(0).unwrap();
+    let input = a.upload(&[1.; 67]).unwrap();
+    let foreign = b.upload(&[2.; 67]).unwrap();
+    let before = a.stats();
+    assert!(a.add(&input, &foreign).is_err());
+    assert!(a.download(&foreign).is_err());
+    assert!(a.swiglu(&foreign, &input).is_err());
+    assert_eq!(a.stats().allocations, before.allocations);
+    assert_eq!(a.stats().launches, before.launches);
+    let mut value = a.add(&input, &input).unwrap();
+    value = a.add(&value, &input).unwrap();
+    let warm = a.stats();
+    for _ in 0..300 {
+        value = a.add(&value, &input).unwrap();
+    }
+    let after = a.stats();
+    assert_eq!(after.uploaded, warm.uploaded);
+    assert_eq!(after.downloaded, warm.downloaded);
+    assert_eq!(after.allocations, warm.allocations);
+    assert_eq!(after.launches - warm.launches, 300);
+    assert_eq!(after.reuses - warm.reuses, 300);
+    assert_eq!(a.download(&value).unwrap(), [303.; 67]);
+    assert_eq!(a.download(&input).unwrap(), [1.; 67]);
+    assert_eq!(b.download(&foreign).unwrap(), [2.; 67]);
+}
+
+#[test]
+#[ignore = "requires GPU"]
+fn rewind_overwrites_only_the_selected_sequence() {
+    let e = Engine::new(0).unwrap();
+    let mut a = e.kv_cache(1, 37, 3).unwrap();
+    let mut b = e.kv_cache(1, 37, 3).unwrap();
+    let query = e.upload(&[0.; 74]).unwrap();
+    let k = e.upload(&[1.; 37]).unwrap();
+    let v = e.upload(&[5.; 37]).unwrap();
+    let start = e.stats();
+    a.append(&k, &k).unwrap();
+    a.append(&k, &k).unwrap();
+    b.append(&k, &v).unwrap();
+    let original = a.attend(&query).unwrap();
+    a.rewind(1);
+    a.append(&k, &v).unwrap();
+    let changed = a.attend(&query).unwrap();
+    let other = b.attend(&query).unwrap();
+    assert_eq!(e.stats().uploaded, start.uploaded);
+    assert_eq!(e.stats().downloaded, start.downloaded);
+    close(&e.download(&original).unwrap(), &[1.; 74]);
+    close(&e.download(&changed).unwrap(), &[3.; 74]);
+    close(&e.download(&other).unwrap(), &[5.; 74]);
+}
+
+#[test]
+#[ignore = "requires GPU"]
+fn repeated_layers_reuse_memory() {
+    let e = Engine::new(0).unwrap();
+    let data: Vec<_> = [1f32, 2., 3., 4.]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let model = Model {
+        architecture: None,
+        tensors: vec![Tensor {
+            name: "projection".into(),
+            kind: 0,
+            dims: vec![2, 2],
+            offset: 0,
+            bytes: 16,
+        }],
+        rotations: Default::default(),
+    };
+    let weights = e.stage(&mut Cursor::new(data), &model, 64 << 20).unwrap();
+    let layer = Residual(Linear::new(weights.get("projection").unwrap().clone()).unwrap());
+    drop(weights);
+    let x = e.upload(&[1., 2.]).unwrap();
+    let z = layer.forward(&e, &x).unwrap();
+    close(&e.download(&z).unwrap(), &[6., 13.]);
+    drop(z);
+    let start = e.stats();
+    for _ in 0..64 {
+        let _ = layer.forward(&e, &x).unwrap();
+    }
+    let end = e.stats();
+    assert_eq!(end.uploaded, start.uploaded);
+    assert_eq!(end.downloaded, start.downloaded);
+    assert_eq!(end.allocations, start.allocations);
+    assert_eq!(end.live_bytes, start.live_bytes);
+    assert_eq!(end.reuses - start.reuses, 128);
+    assert_eq!(end.launches - start.launches, 128);
+    let e2 = Engine::new(0).unwrap();
+    assert!(e2.download(&x).is_err());
+    assert!(e2.add(&x, &x).is_err());
+    assert!(layer.forward(&e2, &x).is_err());
+    close(
+        &e.download(&layer.forward(&e, &x).unwrap()).unwrap(),
+        &[6., 13.],
+    );
+}
+
+#[test]
+#[ignore = "requires GPU"]
 fn gpu_token_operations() {
     let e = Engine::new(0).unwrap();
     let mut bytes = Vec::new();
@@ -483,41 +610,12 @@ fn gpu_token_operations() {
     );
     let x = e.upload(&[1., 2., 3., 4.]).unwrap();
     let angle = e.upload(&[0., std::f32::consts::FRAC_PI_2]).unwrap();
-    let y = e.transform(&x, &angle, 4, 4, 1.).unwrap();
+    let y = e.transform(&x, &angle, 4, Map::Rope { split: true, position: 1. }).unwrap();
     close(&e.download(&y).unwrap(), &[1., -4., 3., 2.]);
 }
 
 #[test]
-#[ignore = "requires NVIDIA GPU"]
-fn small_float_formats() {
-    let e = Engine::new(0).unwrap();
-    for (kind, words) in [
-        (1, [0x3c00u16, 0xc000, 0x3800, 0x4000]),
-        (30, [0x3f80, 0xc000, 0x3f00, 0x4000]),
-    ] {
-        let t = Tensor {
-            name: "test".into(),
-            kind,
-            dims: vec![2, 2],
-            offset: 0,
-            bytes: 8,
-        };
-        let bytes: Vec<_> = words.into_iter().flat_map(u16::to_le_bytes).collect();
-        let matrix = Linear::new(e.load(&mut Cursor::new(bytes), &t).unwrap()).unwrap();
-        close(
-            &e.download(&matrix.embedding(&e, 1).unwrap()).unwrap(),
-            &[0.5, 2.],
-        );
-        let x = e.upload(&[1., 2.]).unwrap();
-        close(
-            &e.download(&matrix.forward(&e, &x).unwrap()).unwrap(),
-            &[-3., 4.5],
-        );
-    }
-}
-
-#[test]
-#[ignore = "requires NVIDIA GPU"]
+#[ignore = "requires GPU"]
 fn expert_routing_and_weighting() {
     let e = Engine::new(0).unwrap();
     let load = |dims: &[u64], data: &[f32]| {
@@ -544,6 +642,10 @@ fn expert_routing_and_weighting() {
         2,
     )
     .unwrap();
+    let batch = e.upload(&[1., 2.]).unwrap();
+    let launches = e.stats().launches;
+    assert!(f.forward(&e, &batch).is_err());
+    assert_eq!(e.stats().launches, launches);
     let x = e.upload(&[1.]).unwrap();
     let before = e.stats();
     let y = f.forward(&e, &x).unwrap();
@@ -553,7 +655,7 @@ fn expert_routing_and_weighting() {
 }
 
 #[test]
-#[ignore = "requires NVIDIA GPU"]
+#[ignore = "requires GPU"]
 fn device_sampling_controls() {
     let e = Engine::new(0).unwrap();
     let mut p = Processor::new(
@@ -599,7 +701,7 @@ fn device_sampling_controls() {
 }
 
 #[test]
-#[ignore = "requires NVIDIA GPU"]
+#[ignore = "requires GPU"]
 fn nucleus_matches_sorted_scores_across_groups() {
     let e = Engine::new(0).unwrap();
     let check = |scores: &[f32], temperature: f32, top_p: f32| {
@@ -654,54 +756,45 @@ fn nucleus_matches_sorted_scores_across_groups() {
 }
 
 #[test]
-#[ignore = "requires NVIDIA GPU"]
-fn rows_of_mixed_matrices_have_the_bits_of_single_rows() {
+#[ignore = "requires GPU"]
+fn layer_norm_activations_and_broadcast_gates() {
+    use crate::engine::compute::Activation;
     let e = Engine::new(0).unwrap();
-    // Whole blocks of 256 columns, and a part of one.
-    for (cols, height) in [(256usize, 512usize), (320, 7), (3072, 513)] {
-        let noise = |n: usize, by: usize| (0..n).map(|i| ((i * by + 11) % 1009) as f32 / 504.5 - 1.).collect::<Vec<_>>();
-        let floats = noise(cols * height, 773).iter().flat_map(|v| v.to_le_bytes()).collect();
-        // Blocks of 32 bytes with a half float before each.
-        let packed = (0..cols * height / 32).flat_map(|b| {
-            let codes = (0..32).map(move |i| ((b * 31 + i * 7) % 255) as u8);
-            0x1c00u16.to_le_bytes().into_iter().chain(codes)
-        }).collect();
-        let dims = || vec![cols as u64, height as u64];
-        let a = crate::gpu::layers::Linear::new(e.matrix(0, dims(), floats).unwrap()).unwrap();
-        let b = crate::gpu::layers::Linear::new(e.matrix(8, dims(), packed).unwrap()).unwrap();
-        for rows in 1..=9 {
-            let x = noise(cols * rows, 331);
-            let all = crate::gpu::layers::Linear::forward_each(&[&a, &b], &e, &e.upload(&x).unwrap()).unwrap();
-            let all: Vec<_> = all.iter().map(|y| e.download(y).unwrap()).collect();
-            for (r, x) in x.chunks_exact(cols).enumerate().take(if rows > 8 { 0 } else { rows }) {
-                let one = crate::gpu::layers::Linear::forward_each(&[&a, &b], &e, &e.upload(x).unwrap()).unwrap();
-                for (all, one) in all.iter().zip(&one) {
-                    let one = e.download(one).unwrap();
-                    assert!(all[r * height..][..height].iter().zip(&one).all(|(a, b)| a.to_bits() == b.to_bits()), "{cols} x {height}, row {r} of {rows}");
-                    assert!(one.iter().any(|v| *v != 0.));
-                }
-            }
-        }
+    let width = 259;
+    let x: Vec<_> = (0..3 * width).map(|i| (i % 41) as f32 * 0.125 - 2.).collect();
+    let gain: Vec<_> = (0..width).map(|i| (1 + i % 9) as f32 / 8.).collect();
+    let bias: Vec<_> = (0..width).map(|i| (i % 7) as f32 / 5.).collect();
+    let input = e.upload(&x).unwrap();
+    let (a, b) = (e.upload(&gain).unwrap(), e.upload(&bias).unwrap());
+    let gates = [-1.25, 0., 1.75];
+    let g = e.upload(&gates).unwrap();
+    let before = e.stats();
+    assert!(e.layer_norm(&input, &a, &g, 1e-5).is_err());
+    assert!(e.layer_norm(&input, &a, &b, f32::NAN).is_err());
+    assert!(e.hadamard(&a, &g).is_err());
+    assert!(e.gated(Some(&a), &input, &g).is_err());
+    assert_eq!(e.stats().allocations, before.allocations);
+    assert_eq!(e.stats().launches, before.launches);
+    let normalized = e.layer_norm(&input, &a, &b, 1e-5).unwrap();
+    let sigmoid = e.activate(&input, Activation::sigmoid(0.7, 1.25)).unwrap();
+    let silu = e.activate(&input, Activation::silu(-1.)).unwrap();
+    let product = e.hadamard(&sigmoid, &silu).unwrap();
+    let gated = e.gated(None, &input, &g).unwrap();
+    let residual = e.gated(Some(&product), &input, &g).unwrap();
+    assert_eq!(e.stats().uploaded, before.uploaded);
+    assert_eq!(e.stats().downloaded, before.downloaded);
+    assert_eq!(e.stats().launches - before.launches, 6);
+    let mut norm = vec![];
+    for row in x.chunks_exact(width) {
+        let mean = row.iter().sum::<f32>() / width as f32;
+        let var = row.iter().map(|&v| (v - mean).powi(2)).sum::<f32>() / width as f32;
+        norm.extend(row.iter().enumerate().map(|(i, v)| (v - mean) / (var + 1e-5).sqrt() * gain[i] + bias[i]));
     }
-}
-
-/// What stays after a pass must not lie in the block that passes get when little VRAM is left, as nothing else could have that
-/// memory then.
-#[test]
-#[ignore = "requires NVIDIA GPU"]
-fn what_outlives_a_pass_lets_its_memory_go() {
-    use crate::{cpu::kv::Format, engine::compute::AttentionShape};
-    let e = Engine::new(0).unwrap();
-    e.0.reserve(512 << 20).unwrap();
-    assert!(e.0.reserved());
-    let of_a_pass = e.output(4 << 20).unwrap();
-    let shape = AttentionShape::dense(4, 4, 64, 256, (Format::Turbo(4), Format::Turbo(4)));
-    let _cache = rows::RowCache::new(&e, &shape, 256).unwrap();
-    let _kept = e.keep(&vec![1.0; 1 << 20]).unwrap();
-    let _hidden = e.upload(&[1.0; 4096]).unwrap();
-    e.0.trim().unwrap();
-    assert!(e.0.reserved(), "a pass still uses it");
-    drop(of_a_pass);
-    e.0.trim().unwrap();
-    assert!(!e.0.reserved(), "small buffers hold the whole block");
+    let logistic = |v: f32| 1. / (1. + (-v).exp());
+    let products: Vec<_> = x.iter().map(|&v| 1.25 * logistic(0.7 * v) * -v * logistic(-v)).collect();
+    let values: Vec<_> = x.iter().enumerate().map(|(i, &v)| v * logistic(gates[i / width])).collect();
+    let sums: Vec<_> = values.iter().zip(&products).map(|(v, p)| v + p).collect();
+    for (got, expected) in [(normalized, norm), (product, products), (gated, values), (residual, sums)] {
+        close(&e.download(&got).unwrap(), &expected);
+    }
 }

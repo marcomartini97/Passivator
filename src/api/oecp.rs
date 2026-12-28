@@ -96,6 +96,10 @@ pub struct About {
     pub socket: Option<PathBuf>,
     /// How the lines of statistics show where the time went, if the GPUs are timed (`Team::timelines`).
     pub profile: Option<By>,
+    /// The backend that does the work. Empty: the CPU.
+    pub accelerator: &'static str,
+    /// The name of the GPU, if the backend knows it.
+    pub device: Option<String>,
 }
 pub(super) struct Card {
     pub about: About,
@@ -124,7 +128,7 @@ pub(super) fn probe(t: &Tokenizer) -> io::Result<Vec<u32>> {
 pub(super) fn sample(t: &Tokenizer) -> io::Result<Vec<u32>> {
     t.text(&format!("{SAMPLE}{PROBE}"))
 }
-/// The name of the only GPU in this computer, from its driver.
+/// The name of the only GPU in this computer, from the driver of NVIDIA.
 fn gpu() -> Option<String> {
     let mut all = std::fs::read_dir("/proc/driver/nvidia/gpus").ok()?.flatten();
     let one = all.next().filter(|_| all.next().is_none())?;
@@ -149,12 +153,12 @@ impl Card {
         if let Some(path) = &self.about.socket {
             transports.set("uds_bin", obj!("path"=>path.display().to_string(),"supported"=>true,"version"=>1u32));
         }
-        let mut hardware = obj!("accelerator_kind"=>if cfg!(backend="cuda"){"cuda"}else{"cpu"},"unified_memory"=>false);
+        let mut hardware = obj!("accelerator_kind"=>if self.about.accelerator.is_empty(){"cpu"}else{self.about.accelerator},"unified_memory"=>false);
         if let [all, free] = metrics.card() && all > 0 {
             hardware.set("memory_total_bytes", all);
             hardware.set("memory_available_bytes", free);
         }
-        if let Some(name) = gpu() {
+        if let Some(name) = self.about.device.clone().or_else(|| (self.about.accelerator == "cuda").then(gpu)?) {
             hardware.set("device_name", name);
         }
         let mut exactness = obj!("reference_mode"=>!f.experts,"greedy_batched_exact_max_width"=>self.width,"rollback_exact"=>!f.experts,"kv_import_exact"=>false,"concurrency_exact"=>false,

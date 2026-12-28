@@ -5,33 +5,40 @@
 const STEP: u64 = 256;
 /// Buffers up to this size only come here when there is no other memory. Some of them stay long, and one is enough to keep the
 /// whole block from being given back. Those that do come lie at the end, where they do not split the room for large ones.
-pub(super) const LITTLE: u64 = 1 << 20;
+pub(crate) const LITTLE: u64 = 1 << 20;
 
-pub(super) struct Arena {
+// Only addresses of CUDA start somewhere, and are looked up.
+#[cfg_attr(not(backend = "cuda"), allow(dead_code))]
+pub(crate) struct Arena {
     start: u64,
     size: u64,
     /// Start and size of each free part, in order. No two of them touch.
     free: Vec<(u64, u64)>,
 }
+#[cfg_attr(not(backend = "cuda"), allow(dead_code))]
 impl Arena {
-    pub(super) fn new(start: u64, size: u64) -> Self {
+    pub(crate) fn new(start: u64, size: u64) -> Self {
         Self { start, size, free: vec![(start, size)] }
     }
-    pub(super) fn start(&self) -> u64 {
+    pub(crate) fn start(&self) -> u64 {
         self.start
     }
-    pub(super) fn has(&self, at: u64) -> bool {
+    #[cfg(backend = "vulkan")]
+    pub(crate) fn size(&self) -> u64 {
+        self.size
+    }
+    pub(crate) fn has(&self, at: u64) -> bool {
         (self.start..self.start + self.size).contains(&at)
     }
     /// Whether nothing is in use.
-    pub(super) fn idle(&self) -> bool {
+    pub(crate) fn idle(&self) -> bool {
         self.left() == self.size
     }
-    pub(super) fn left(&self) -> u64 {
+    pub(crate) fn left(&self) -> u64 {
         self.free.iter().map(|f| f.1).sum()
     }
     /// A part of `size` bytes, from the smallest free one that has room.
-    pub(super) fn take(&mut self, size: usize) -> Option<u64> {
+    pub(crate) fn take(&mut self, size: usize) -> Option<u64> {
         let size = (size as u64).checked_next_multiple_of(STEP)?;
         let fits = self.free.iter().enumerate().filter(|(_, f)| f.1 >= size);
         if size <= LITTLE {
@@ -50,7 +57,7 @@ impl Arena {
         Some(at)
     }
     /// Gives back what `take` returned for `size` bytes.
-    pub(super) fn give(&mut self, at: u64, size: usize) {
+    pub(crate) fn give(&mut self, at: u64, size: usize) {
         let size = (size as u64).next_multiple_of(STEP);
         let i = self.free.partition_point(|f| f.0 < at);
         self.free.insert(i, (at, size));

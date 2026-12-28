@@ -8,10 +8,48 @@ pub fn available_ram() -> Option<u64> {
         let text = std::fs::read_to_string("/proc/meminfo").ok()?;
         parse_meminfo_available(&text)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        windows::status().map(|s| s.free)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         None
     }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)] // One call of the system.
+mod windows {
+    /// `MEMORYSTATUSEX`
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct Status {
+        size: u32,
+        load: u32,
+        pub total: u64,
+        pub free: u64,
+        rest: [u64; 5],
+    }
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(status: &mut Status) -> i32;
+    }
+    /// RAM as the system sees it. The standard library has no way to ask.
+    pub fn status() -> Option<Status> {
+        let mut s = Status { size: size_of::<Status>() as u32, ..Default::default() };
+        // SAFETY: `s` has the layout and the size that the call expects, and it only writes there.
+        let done = unsafe { GlobalMemoryStatusEx(&mut s) } != 0;
+        done.then_some(s)
+    }
+}
+
+/// All RAM of the computer in bytes, if the platform says it.
+pub fn total_ram() -> Option<u64> {
+    #[cfg(windows)]
+    return windows::status().map(|s| s.total);
+    #[cfg(not(windows))]
+    std::fs::read_to_string("/proc/meminfo").ok()?.lines().find_map(|line| line.strip_prefix("MemTotal:")).and_then(parse_kib_field)
 }
 
 /// Default memory budget for packed dense CPU weights: one quarter of
@@ -68,9 +106,10 @@ MemFree:        1234567 kB
         assert_eq!(parse_meminfo_available("unrelated: 123\n"), None);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
-    fn linux_available_ram_is_nonzero() {
-        assert!(available_ram().is_some_and(|b| b > 0));
+    fn the_system_says_how_much_ram_there_is() {
+        let (free, all) = (available_ram().unwrap(), total_ram().unwrap());
+        assert!(free > 0 && free <= all && all > 1 << 28, "{free} of {all}");
     }
 }

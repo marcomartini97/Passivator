@@ -25,6 +25,8 @@ pub const Q6_K_BYTES: usize = 210;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WeightKind {
     F32,
+    F16,
+    BF16,
     Q8_0,
     Q4K,
     Q5K,
@@ -39,6 +41,8 @@ impl WeightKind {
     pub const fn from_gguf(kind: u32) -> Option<Self> {
         match kind {
             0 => Some(Self::F32),
+            1 => Some(Self::F16),
+            30 => Some(Self::BF16),
             8 => Some(Self::Q8_0),
             12 => Some(Self::Q4K),
             13 => Some(Self::Q5K),
@@ -54,7 +58,7 @@ impl WeightKind {
     /// Number of elements per encoded block.
     pub const fn block_elems(self) -> usize {
         match self {
-            Self::F32 => 1,
+            Self::F32 | Self::F16 | Self::BF16 => 1,
             Self::Q8_0 => QK8_0,
             Self::Low(k) => k.layout().1,
             Self::Q4K | Self::Q5K | Self::Q6K | Self::Grid(_) => QK_K,
@@ -65,6 +69,7 @@ impl WeightKind {
     pub const fn block_bytes(self) -> usize {
         match self {
             Self::F32 => 4,
+            Self::F16 | Self::BF16 => 2,
             Self::Q8_0 => Q8_0_BYTES,
             Self::Q4K => Q4_K_BYTES,
             Self::Q5K => Q5_K_BYTES,
@@ -72,6 +77,11 @@ impl WeightKind {
             Self::Grid(k) => k.bytes(),
             Self::Low(k) => k.layout().0,
         }
+    }
+
+    /// Whether products read inputs in `BlockQ8K`, and not as they are.
+    pub const fn coded(self) -> bool {
+        !matches!(self, Self::F32 | Self::F16 | Self::BF16 | Self::Low(_) | Self::Grid(iq::Kind::OneM))
     }
 
     /// Byte length of one matrix row with `cols` elements, or `None` if `cols`
@@ -106,26 +116,12 @@ impl BlockQ8K {
 }
 
 /// Converts an IEEE 754 binary16 bit pattern to `f32`.
-#[inline]
+#[inline(always)]
 pub fn f16_to_f32(bits: u16) -> f32 {
-    let sign = ((bits >> 15) as u32) << 31;
-    let exp = ((bits >> 10) & 0x1f) as u32;
-    let frac = (bits & 0x03ff) as u32;
-
-    if exp == 0 {
-        if frac == 0 {
-            return f32::from_bits(sign);
-        }
-        let val = (frac as f32) * f32::from_bits(0x3380_0000); // 2^-24
-        return if sign != 0 { -val } else { val };
-    }
-    if exp == 31 {
-        let out_frac = frac << 13;
-        return f32::from_bits(sign | 0x7f80_0000 | out_frac);
-    }
-    let out_exp = (exp + 112) << 23;
-    let out_frac = frac << 13;
-    f32::from_bits(sign | out_exp | out_frac)
+    let (sign, rest) = (u32::from(bits & 0x8000) << 16, u32::from(bits & 0x7fff) << 13);
+    // The same digits with an exponent that is 112 too small, also below the normal numbers. The largest stands for no number.
+    let v = (f32::from_bits(rest) * f32::from_bits((112 + 127) << 23)).to_bits();
+    f32::from_bits(sign | if rest >= 0x1f << 23 { rest | 0x7f80_0000 } else { v })
 }
 
 /// The `N` bytes of a block from `at` on.
@@ -312,7 +308,9 @@ pub fn dequantize_q6_k_block(block: &[u8], out: &mut [f32; QK_K]) {
 pub fn dot_row_q8_k(kind: WeightKind, row: &[u8], x_q8k: &[BlockQ8K], x_f32: &[f32]) -> f32 {
     match kind {
         WeightKind::F32 => dot_f32_bytes(row, x_f32),
-        WeightKind::Low(k) => k.dot(row, x_f32),
+        WeightKind::F16 => ops::dot_plain(row.as_chunks::<2>().0, x_f32, |b| f16_to_f32(u16::from_le_bytes(b))),
+        WeightKind::BF16 => ops::dot_plain(row.as_chunks::<2>().0, x_f32, |b| f32::from_bits(u32::from(u16::from_le_bytes(b)) << 16)),
+        WeightKind::Low(_) => unreachable!("decoded for the kernel of floats"),
         WeightKind::Q8_0 => {
             if !x_q8k.is_empty() && row.len() == x_q8k.len() * 8 * Q8_0_BYTES {
                 dot_q8_0_q8_k(row, x_q8k)

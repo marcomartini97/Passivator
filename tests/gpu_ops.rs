@@ -1,6 +1,6 @@
 //! GPU row operations through the public API, against sums computed here. Inputs are synthetic.
 //! Run with `cargo test --test gpu_ops -- --ignored`.
-#![cfg(backend = "cuda")]
+#![cfg(any(backend = "cuda", backend = "vulkan"))]
 use passivator::gguf::Tensor;
 use passivator::gpu::{Engine, Transform, attention, multiply, transform};
 use std::io::Cursor;
@@ -22,7 +22,7 @@ fn close(got: &[f32], want: &[f32]) {
 }
 
 #[test]
-#[ignore = "requires NVIDIA GPU"]
+#[ignore = "requires GPU"]
 fn rms_norm_scales_each_row() {
     let (x, gain, epsilon) = (values(WIDTH * ROWS, 1), values(WIDTH, 2), 1e-5);
     let want: Vec<f32> = x
@@ -41,7 +41,7 @@ fn rms_norm_scales_each_row() {
 }
 
 #[test]
-#[ignore = "requires NVIDIA GPU"]
+#[ignore = "requires GPU"]
 fn rope_turns_adjacent_pairs() {
     let x = values(WIDTH * ROWS, 3);
     let angles = [0.0f32, 0.7, -1.9];
@@ -61,7 +61,7 @@ fn rope_turns_adjacent_pairs() {
 }
 
 #[test]
-#[ignore = "requires NVIDIA GPU"]
+#[ignore = "requires GPU"]
 fn swiglu_and_add_on_one_engine() {
     let (x, up) = (values(WIDTH * ROWS, 4), values(WIDTH * ROWS, 5));
     let gated: Vec<f32> = x
@@ -82,7 +82,7 @@ fn swiglu_and_add_on_one_engine() {
 }
 
 #[test]
-#[ignore = "requires NVIDIA GPU"]
+#[ignore = "requires GPU"]
 fn matrix_times_vector() {
     let (matrix, x) = (values(WIDTH * ROWS, 6), values(WIDTH, 7));
     let bytes: Vec<u8> = matrix.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -104,7 +104,7 @@ fn matrix_times_vector() {
 }
 
 #[test]
-#[ignore = "requires NVIDIA GPU"]
+#[ignore = "requires GPU"]
 fn attention_weighs_values_by_softmax() {
     let (heads, tokens) = (2, 4);
     let query = values(heads * WIDTH, 8);

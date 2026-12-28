@@ -69,6 +69,10 @@ fn spacing(width: usize) -> usize {
 pub(crate) struct Post(Shared);
 
 impl Engine {
+    /// Whether the GPU can choose experts and wait for those that the CPU runs.
+    pub(crate) fn relays(&self) -> bool {
+        self.0.waits()
+    }
     pub(crate) fn post(&self, r: &Relay) -> io::Result<Post> {
         self.0.share(r.words()).map(Post)
     }
@@ -78,7 +82,7 @@ impl Engine {
         if !fits(r.per_layer, r.used as u32) || r.softmax && bias.is_some() {
             return Ok(None);
         }
-        let rows = super::rows(scores.elements(), r.per_layer)?;
+        let rows = super::shape_rows(scores.elements(), r.per_layer)?;
         let out = self.output(2 * rows as usize * r.used)?;
         self.0.run(Op::Best {
             scores: &scores.0, bias: bias.map(|b| &*b.0), out: &out.0, rows,
@@ -140,7 +144,7 @@ impl Engine {
         &self, t: &Slots, post: &Post, (at, number): (usize, u32), bias: Option<&Vector>, (softmax, scale, cap): (bool, f32, f32),
         scores: &Vector, input: &Vector, sent: impl FnOnce() -> io::Result<()>, stage: impl FnOnce() -> io::Result<Option<Vector>>, during: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<Vector> {
-        let rows = super::rows(input.elements(), t.cols as usize)?;
+        let rows = super::shape_rows(input.elements(), t.cols as usize)?;
         let count = rows * t.used;
         let c = Choice { table: t, shared: &post.0, at, rows, number, bias: bias.map(|b| &*b.0), softmax, scale };
         let (parts, pairs) = (self.0.allocate(32 * count as usize, true)?, self.0.allocate(8 * count as usize, true)?);

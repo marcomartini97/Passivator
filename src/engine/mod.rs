@@ -1,6 +1,8 @@
 //! What runs the models: the order of a forward pass (`forward`), its device and host halves (`hybrid`), several
 //! sequences on the same weights (`slots`, `parking`) and the requests that share them (`sched`).
 pub mod forward;
+#[cfg_attr(not(any(backend = "cuda", backend = "vulkan")), allow(dead_code))] // How to divide a model among GPUs.
+pub mod gpu;
 pub mod helper;
 pub mod hybrid;
 pub mod ngram;

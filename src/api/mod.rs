@@ -2,6 +2,7 @@
 mod host;
 mod json;
 mod metrics;
+#[cfg_attr(not(unix), allow(dead_code))] // Its sessions need Unix sockets.
 mod oecp;
 mod output;
 mod tools;
@@ -13,8 +14,7 @@ use crate::{
     tokenizer::{Chat, Message, PICTURE, Part, Talk, Thoughts, Tokenizer},
     vision::view::{Cutter, lay},
 };
-pub use host::{Alone, Host, reply};
-pub use host::See;
+pub use host::{Host, See, reply};
 pub use oecp::About;
 use host::{Ask, Call, Heard, Speaker};
 use json::{J, obj};

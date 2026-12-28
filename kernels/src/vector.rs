@@ -5,7 +5,7 @@
 #![feature(f16)]
 #![allow(unsafe_op_in_unsafe_fn, clippy::too_many_arguments)]
 use common::*;
-use cuda_device::{dotprod::dp4a_s32, shared::SharedArray, thread, warp};
+use crate::common::device::{dotprod::dp4a_s32, shared::SharedArray, local_id, group_id, barrier, subgroup};
 use packed::*;
 mod common;
 #[path = "../../src/quant/grids.rs"]
@@ -122,7 +122,7 @@ struct Two([u32; 2]);
 /// `n` words of the host's memory.
 #[unsafe(no_mangle)]
 pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fetch(from: *const u32, to: *mut u32, n: u32) {
-    let at = (thread::blockIdx_x() * 256 + thread::threadIdx_x()) as usize;
+    let at = (group_id() * 256 + local_id()) as usize;
     if at < n as usize {
         *to.add(at) = *from.add(at);
     }
@@ -130,7 +130,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fetch(from: *cons
 /// `n` values, a multiple of four, as the half floats that `tiles.rs` reads.
 #[unsafe(no_mangle)]
 pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_half_rows(x: *const f32, out: *mut u64, n: u32) {
-    let at = (thread::blockIdx_x() * 256 + thread::threadIdx_x()) as usize;
+    let at = (group_id() * 256 + local_id()) as usize;
     if at < n as usize / 4 {
         let v = (*(x.add(4 * at) as *const Four)).0;
         let mut bits = 0;
@@ -141,7 +141,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_half_rows(x: *con
 /// `n` values as signed bytes, for matrices whose input no other kernel rounded.
 #[unsafe(no_mangle)]
 pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_round_rows(x: *const f32, out: *mut u8, n: u32) {
-    let at = (thread::blockIdx_x() * 32 + thread::threadIdx_x()) as usize;
+    let at = (group_id() * 32 + local_id()) as usize;
     round(*x.add(at), at, n as usize, out);
 }
 
@@ -160,12 +160,12 @@ unsafe fn shared_table(kind: u32, warps: u32) -> *const u8 {
         };
     }
     let (from, bytes) = tables!(16 17 18 21 22 23 29);
-    let (mut own, threads) = (thread::threadIdx_x() as usize, 32 * warps as usize);
+    let (mut own, threads) = (local_id() as usize, 32 * warps as usize);
     while 16 * own < bytes {
         *table.add(own) = *(from as *const Four).add(own);
         own += threads;
     }
-    thread::sync_threads();
+    barrier();
     table as *const u8
 }
 
@@ -189,7 +189,7 @@ unsafe fn products<const SMALL: bool>(
     if !parts.is_null() {
         // A block of parts that are not here has nothing to do, not even for the table.
         let of = |warp: u32| (warp / (c0 as u32).div_ceil(each)) % rows;
-        let first = thread::blockIdx_x() * warps;
+        let first = group_id() * warps;
         let (a, b) = (of(first), of(first + warps - 1));
         if a == b && (*parts.add(a as usize)).count == 0 {
             return;
@@ -200,7 +200,7 @@ unsafe fn products<const SMALL: bool>(
     }
     // The matrix that this warp works on.
     // Every warp for itself. Those of a block have rows next to each other.
-    let mut block = thread::blockIdx_x() * warps + thread::threadIdx_x() / 32;
+    let mut block = group_id() * warps + local_id() / 32;
     let (mut job, mut found) = (jobs[0], false);
     let mut tiles = 1;
     unrolled!(j < 6, {
@@ -232,7 +232,7 @@ unsafe fn products<const SMALL: bool>(
     let (y, cols) = ((job[1] as *mut f32).add(first * height as usize), cols as usize);
     let (scales, rounded, x) = ((rounded.add(n as usize) as *const f32).add(on * (cols / 32)), rounded.add(on * cols), x.add(on * cols));
     let sums = scales.wrapping_add(n as usize / 32);
-    let lane = thread::threadIdx_x() as usize % 32;
+    let lane = local_id() as usize % 32;
     macro_rules! rows {
         ($product:expr) => {{
             let mut r = tile * each;
@@ -409,7 +409,7 @@ unsafe fn coded_rows<T: Coded, const R: usize>(table: *const u8, row: *const u8,
 #[inline(always)]
 fn sums_of<const R: usize>(mut total: [f32; R], lane: usize) -> f32 {
     // As `sum` does it, but the lanes divide the rows between them: each step leaves a lane half as many.
-    let swap = |v: f32, apart: usize| warp::shuffle_f32_sync(u32::MAX, v, (lane ^ apart) as u32);
+    let swap = |v: f32, apart: usize| subgroup::shuffle(v, (lane ^ apart) as u32);
     if R == 8 {
         let up = lane & 16 != 0;
         unrolled!(i < 4, {
@@ -489,7 +489,7 @@ unsafe fn grouped_rows<T: Grouped, const R: usize>(table: *const u8, row: *const
 #[inline(always)]
 unsafe fn products_of_rows<const R: usize>(rounded: *const u8, n: u32, cols: u32, rows: u32, each: u32, warps: u32, jobs: [[u64; 4]; 6]) {
     let table = shared_table(jobs[0][3] as u32, warps);
-    let mut tile = thread::blockIdx_x() * warps + thread::threadIdx_x() / 32;
+    let mut tile = group_id() * warps + local_id() / 32;
     let (mut job, mut found) = (jobs[0], false);
     unrolled!(j < 6, {
         let these = (jobs[j][2] as u32).div_ceil(each);
@@ -505,7 +505,7 @@ unsafe fn products_of_rows<const R: usize>(rounded: *const u8, n: u32, cols: u32
         return;
     }
     let (w, y, height, stride) = (job[0] as *const u8, job[1] as *mut f32, job[2] as u32, (job[2] >> 32) as usize);
-    let (scales, lane) = (rounded.add(n as usize) as *const f32, thread::threadIdx_x() as usize % 32);
+    let (scales, lane) = (rounded.add(n as usize) as *const f32, local_id() as usize % 32);
     let sums = scales.wrapping_add(n as usize / 32);
     // The row of input whose sum ends up here, once in every lane with these bits.
     let (own, once) = if R == 8 { ((lane >> 4 & 1) * 4 + (lane >> 3 & 1) * 2 + (lane >> 2 & 1), lane % 4 == 0) } else { ((lane >> 4 & 1) * 2 + (lane >> 3 & 1), lane % 8 == 0) };
@@ -590,7 +590,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_float_rows(
     a5: u64, b5: u64, c5: u64, d5: u64,
 ) {
     let jobs = [[a0, b0, c0, d0], [a1, b1, c1, d1], [a2, b2, c2, d2], [a3, b3, c3, d3], [a4, b4, c4, d4], [a5, b5, c5, d5]];
-    let mut tile = thread::blockIdx_x() * warps + thread::threadIdx_x() / 32;
+    let mut tile = group_id() * warps + local_id() / 32;
     let (mut job, mut found) = (jobs[0], false);
     unrolled!(j < 6, {
         let these = (jobs[j][2] as u32).div_ceil(each);
@@ -606,7 +606,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_float_rows(
         return;
     }
     let (w, y, height, stride) = (job[0] as *const u8, job[1] as *mut f32, job[2] as u32, (job[2] >> 32) as usize);
-    let (lane, rows) = (thread::threadIdx_x() as usize % 32, rows as usize);
+    let (lane, rows) = (local_id() as usize % 32, rows as usize);
     let mut r = tile * each;
     while r < ((tile + 1) * each).min(height) {
         let v = vector_rows::<Type<0>>(w.add(r as usize * stride), x, cols as usize, rows, lane);
@@ -640,7 +640,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_plain_rows(
     a5: u64, b5: u64, c5: u64, d5: u64,
 ) {
     let jobs = [[a0, b0, c0, d0], [a1, b1, c1, d1], [a2, b2, c2, d2], [a3, b3, c3, d3], [a4, b4, c4, d4], [a5, b5, c5, d5]];
-    let mut tile = thread::blockIdx_x();
+    let mut tile = group_id();
     let (mut job, mut found) = (jobs[0], false);
     unrolled!(j < 6, {
         let these = (jobs[j][2] as u32).div_ceil(16);
@@ -656,7 +656,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_plain_rows(
         return;
     }
     let (w, y, height, stride) = (job[0] as *const u8, job[1] as *mut f32, job[2] as u32 as usize, (job[2] >> 32) as usize);
-    let (id, first, cols, rows) = (thread::threadIdx_x() as usize, tile as usize * 16, cols as usize, rows as usize);
+    let (id, first, cols, rows) = (local_id() as usize, tile as usize * 16, cols as usize, rows as usize);
     let (warp, lane) = (id / 32, id % 32);
     let (g, l) = (lane / 4, lane % 4);
     // Rows that are not there repeat the last one. A product takes all lanes of the warp at once.
@@ -690,7 +690,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_plain_rows(
     run!(1 30 131 132 133 134);
     let sums = (*(&raw mut SUMS)).as_mut_ptr();
     unrolled!(k < 4, { *sums.add(TILE * warp + 4 * lane + k) = acc[k]; });
-    thread::sync_threads();
+    barrier();
     if warp == 0 {
         unrolled!(k < 4, {
             let (mut total, mut part) = (0., 0);

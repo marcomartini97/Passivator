@@ -3,7 +3,7 @@
 #![no_std]
 #![feature(f16)]
 #![allow(unsafe_op_in_unsafe_fn, dead_code)]
-use cuda_device::{dotprod::dp4a_u32, f16x2::fma_f16x2, thread, warp};
+use crate::common::device::{dotprod::dp4a_u32, f16x2::fma_f16x2, local_id, group_id, subgroup};
 
 mod common;
 use common::*;
@@ -30,7 +30,7 @@ fn hadamard(v: &mut [f32; 4], lane: u32) {
         let mut i = 0;
         while i < 4 {
             let a = v[i];
-            let o = warp::shuffle_f32_sync(u32::MAX, a, lane ^ s);
+            let o = subgroup::shuffle(a, lane ^ s);
             v[i] = if lane & s == 0 { a + o } else { o - a };
             i += 1;
         }
@@ -53,13 +53,13 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_exl3_in(
     cols: u32,
     lanes: u32,
 ) {
-    let block = thread::blockIdx_x();
+    let block = group_id();
     let bands = cols / 128;
     let slot = block / bands;
     let start = (block % bands * 128) as usize;
     let src = *index.add(slot as usize);
     let (job, t) = ((slot / lanes) as usize, (slot % lanes) as usize);
-    let lane = thread::threadIdx_x();
+    let lane = local_id();
     // An expert that is not here has a job without rows.
     if (*jobs.add(job)).rows == 0 {
         return;
@@ -142,17 +142,17 @@ fn eight<const K: usize, const Q: usize>(w: [&[u32; 18]; 2]) -> [u32; 16] {
 /// Eight threads hold parts of the same sum.
 #[inline(always)]
 fn eight_parts(mut v: f32) -> f32 {
-    let lane = thread::threadIdx_x();
-    v += warp::shuffle_f32_sync(u32::MAX, v, lane ^ 4);
-    v += warp::shuffle_f32_sync(u32::MAX, v, lane ^ 8);
-    v + warp::shuffle_f32_sync(u32::MAX, v, lane ^ 16)
+    let lane = local_id();
+    v += subgroup::shuffle(v, lane ^ 4);
+    v += subgroup::shuffle(v, lane ^ 8);
+    v + subgroup::shuffle(v, lane ^ 16)
 }
 
 /// The products of one band of 16 outputs with a range of tile columns. Each thread takes two runs of every eighth
 /// tile: outputs `run`, `run + 8`, `run + 4` and `run + 12`.
 #[inline(always)]
 unsafe fn band<const K: usize>(line: *const u32, z: *const f32, y: *mut f32, from: u32, to: u32) {
-    let lane = thread::threadIdx_x();
+    let lane = local_id();
     let run = lane & 3;
     let mut sums = [0f32; 4];
     let mut plain = 0f32;
@@ -217,7 +217,7 @@ unsafe fn core_band<const K: usize, const N: usize, const B: usize>(
     from: u32,
     to: u32,
 ) {
-    let lane = thread::threadIdx_x();
+    let lane = local_id();
     let (g, t) = (lane >> 2, lane & 3);
     // Bits of the first weight's state, 16 before its end. The stream of a tile is a ring.
     let k2 = K as u32;
@@ -298,7 +298,7 @@ unsafe fn product(
     lanes: u32,
     parts: u32,
 ) {
-    let block = thread::blockIdx_x();
+    let block = group_id();
     let own = if lanes >= 64 { 2 } else { 1 };
     let bands = rows / 16 / own;
     let (rest, row) = (block / bands, block % bands * own);
@@ -374,7 +374,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_exl3_out(
     count: u32,
     cap: f32,
 ) {
-    let block = thread::blockIdx_x();
+    let block = group_id();
     let bands = rows / 128;
     let slot = block / bands;
     let start = (block % bands * 128) as usize;
@@ -383,7 +383,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_exl3_out(
     if t >= j.rows || slot >= count {
         return;
     }
-    let lane = thread::threadIdx_x();
+    let lane = local_id();
     let mut v = [0f32; 4];
     let mut i = 0;
     while i < 4 {

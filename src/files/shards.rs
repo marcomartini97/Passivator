@@ -72,6 +72,10 @@ impl Shards {
         for (i, p) in paths.iter().enumerate() {
             let file = File::open(p).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", p.display())))?;
             let (model, info) = gguf::read_with_metadata(BufReader::new(&file))?;
+            // The product with a rotated matrix needs a rotated input, which no model computes.
+            if let Some(t) = model.tensors.iter().find(|t| model.rotation(t).is_some()) {
+                return Err(bad(format!("rotated tensors such as {} are not supported", t.name)));
+            }
             for t in model.tensors {
                 if let Some((_, t)) = at.insert(t.name.clone(), (i, t)) {
                     return Err(bad(format!("{} is in two model files", t.name)));
@@ -292,8 +296,50 @@ mod tests {
         assert_eq!(s.floats("c", &[3, 2]).unwrap(), [3.0; 6]);
         assert_eq!(s.floats("b", &[3, 2]).unwrap(), [2.0; 6]);
         assert!(s.floats("b", &[2, 3]).is_err() && !s.has("d") && s.int("m").is_err());
+        drop(s); // Windows keeps open files.
         std::fs::remove_file(name(2)).unwrap();
         assert!(Shards::open(name(1)).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rotated_tensors_are_refused() {
+        let text = |b: &mut Vec<u8>, s: &str| {
+            b.extend((s.len() as u64).to_le_bytes());
+            b.extend(s.as_bytes());
+        };
+        let path = std::env::temp_dir().join(format!("passivator-rotated-{}.gguf", std::process::id()));
+        for (named, fine) in [("a", false), ("in another file", true)] {
+            write(&path, "x", &[], &[], &[], &[("a".into(), Raw::of_floats(&[1.0; 8], vec![4, 2]))]);
+            let mut b = std::fs::read(&path).unwrap();
+            // The keys of a rotation go in front of the others.
+            let mut keys = vec![];
+            for (key, value) in [("version", 1u32), ("block_size", 4)] {
+                text(&mut keys, &format!("prism.hadamard.{key}"));
+                keys.extend(4u32.to_le_bytes());
+                keys.extend(value.to_le_bytes());
+            }
+            text(&mut keys, "prism.hadamard.sign_mode");
+            keys.extend(8u32.to_le_bytes());
+            text(&mut keys, "identity");
+            text(&mut keys, "prism.hadamard.weight_names");
+            keys.extend(9u32.to_le_bytes());
+            keys.extend(8u32.to_le_bytes());
+            keys.extend(1u64.to_le_bytes());
+            text(&mut keys, named);
+            // Keeps the data aligned.
+            text(&mut keys, "pad");
+            keys.extend(8u32.to_le_bytes());
+            let pad = (keys.len() + 8).next_multiple_of(32) - keys.len() - 8;
+            text(&mut keys, &" ".repeat(pad));
+            b[16..24].copy_from_slice(&6u64.to_le_bytes());
+            b.splice(24..24, keys);
+            std::fs::write(&path, b).unwrap();
+            match Shards::open(&path) {
+                Ok(s) => assert!(fine && s.floats("a", &[4, 2]).unwrap() == [1.0; 8]),
+                Err(e) => assert!(!fine && e.to_string().contains("rotated tensors such as a "), "{e}"),
+            }
+        }
+        std::fs::remove_file(path).unwrap();
     }
 }

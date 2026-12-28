@@ -5,7 +5,7 @@
 #![feature(f16)]
 #![allow(unsafe_op_in_unsafe_fn, clippy::too_many_arguments)]
 use common::*;
-use cuda_device::{float::rsqrt_approx_f32, shared::SharedArray, thread};
+use crate::common::device::{float::rsqrt_approx_f32, shared::SharedArray, local_id, group_id, barrier};
 mod common;
 
 /// The place of the scale and of the codes of block `b` in a row of Q8_0: 8 as in files, or else 108 (`EIGHT` in `src/gpu.rs`).
@@ -25,8 +25,8 @@ unsafe fn eights(row: *const u8, b: usize, kind: u32) -> (*const u8, *const u8) 
 pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_head_products(
     w: *const u8, x: *const f32, out: *mut f32, kind: u32, stride: u32, cols: u32, apart: u32, height: u32, heads: u32,
 ) {
-    let (id, each) = (thread::threadIdx_x() as usize, height as usize / 4);
-    let (lane, unit) = (id % 32, thread::blockIdx_x() as usize * 8 + id / 32);
+    let (id, each) = (local_id() as usize, height as usize / 4);
+    let (lane, unit) = (id % 32, group_id() as usize * 8 + id / 32);
     let (all, first) = (unit / each, unit % each * 4);
     let x = x.add(all * apart as usize);
     let w = w.add((all % heads as usize * height as usize + first) * stride as usize);
@@ -66,7 +66,7 @@ unsafe fn turned(x: *const f32, i: usize, angles: *const f32) -> f32 {
 pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_latent_rows(
     x: *const f32, gain: *const f32, angles: *const f32, out: *mut f32, width: u32, still: u32, each: u32, eps: f32,
 ) {
-    let (block, lane) = (thread::blockIdx_x() as usize, thread::threadIdx_x() as usize);
+    let (block, lane) = (group_id() as usize, local_id() as usize);
     let (n, still) = (width as usize, still as usize);
     let (x, out) = (x.add(block * n), out.add(block * n));
     let angles = angles.add(block / each as usize * (n - still));
@@ -100,7 +100,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_gated_pool(
     x: *const f32, gates: *const f32, bias: *const f32, gain: *const f32, angles: *const f32, out: *mut f32,
     width: u32, still: u32, ratio: u32, eps: f32,
 ) {
-    let (key, lane, n) = (thread::blockIdx_x() as usize, thread::threadIdx_x() as usize, width as usize);
+    let (key, lane, n) = (group_id() as usize, local_id() as usize, width as usize);
     let (still, ratio) = (still as usize, ratio as usize);
     let (x, gates) = (x.add(key * ratio * n), gates.add(key * ratio * n));
     let (out, angles) = (out.add(key * n), angles.add(key * (n - still)));
@@ -187,7 +187,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_latent_attend(
     q: *const f32, near: *const f32, angles: *const f32, cache: *const u8, sinks: *const f32, scores: *const f32, cuts: *const u32,
     out: *mut f32, heads: u32, apart: u32, chunk: u32, format: u32, start: u32, window: u32, count: u32, ratio: u32, sparse: u32,
 ) {
-    let (block, id) = (thread::blockIdx_x() as usize, thread::threadIdx_x() as usize);
+    let (block, id) = (group_id() as usize, local_id() as usize);
     let (lane, own, groups) = (id % 32, id / 32, heads as usize / HEADS);
     let (row, first) = (block / groups, block % groups * HEADS);
     let (mut peak, mut total, mut acc) = ([f32::NEG_INFINITY; HEADS], [0f32; HEADS], [[0f32; 16]; HEADS]);
@@ -218,7 +218,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_latent_attend(
         // All lanes of a warp write the same.
         *shares.add(own) = p;
         *shares.add(8 + own) = a;
-        thread::sync_threads();
+        barrier();
         let mut top = f32::NEG_INFINITY;
         unrolled!(w < 8, { let p = *shares.add(w); top = if p > top { p } else { top }; });
         let (mut all, mut y, mut z) = (0., 0., 0.);
@@ -235,7 +235,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_latent_attend(
         let to = out.add((row * heads as usize + first + h) * 512 + id);
         *to = y / all;
         *to.add(256) = z / all;
-        thread::sync_threads();
+        barrier();
         h += 1;
     }
 }
@@ -246,7 +246,7 @@ unsafe fn search<const HALVES: bool>(
     heads: u32, apart: u32, chunk: u32, format: u32, start: u32, window: u32, count: u32, ratio: u32, sparse: u32,
     peak: &mut [f32; HEADS], total: &mut [f32; HEADS], acc: &mut [[f32; 16]; HEADS],
 ) {
-    let (block, id) = (thread::blockIdx_x() as usize, thread::threadIdx_x() as usize);
+    let (block, id) = (group_id() as usize, local_id() as usize);
     let (lane, own, groups) = (id % 32, id / 32, heads as usize / HEADS);
     let (row, first) = (block / groups, block % groups * HEADS);
     // Value 0 or 1 of this lane in a chunk of 64.

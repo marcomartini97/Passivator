@@ -1,7 +1,6 @@
 //! A weight matrix in whatever format its file has, and its product with the rows of a pass.
 use super::{
-    ops::dot_f32,
-    packed::{self, MatrixView, PackedMatrix},
+    packed::{MatrixView, PackedMatrix, Product, products},
     quant::{
         BlockQ8K, QK_K, WeightKind, quantize_q8_k_vec,
     },
@@ -17,7 +16,6 @@ fn bad(why: impl Into<String>) -> Error {
 }
 
 enum Store {
-    Floats(Vec<f32>),
     Tiles(PackedMatrix),
     Raw(WeightKind, Vec<u8>),
 }
@@ -29,19 +27,24 @@ pub struct Matrix {
 
 impl Matrix {
     pub fn new(kind: u32, cols: usize, rows: usize, data: Vec<u8>) -> Result<Self> {
-        let store = match WeightKind::from_gguf(kind) {
-            Some(k) if k != WeightKind::F32 && cols.is_multiple_of(QK_K) => {
-                let view = MatrixView::new(k, rows, cols, &data).ok_or_else(|| bad("matrix has the wrong size"))?;
-                match PackedMatrix::pack(view, usize::MAX) {
-                    Some(tiles) => Store::Tiles(tiles),
-                    None => Store::Raw(k, data),
+        let known = WeightKind::from_gguf(kind).filter(|k| matches!(k, WeightKind::F16 | WeightKind::BF16) || *k != WeightKind::F32 && cols.is_multiple_of(QK_K));
+        let (kind, data) = match known {
+            Some(k) => (k, data),
+            None => {
+                let all = floats(kind, &data)?;
+                // Numbers from elsewhere, such as MXFP8, often have no more digits than half of the memory can hold.
+                if kind == 0 && all.iter().all(|v| v.to_bits() & 0xffff == 0) {
+                    (WeightKind::BF16, all.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect())
+                } else {
+                    (WeightKind::F32, all.iter().flat_map(|v| v.to_le_bytes()).collect())
                 }
             }
-            _ => Store::Floats(floats(kind, &data)?),
         };
-        if matches!(&store, Store::Floats(f) if f.len() != cols * rows) || cols * rows == 0 {
-            return Err(bad("matrix has the wrong size"));
-        }
+        let view = MatrixView::new(kind, rows, cols, &data).filter(|v| v.data.len() == data.len()).ok_or_else(|| bad("matrix has the wrong size"))?;
+        let store = match PackedMatrix::pack(view, usize::MAX) {
+            Some(tiles) => Store::Tiles(tiles),
+            None => Store::Raw(kind, data),
+        };
         Ok(Self { cols, rows, store })
     }
     pub fn cols(&self) -> usize {
@@ -52,14 +55,15 @@ impl Matrix {
     }
 
     pub(super) fn mul_transposed_blocks(&self, x: &[f32]) -> Result<Vec<f32>> {
-        let Store::Floats(w) = &self.store else { return Err(bad("expected decoded blocks")) };
+        let Store::Raw(WeightKind::F32, w) = &self.store else { return Err(bad("expected decoded blocks")) };
         if self.cols != 32 || x.is_empty() || !self.rows.is_multiple_of(x.len()) {
             return Err(bad("invalid transposed block shape"));
         }
+        let w = w.as_chunks::<4>().0;
         let mut y = vec![0.; self.rows / x.len() * 32];
         parallel::chunks(&mut y, 32, |i, out| {
             for (block, &v) in w[i * x.len() * 32..].chunks_exact(32).zip(x) {
-                for (o, &a) in out.iter_mut().zip(block) { *o += a * v; }
+                for (o, &a) in out.iter_mut().zip(block) { *o += f32::from_le_bytes(a) * v; }
             }
         });
         Ok(y)
@@ -68,32 +72,20 @@ impl Matrix {
     /// The products with the rows of `x`, one after the other.
     pub fn mul(&self, x: &[f32]) -> Vec<f32> {
         assert!(x.len().is_multiple_of(self.cols), "matrix input has the wrong width");
-        let mut y = vec![0.0; x.len() / self.cols * self.rows];
-        if let Store::Floats(w) = &self.store {
-            const ROWS: usize = 64;
-            let per = self.rows.div_ceil(ROWS);
-            let mut parts: Vec<&mut [f32]> = y.chunks_mut(self.rows).flat_map(|y| y.chunks_mut(ROWS)).collect();
-            parallel::chunks(&mut parts, 1, |i, part| {
-                let (x, first) = (&x[i / per * self.cols..][..self.cols], i % per * ROWS);
-                for (y, w) in part[0].iter_mut().zip(w[first * self.cols..].chunks_exact(self.cols)) {
-                    *y = dot_f32(w, x);
-                }
-            });
-            return y;
-        }
-        let codes: Vec<Vec<BlockQ8K>> = x.chunks_exact(self.cols).map(quantize_q8_k_vec).collect();
+        let coded = !matches!(self.store, Store::Raw(kind, _) if !kind.coded());
+        let codes: Vec<Vec<BlockQ8K>> = x.chunks_exact(self.cols).map(|x| if coded { quantize_q8_k_vec(x) } else { vec![] }).collect();
         let codes: Vec<&[BlockQ8K]> = codes.iter().map(Vec::as_slice).collect();
-        let mut outs: Vec<&mut [f32]> = y.chunks_exact_mut(self.rows).collect();
         match &self.store {
-            Store::Tiles(t) => t.matmul_q8k(&codes, &mut outs),
+            Store::Tiles(t) => {
+                let mut y = vec![0.0; codes.len() * self.rows];
+                t.matmul_q8k(&codes, &mut y.chunks_exact_mut(self.rows).collect::<Vec<_>>());
+                y
+            }
             Store::Raw(kind, data) => {
                 let view = MatrixView::new(*kind, self.rows, self.cols, data).expect("checked when it was made");
-                let xs: Vec<&[f32]> = x.chunks_exact(self.cols).collect();
-                packed::matmul(view, &codes, &xs, &mut outs);
+                products(&[Product::new(view, &codes, &x.chunks_exact(self.cols).collect::<Vec<_>>(), false)]).remove(0)
             }
-            Store::Floats(_) => unreachable!(),
         }
-        y
     }
 }
 
@@ -127,6 +119,13 @@ mod tests {
             assert!(y.iter().zip(&exact[t * rows..]).all(|(a, b)| (a - b).abs() < 0.5), "{t}");
             assert!(odd.mul(&x)[t * (rows - 1)..][..rows - 1].iter().zip(&exact[t * rows + 1..]).all(|(a, b)| (a - b).abs() < 0.5));
         }
+        // Few digits need only half of the memory.
+        let short: Vec<f32> = w.iter().map(|v| (v * 60.0) / 64.0).collect();
+        let halves = |of: fn(f32) -> u16| short.iter().flat_map(|&v| of(v).to_le_bytes()).collect::<Vec<u8>>();
+        let all = [(0, bytes(&short)), (1, halves(crate::quant::half::from_f32)), (30, halves(|v| (v.to_bits() >> 16) as u16))];
+        let all = all.map(|(kind, data)| Matrix::new(kind, cols, rows, data).unwrap());
+        assert!(matches!(&all.each_ref().map(|m| &m.store), [Store::Raw(WeightKind::BF16, _), Store::Raw(WeightKind::F16, _), Store::Raw(WeightKind::BF16, _)]));
+        assert!(all[0].mul(&x) == all[1].mul(&x) && all[0].mul(&x) == all[2].mul(&x));
         assert!(Matrix::new(0, 4, 4, vec![0; 60]).is_err() && Matrix::new(5, 256, 1, vec![0; 50]).is_err());
     }
 }

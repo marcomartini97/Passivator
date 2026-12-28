@@ -1,0 +1,94 @@
+//! Arithmetic shared by native device code and the SPIR-V builder. A value is either a
+//! register (Oxide) or the ID of an instruction (Vulkan). The caller schedules memory
+//! accesses and reductions to suit the device.
+use core::ops::{Add, Div, Mul, Neg, Sub};
+
+pub(crate) trait Real:
+    Copy + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> + Div<Output = Self> + Neg<Output = Self>
+{
+    fn number(self, value: f32) -> Self;
+    fn exp2(self) -> Self;
+    fn log2(self) -> Self;
+    fn rsqrt(self) -> Self;
+    fn cos_sin(self) -> (Self, Self);
+    fn greater(self, other: Self, yes: Self, no: Self) -> Self;
+}
+
+#[inline(always)]
+pub(crate) fn exp<F: Real>(x: F) -> F {
+    (x * x.number(core::f32::consts::LOG2_E)).exp2()
+}
+
+#[inline(always)]
+pub(crate) fn sigmoid<F: Real>(x: F) -> F {
+    let one = x.number(1.);
+    one / (one + exp(-x))
+}
+
+#[inline(always)]
+pub(crate) fn activate<F: Real>(x: F, logistic: bool, share: F, scale: F) -> F {
+    let v = share * x;
+    let factor = scale * sigmoid(v);
+    if logistic { factor } else { factor * v }
+}
+
+#[inline(always)]
+pub(crate) fn gated<F: Real>(x: F, gate: F, base: Option<F>) -> F {
+    let y = x * sigmoid(gate);
+    if let Some(b) = base { y + b } else { y }
+}
+
+#[inline(always)]
+pub(crate) fn swiglu<F: Real>(gate: F, up: F, cap: F) -> F {
+    let zero = cap.number(0.);
+    let gate = cap.greater(zero, gate.greater(cap, cap, gate), gate);
+    let up = cap.greater(zero, up.greater(cap, cap, (-cap).greater(up, -cap, up)), up);
+    gate / (gate.number(1.) + exp(-gate)) * up
+}
+
+#[inline(always)]
+pub(crate) fn rotate<F: Real>((c, s): (F, F), u: F, v: F) -> (F, F) {
+    (c * u - s * v, s * u + c * v)
+}
+
+#[inline(always)]
+pub(crate) fn rms_scale<F: Real>(squares: F, width: F, epsilon: F) -> F {
+    (squares / width + epsilon).rsqrt()
+}
+
+#[inline(always)]
+pub(crate) fn normalize<F: Real>(x: F, scale: F, gain: F) -> F {
+    x * (scale * gain)
+}
+
+#[inline(always)]
+pub(crate) fn layer_norm<F: Real>(x: F, mean: F, scale: F, gain: F, bias: F) -> F {
+    (x - mean) * scale * gain + bias
+}
+
+/// Rescale the accumulated sum to the new peak before adding this token.
+/// The same two multipliers update every channel of the weighted value.
+#[inline(always)]
+pub(crate) fn online<F: Real>(score: F, peak: F, total: F) -> (F, F, F, F) {
+    let next = score.greater(peak, score, peak);
+    let old = exp(peak - next);
+    let new = exp(score - next);
+    (next, total * old + new, old, new)
+}
+
+/// Deterministic 23-bit variate for one token. All products wrap at 32 bits.
+#[inline(always)]
+pub(crate) fn noise_bits<U>(seed: U, i: U, word: impl Fn(u32) -> U) -> U
+where U: Copy + Mul<Output = U> + core::ops::BitXor<Output = U> + core::ops::Shr<usize, Output = U> {
+    let mut v = i * word(0x9e3779b1) ^ seed * word(0x7f4a7c15);
+    v = (v ^ (v >> 16)) * word(0x85ebca77);
+    v = (v ^ (v >> 13)) * word(0xc2b2ae3d);
+    (v ^ (v >> 16)) >> 9
+}
+
+#[inline(always)]
+pub(crate) fn gumbel<F: Real>(bits: F) -> F {
+    let u = (bits + bits.number(0.5)) / bits.number(8388608.);
+    let ln2 = bits.number(core::f32::consts::LN_2);
+    -(-u.log2() * ln2).log2() * ln2
+}

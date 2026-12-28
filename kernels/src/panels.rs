@@ -8,7 +8,7 @@
 #![feature(f16)]
 #![allow(unsafe_op_in_unsafe_fn, clippy::too_many_arguments)]
 use common::*;
-use cuda_device::{float::*, shared::SharedArray, thread, warp, wmma::mma_m16n8k8_f32_f16};
+use crate::common::device::{float::*, shared::SharedArray, local_id, group_id, barrier, subgroup, wmma::mma_m16n8k8_f32_f16};
 use packed::*;
 use tile::*;
 mod common;
@@ -39,7 +39,7 @@ fn paired(n: usize) -> usize {
 /// The `rows` rows of `x` in panels, with zeros up to `all` rows.
 #[unsafe(no_mangle)]
 pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_input_panels(x: *const f32, out: *mut u64, cols: u32, rows: u32, all: u32) {
-    let (at, cols) = ((thread::blockIdx_x() * 256 + thread::threadIdx_x()) as usize, cols as usize);
+    let (at, cols) = ((group_id() * 256 + local_id()) as usize, cols as usize);
     let (row, col) = (paired(at / 2 / (cols / 4) * 2 + at % 2), at / 2 % (cols / 4) * 4);
     if row < all as usize {
         let v = if row < rows as usize { four((*(x.add(row * cols + col) as *const Four)).0) } else { 0 };
@@ -53,8 +53,8 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_input_panels(x: *
 pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_weight_panels(
     w: *const u8, out: *mut u64, cols: u32, rows: u32, all: u32, stride: u32, kind: u32,
 ) {
-    let (id, cols) = (thread::threadIdx_x() as usize, cols as usize);
-    let (warp, lane, parts) = (thread::blockIdx_x() as usize * 8 + id / 32, id % 32, cols.div_ceil(256));
+    let (id, cols) = (local_id() as usize, cols as usize);
+    let (warp, lane, parts) = (group_id() as usize * 8 + id / 32, id % 32, cols.div_ceil(256));
     let (row, part) = (paired(warp / 2 / parts * 2 + warp % 2), warp / 2 % parts);
     if row >= all as usize {
         return;
@@ -111,7 +111,7 @@ unsafe fn sums_of(w: *const u64, x: *const u64, steps: usize, [mut step, end]: [
 pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_panel_product(
     w: *const u64, x: *const u64, y: *mut f32, cols: u32, height: u32, rows: u32, pitch: u32,
 ) {
-    let (lane, steps, at) = (thread::threadIdx_x() as usize, cols as usize / WIDE, corner(thread::blockIdx_x(), rows));
+    let (lane, steps, at) = (local_id() as usize, cols as usize / WIDE, corner(group_id(), rows));
     let sums = sums_of(w, x, steps, [0, steps], at, lane);
     unrolled!(i < A, { put(&sums[i], i, y, at, [height, rows, pitch], lane); });
 }
@@ -120,7 +120,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_panel_product(
 pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_panel_split(
     w: *const u64, x: *const u64, y: *mut f32, cols: u32, height: u32, rows: u32, pitch: u32,
 ) {
-    let (id, steps, at) = (thread::threadIdx_x() as usize, cols as usize / WIDE, corner(thread::blockIdx_x(), rows));
+    let (id, steps, at) = (local_id() as usize, cols as usize / WIDE, corner(group_id(), rows));
     let (warp, lane) = (id / 32, id % 32);
     let sums = sums_of(w, x, steps, [steps * warp / SPLIT, steps * (warp + 1) / SPLIT], at, lane);
     together(sums, y, at, [height, rows, pitch], warp, lane);
@@ -137,7 +137,7 @@ const HEADS: usize = A;
 // SAFETY: ops::index_panels checks `rows * heads * 128` values of `q` and room for `all * 4` rows in `out`.
 #[unsafe(no_mangle)]
 pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_index_queries(q: *const f32, out: *mut u64, heads: u32, stride: u32, rows: u32, all: u32) {
-    let at = (thread::blockIdx_x() * 256 + thread::threadIdx_x()) as usize;
+    let at = (group_id() * 256 + local_id()) as usize;
     let (row, col) = (paired(at / 2 / (KEYS / 4) * 2 + at % 2), at / 2 % (KEYS / 4) * 4);
     if row < all as usize * HEADS {
         let (token, head) = (row / 64 * 16 + row % 16, row % 64 / 16);
@@ -155,8 +155,8 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_index_queries(q: 
 pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_index_panels(
     q: *const u64, weights: *const f32, keys: *const u64, out: *mut f32, heads: u32, stride: u32, start: u32, count: u32, ratio: u32, rows: u32, all: u32, more: u32,
 ) {
-    let (lane, steps) = (thread::threadIdx_x() as usize, KEYS / WIDE);
-    let [top, left] = corner(thread::blockIdx_x(), rows.div_ceil(16) * 64);
+    let (lane, steps) = (local_id() as usize, KEYS / WIDE);
+    let [top, left] = corner(group_id(), rows.div_ceil(16) * 64);
     let sums = sums_of(keys, q, steps, [0, steps], [top, left], lane);
     let (g, l, scale) = (lane / 4, lane % 4, rsqrt_approx_f32((all as usize * KEYS) as f32));
     unrolled!(u < 2, {
@@ -220,7 +220,7 @@ unsafe fn eight(p: *const u8, c: usize, format: u32, level: f32) -> [f32; 8] {
     let (mask, top) = ((1u32 << bits) - 1, (1i32 << (bits - 1)) - 1);
     unrolled!(i < 8, {
         let code = (w >> (i * bits)) as u32 & mask;
-        v[i] = scale * if kind == 2 { (code as i32 - top) as f32 } else { warp::shuffle_f32_sync(u32::MAX, level, code) };
+        v[i] = scale * if kind == 2 { (code as i32 - top) as f32 } else { subgroup::shuffle(level, code) };
     });
     v
 }
@@ -287,7 +287,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_attend_lists(
 /// weights and values, wants its first operand. That one has value `p` of eight groups at a time.
 #[inline(always)]
 unsafe fn lists<const C: usize>(x: Lists) {
-    let (block, lane, n) = (thread::blockIdx_x(), thread::threadIdx_x() as usize, 32 * C);
+    let (block, lane, n) = (group_id(), local_id() as usize, 32 * C);
     let (block, part) = (block / x.parts, block % x.parts);
     let (row, own, sharing) = (block / x.kv_heads, block % x.kv_heads, (x.heads / x.kv_heads) as usize);
     let (g, t) = (lane / 4, lane % 4);
@@ -340,7 +340,7 @@ unsafe fn lists<const C: usize>(x: Lists) {
             });
             let mut most = if dots[2 * u] > dots[2 * u + 1] { dots[2 * u] } else { dots[2 * u + 1] };
             unrolled!(i < 2, {
-                let other = warp::shuffle_f32_sync(u32::MAX, most, lane as u32 ^ (1 << i));
+                let other = subgroup::shuffle(most, lane as u32 ^ (1 << i));
                 most = if other > most { other } else { most };
             });
             if most > peak[u] {
@@ -354,7 +354,7 @@ unsafe fn lists<const C: usize>(x: Lists) {
             unrolled!(c < C / 2, { unrolled!(p < 8, { unrolled!(i < 4, { acc[c][p][i] *= old[i / 2]; }); }); });
         }
         let weights = [two(w[0], w[1]), two(w[2], w[3])];
-        let of = |j: usize| x.v.add(place(warp::shuffle_f32_sync(u32::MAX, f32::from_bits(token), 4 * j as u32).to_bits()) * v_size);
+        let of = |j: usize| x.v.add(place(subgroup::shuffle(f32::from_bits(token), 4 * j as u32).to_bits()) * v_size);
         let (a, b) = (of(2 * t), of(2 * t + 1));
         unrolled!(c < C / 2, {
             let (a, b) = (eight(a, 8 * c + g, x.formats[1], v_level), eight(b, 8 * c + g, x.formats[1], v_level));
@@ -364,7 +364,7 @@ unsafe fn lists<const C: usize>(x: Lists) {
     }
     unrolled!(u < 2, {
         let mut all = total[u];
-        unrolled!(i < 2, { all += warp::shuffle_f32_sync(u32::MAX, all, lane as u32 ^ (1 << i)); });
+        unrolled!(i < 2, { all += subgroup::shuffle(all, lane as u32 ^ (1 << i)); });
         if there[u] {
             let head = first + (g + 8 * u) * n;
             let (out, by) = if x.parts == 1 { (x.out.add(head), 1. / all) } else { (x.out.add((head / n * x.parts as usize + part as usize) * (n + 2)), 1.) };
@@ -412,7 +412,7 @@ unsafe fn latents<const FORMAT: u32>(
     heads: u32, apart: u32, chunk: u32, format: u32, start: u32, window: u32, count: u32,
 ) {
     let format = if FORMAT == u32::MAX { format } else { FORMAT };
-    let (block, id) = (thread::blockIdx_x() as usize, thread::threadIdx_x() as usize);
+    let (block, id) = (group_id() as usize, local_id() as usize);
     let (warp, lane, groups) = (id / 32, id % 32, (heads as usize).div_ceil(16));
     let (row, first) = (block / groups, block % groups * 16);
     let (g, t) = (lane / 4, lane % 4);
@@ -468,7 +468,7 @@ unsafe fn latents<const FORMAT: u32>(
             let j = 2 * t + k;
             *dots.add((8 * warp + j) * 16 + g + 8 * u) = if mine + (j as u32) < tokens { found[2 * u + k] * scale } else { f32::NEG_INFINITY };
         }); });
-        thread::sync_threads();
+        barrier();
         let mut old = [1f32; 2];
         unrolled!(u < 2, {
             let mut most = f32::NEG_INFINITY;
@@ -477,7 +477,7 @@ unsafe fn latents<const FORMAT: u32>(
                 most = if v > most { v } else { most };
             }); });
             unrolled!(i < 2, {
-                let other = warp::shuffle_f32_sync(u32::MAX, most, lane as u32 ^ (1 << i));
+                let other = subgroup::shuffle(most, lane as u32 ^ (1 << i));
                 most = if other > most { other } else { most };
             });
             if most > peak[u] {
@@ -504,13 +504,13 @@ unsafe fn latents<const FORMAT: u32>(
                 unrolled!(p < 8, { acc[c][p] = mma_m16n8k8_f32_f16(acc[c][p], weights, two(x[p], y[p])); });
             });
         });
-        thread::sync_threads();
+        barrier();
         from += STEP as u32;
     }
     unrolled!(u < 2, {
         // The four lanes of a head have weights of different tokens, and the first that of finding nothing.
         let mut all = total[u];
-        unrolled!(i < 2, { all += warp::shuffle_f32_sync(u32::MAX, all, lane as u32 ^ (1 << i)); });
+        unrolled!(i < 2, { all += subgroup::shuffle(all, lane as u32 ^ (1 << i)); });
         if there[u] {
             let to = out.add(at(u) * 512 + warp * VALUES);
             unrolled!(c < VALUES / 64, { unrolled!(p < 8, { unrolled!(k < 2, {
