@@ -148,7 +148,7 @@ For Vulkan alone, step 2 and the additional parts of step 1 are not needed. The 
 
 ### Windows
 
-Install [rustup](https://rustup.rs) with the C++ build tools that it asks for, then in the folder of Passivator:
+Install [rustup](https://rustup.rs) with the C++ build tools that it asks for, and [Git for Windows](https://gitforwindows.org), whose shell starts the compiler of the kernels. For CUDA, also follow the [Windows guide of Oxide](https://github.com/NVIDIA/cuda-rust/blob/main/cuda-oxide/cuda-oxide-book/getting-started/windows.md) for the CUDA Toolkit, LLVM and `libffi`, then do steps 1 and 2 above in a developer PowerShell with the variables of that guide. Step 2 then puts `rustc_codegen_cuda.dll` in `%USERPROFILE%\.cargo\cuda-oxide`. After that, any terminal can build Passivator in its own folder:
 
 ```sh
 rustup toolchain install 1.99.1
@@ -159,7 +159,7 @@ The program is `target\release\passivator.exe`. The build looks for the drivers 
 
 | Backend | Needs |
 |---|---|
-| CUDA | `nvcuda.dll` of the NVIDIA driver, and the kernels from a build on Linux: copy its folder `target/oxide` to the same place. They must be from the same source, and are the same for both systems |
+| CUDA | `nvcuda.dll` of the NVIDIA driver, and Oxide from step 2. Without Oxide, the kernels of a build on another machine do as well: copy its folder `target/oxide` to the same place. They must be from the same source, and are the same for both systems |
 | Vulkan | `vulkan-1.dll`, which comes with the graphics driver |
 
 Linux can also build it, with MinGW-w64 and `rustup target add x86_64-pc-windows-gnu --toolchain 1.99.1`:
@@ -174,7 +174,7 @@ What differs on Windows:
 
 - Sessions over Unix sockets are not available.
 - With the usual NVIDIA driver (WDDM), CUDA does not let the GPU wait for experts that the CPU runs. The CPU then chooses the experts of each layer, which can be slower if they do not all fit in VRAM.
-- It was tested with Wine on the CPU and with Vulkan, but not yet on Windows itself, and CUDA not at all.
+- CUDA and Vulkan passed the tests on Windows 11 with one RTX 2080 SUPER. The CPU and Vulkan were also tested with Wine.
 
 ## Running
 

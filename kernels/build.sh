@@ -8,7 +8,7 @@ if command -v flock >/dev/null; then
     exec 9>lock
     flock 9
 fi
-oxide="$HOME/.cargo/cuda-oxide/librustc_codegen_cuda.so"
+oxide="${1:-$HOME/.cargo/cuda-oxide/librustc_codegen_cuda.so}"
 # Which compiler this is, by size and date. Another one compiles everything again, also an older one.
 compiler=$(stat -L -c '%s %Y' "$oxide")
 export RUSTC_BOOTSTRAP=1 CUDA_OXIDE_DEVICE_ARCH=sm_75

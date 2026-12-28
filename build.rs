@@ -24,16 +24,29 @@ fn library(name: &str) -> Option<PathBuf> {
     dirs.extend(["/usr/lib", "/usr/lib64", "/usr/lib/x86_64-linux-gnu", "/usr/local/lib", "/usr/lib/wsl/lib"].map(PathBuf::from));
     dirs.into_iter().map(|d| d.join(name)).find(|p| p.exists())
 }
-/// Whether all kernels are there already, compiled on another machine. Oxide needs Linux.
+/// Whether all kernels are there already, compiled on another machine.
 fn compiled() -> bool {
     let script = std::fs::read_to_string("kernels/build.sh").unwrap_or_default();
     let mut names = script.lines().filter_map(|l| l.strip_prefix("start ")?.split(' ').next()).peekable();
     names.peek().is_some() && names.all(|n| Path::new("target/oxide").join(n).join(format!("{n}.ptx")).exists())
 }
-/// The compiler of the kernels.
+/// The compiler of the kernels, without backslashes, which a shell may read as escapes.
 fn oxide() -> Option<PathBuf> {
-    let path = Path::new(&env::var_os("HOME")?).join(".cargo/cuda-oxide/librustc_codegen_cuda.so");
-    path.exists().then_some(path)
+    let path = if cfg!(windows) {
+        format!("{}/.cargo/cuda-oxide/rustc_codegen_cuda.dll", env::var("USERPROFILE").ok()?.replace('\\', "/"))
+    } else {
+        format!("{}/.cargo/cuda-oxide/librustc_codegen_cuda.so", env::var("HOME").ok()?)
+    };
+    Some(PathBuf::from(path)).filter(|p| p.exists())
+}
+/// The shell for `kernels/build.sh`. Windows has the one of Git, whose installer puts only `git` in the path.
+fn shell() -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return Some("sh".into());
+    }
+    let path = env::var_os("PATH")?;
+    let git = env::split_paths(&path).filter(|d| d.join("git.exe").exists()).filter_map(|d| Some(d.parent()?.join("bin/sh.exe")));
+    git.chain(env::split_paths(&path).map(|d| d.join("sh.exe"))).find(|p| p.exists())
 }
 /// Whether all that a backend needs is there. If not, a warning says what is missing.
 fn complete(backend: &str, needs: &[(&str, Option<PathBuf>)]) -> bool {
@@ -54,17 +67,19 @@ fn main() {
         println!("cargo:rustc-cfg=backend=\"vulkan\"");
     }
     let cuda = driver(["nvcuda.dll", "libcuda.so"]);
-    if cfg!(windows) {
-        // It must be there for Cargo to see when the kernels arrive.
+    let (oxide, shell) = (oxide(), shell());
+    if cfg!(windows) && (oxide.is_none() || shell.is_none()) {
+        // Kernels from another machine do as well. The folder must be there for Cargo to see when they arrive.
         let _ = std::fs::create_dir_all("target/oxide");
         println!("cargo:rerun-if-changed=target/oxide");
         let kernels = compiled().then(|| PathBuf::from("target/oxide"));
-        if complete("cuda", &[cuda, ("target/oxide with the kernels from a build on Linux", kernels)]) {
+        let needed = if oxide.is_none() { "the Oxide compiler" } else { "the shell of Git for Windows" };
+        if complete("cuda", &[cuda, (needed, kernels)]) {
             println!("cargo:rustc-cfg=backend=\"cuda\"");
         }
-    } else if complete("cuda", &[cuda, ("the Oxide compiler", oxide())]) {
+    } else if complete("cuda", &[cuda, ("the Oxide compiler", oxide.clone())]) {
         // Oxide writes its commit beside the compiler, but not after every kind of setup.
-        let commit = oxide().map(|p| p.with_file_name("source-rev.txt"));
+        let commit = oxide.as_ref().map(|p| p.with_file_name("source-rev.txt"));
         if let Some(commit) = commit.as_ref().filter(|p| p.exists()) {
             println!("cargo:rerun-if-changed={}", commit.display());
         }
@@ -73,7 +88,7 @@ fn main() {
             Some(c) => println!("cargo:warning=the Oxide compiler is of commit {}, but the kernels are developed with {OXIDE}", c.trim()),
             None => println!("cargo:warning=the commit of the Oxide compiler is unknown. The kernels are developed with {OXIDE}"),
         }
-        let built = Command::new("sh").arg("kernels/build.sh").status().expect("start Oxide").success();
+        let built = Command::new(shell.expect("a shell")).arg("kernels/build.sh").args(oxide).status().expect("start Oxide").success();
         assert!(built, "the kernels did not compile");
         println!("cargo:rustc-cfg=backend=\"cuda\"");
     }

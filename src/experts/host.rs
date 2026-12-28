@@ -254,7 +254,7 @@ impl Cache {
     pub fn memory_from(&self, source: &Arc<crate::sys::pool::Source>) {
         self.pools.iter().for_each(|p| p.memory_from(source.clone()));
     }
-    #[cfg(any(test, backend = "cuda"))]
+    #[cfg(any(test, backend = "cuda", backend = "vulkan"))]
     /// Each pool is capped at the number of matrices in its size class.
     pub(crate) fn fits_all(&self, matrices: usize) -> bool {
         self.pools.iter().map(|p| p.count()).sum::<usize>() == matrices
