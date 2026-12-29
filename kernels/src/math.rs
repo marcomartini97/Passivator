@@ -76,19 +76,27 @@ pub(crate) fn online<F: Real>(score: F, peak: F, total: F) -> (F, F, F, F) {
     (next, total * old + new, old, new)
 }
 
-/// Deterministic 23-bit variate for one token. All products wrap at 32 bits.
+/// Deterministic 32-bit variate for one token. All products wrap at 32 bits.
 #[inline(always)]
 pub(crate) fn noise_bits<U>(seed: U, i: U, word: impl Fn(u32) -> U) -> U
 where U: Copy + Mul<Output = U> + core::ops::BitXor<Output = U> + core::ops::Shr<usize, Output = U> {
     let mut v = i * word(0x9e3779b1) ^ seed * word(0x7f4a7c15);
     v = (v ^ (v >> 16)) * word(0x85ebca77);
     v = (v ^ (v >> 13)) * word(0xc2b2ae3d);
-    (v ^ (v >> 16)) >> 9
+    v ^ (v >> 16)
 }
 
+/// High noise is what lets an unlikely token win, and there are hundreds of thousands of those. It comes from the low `bits`,
+/// where floats are precise. The fast logarithms of GPUs are not, close to one: with them tokens that should come up
+/// twice in a thousand draws did so nine times.
 #[inline(always)]
 pub(crate) fn gumbel<F: Real>(bits: F) -> F {
-    let u = (bits + bits.number(0.5)) / bits.number(8388608.);
-    let ln2 = bits.number(core::f32::consts::LN_2);
-    -(-u.log2() * ln2).log2() * ln2
+    let (one, ln2) = (bits.number(1.), bits.number(core::f32::consts::LN_2));
+    // A little less than 2^-32, so that the highest bits stay below one.
+    let u = (bits + bits.number(0.5)) * bits.number(f32::from_bits(0x2f7f_ffff));
+    // -ln(1 - u), for low `u` as a series.
+    let term = |n: f32, rest: F| one / bits.number(n) + u * rest;
+    let near = u * (one + u * term(2., term(3., term(4., term(5., one / bits.number(6.))))));
+    let wait = u.greater(bits.number(0.0625), -(one - u).log2() * ln2, near);
+    -wait.log2() * ln2
 }

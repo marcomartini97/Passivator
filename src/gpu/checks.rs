@@ -655,6 +655,30 @@ fn expert_routing_and_weighting() {
 }
 
 #[test]
+#[ignore = "requires a GPU"]
+fn unlikely_tokens_are_drawn_as_often_as_their_share() {
+    let e = Engine::new(0).unwrap();
+    const TAIL: usize = 240_000;
+    const DRAWS: usize = 20_000;
+    // The share of all unlikely tokens together. The first is so small that not one may ever be drawn.
+    for share in [1e-9f64, 0.002, 0.01, 0.05, 0.3] {
+        let mut scores = vec![(share / (1. - share) / TAIL as f64).ln() as f32; TAIL + 1];
+        scores[100_003] = 0.;
+        let (scores, mut seed, mut drawn) = (e.upload(&scores).unwrap(), 12345u32, 0);
+        for _ in 0..DRAWS / 8 {
+            let all: Vec<_> = (0..8).map(|_| {
+                seed = seed.wrapping_add(0x9e3779b9);
+                (&scores, Sampling { temperature: 1., seed })
+            }).collect();
+            drawn += e.sample_each(&all).unwrap().into_iter().filter(|&t| t != 100_003).count();
+        }
+        let want = share * DRAWS as f64;
+        println!("share {share}: {drawn} drawn, {want:.1} expected");
+        assert!((drawn as f64 - want).abs() <= 5. * want.sqrt(), "share {share}: {drawn} drawn, {want:.1} expected");
+    }
+}
+
+#[test]
 #[ignore = "requires GPU"]
 fn device_sampling_controls() {
     let e = Engine::new(0).unwrap();
