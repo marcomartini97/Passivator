@@ -1,6 +1,6 @@
 //! Routed experts on the device. The most used ones stay in slots (`experts::vram`), and the CPU runs the others meanwhile.
 use super::units::{Shares, Unit, WEIGHTS, bytes, fits};
-use super::{Engine, Team, Vector, compute::small, driver::Buffer, kernels::{Shader, Side}, readable, shader::{Epilogue, PANELS_FROM}};
+use super::{Engine, Team, Vector, compute::small, driver::Buffer, kernels::{Shader, Side}, readable, shader::{self, Epilogue, PANELS_FROM}};
 use crate::{
     engine::compute::{Activation, bad},
     experts::{Id, stores::{AWAY, Beside, ExpertStore}, split::{Coordinator, HostBatch, HostPace, split}, routed::{Experts, Job, Form, Place, Routing}, vram::{self, Limits, Vram}},
@@ -13,15 +13,18 @@ use std::{cell::{Cell, RefCell}, io::Result, rc::Rc};
 // distinguishes buffers that need the IQ magnitude tables at word zero.
 fn shape(p: &Place) -> usize {
     let (first, down) = p.form.kinds();
-    p.layout().1 | usize::from(first.into_iter().chain([down]).any(|k| matches!(k, 16..=18)))
+    p.layout().1 | usize::from(first.into_iter().chain([down]).any(shader::tabled))
 }
 
-const GRID_BYTES: usize = (256 + 2 * (256 + 512)) * 4;
+/// Kernels load whole words, also the one after a value at the end of a matrix. Nothing stops such a read at the end of the buffer
+/// if they have its address, and there the memory may end as well.
+const BEHIND: usize = 256;
+const GRID_BYTES: usize = shader::GRID_WORDS as usize * 4;
 
 /// Memory for experts of a shape, and the byte of the first one. The tables before it come with `tables`.
 fn allocate(e: &Engine, shape: usize, n: usize, recycle: bool) -> Result<(Buffer, usize)> {
     let prefix = (shape & 1) * GRID_BYTES;
-    let size = (shape & !1).checked_mul(n).and_then(|s| s.checked_add(prefix)).ok_or_else(|| bad("expert block too large"))?;
+    let size = (shape & !1).checked_mul(n).and_then(|s| s.checked_add(prefix + BEHIND)).ok_or_else(|| bad("expert block too large"))?;
     let b = if recycle { e.0.allocate_unused(size)? } else { e.0.allocate(size, false)? };
     let tables = tables(shape);
     if !recycle && !tables.is_empty() {
@@ -31,11 +34,14 @@ fn allocate(e: &Engine, shape: usize, n: usize, recycle: bool) -> Result<(Buffer
 }
 /// The magnitudes of the IQ grids, for the shapes that need them.
 fn tables(shape: usize) -> Vec<u8> {
-    use crate::quant::iq::{THREE_256, TWO_256, TWO_512};
+    use crate::quant::{grids::{ONE_2048, THREE_512, TWO_1024}, iq::{THREE_256, TWO_256, TWO_512}};
     if shape & 1 == 0 {
         return vec![];
     }
-    THREE_256.iter().flat_map(|&v| (v as u32).to_le_bytes()).chain(TWO_256.iter().chain(&TWO_512).flat_map(|v| v.to_le_bytes())).collect()
+    // `shader::GRID_WORDS` and the words before it say where each starts.
+    let eights = TWO_256.iter().chain(&TWO_512).flat_map(|v| v.to_le_bytes());
+    let entries = TWO_1024.iter().chain(&THREE_512).chain(&ONE_2048).flat_map(|v| v.to_le_bytes());
+    THREE_256.iter().flat_map(|&v| (v as u32).to_le_bytes()).chain(eights).chain(entries).collect()
 }
 
 /// Sends experts of one layer to the device, each to its own byte, after `tables` at the start.
@@ -108,6 +114,15 @@ impl vram::Device for Card<'_> {
         self.team.trim(i)
     }
 }
+/// Whether one kernel can run a step of all chosen experts, which it finds by address.
+fn reads_far(e: &Engine, p: &Place, r: &Routing) -> bool {
+    if !e.0.far() || matches!(p.form, Form::Exl3 { .. }) {
+        return false;
+    }
+    let (first, down) = p.form.kinds();
+    let (latent, width) = (r.latent as u32, r.width as u32);
+    first.into_iter().all(|k| shader::by_rows(k, latent, width)) && shader::by_rows(down, width, latent)
+}
 /// Whether kernels can read an expert.
 fn runs(p: &Place) -> bool {
     match &p.form {
@@ -117,7 +132,7 @@ fn runs(p: &Place) -> bool {
         }
         form => {
             let (first, down) = form.kinds();
-            first.into_iter().chain([down]).all(|k| readable(k) || matches!(k, 16..=18 | 39))
+            first.into_iter().chain([down]).all(|k| readable(k) || shader::tabled(k) || k == 39)
         }
     }
 }
@@ -232,11 +247,17 @@ impl Resident {
             let mut blocks = Vec::new();
             let first = all.place(layer, 0);
             let layout = first.layout();
-            let mut whole = true;
+            let (mut whole, mut alike) = (true, true);
+            let mut addresses = vec![];
             for id in 0..r.per_layer {
                 let p = all.place(layer, id);
+                let same = p.form == first.form && p.layout() == layout;
+                alike &= same;
+                let mut address = None;
                 let (block, at) = if let Some(s) = slot(id) {
-                    whole &= p.form == first.form && p.layout() == layout;
+                    whole &= same;
+                    address = self.blocks.borrow()[s.block].as_ref().and_then(|b| b.address());
+                    alike &= address.is_some();
                     if !blocks.contains(&s.block) {
                         blocks.push(s.block);
                     }
@@ -246,15 +267,20 @@ impl Resident {
                     (u32::MAX, 0)
                 };
                 data.extend([f32::from_bits(block), f32::from_bits(at), bias.get(id).copied().unwrap_or(0.)]);
+                addresses.extend(address.unwrap_or_default().map(f32::from_bits));
             }
-            tables.insert(layer, Table { version, whole, blocks, data: e.upload(&data)?, bias: bias.to_vec() });
+            data.append(&mut addresses);
+            tables.insert(layer, Table { version, whole, alike, blocks, data: e.upload(&data)?, bias: bias.to_vec() });
         }
         let t = &tables[&layer];
         let plan = t.plan(e, &r, scores)?;
+        let n = scores.elements() / r.per_layer;
+        // The device finds the experts of a single row by their addresses.
+        let far = n == 1 && t.alike && !t.blocks.is_empty() && reads_far(e, all.place(layer, 0), &r);
         if t.whole {
             during()?;
             let bank = Bank { e, table: t, plan: &plan, blocks: &self.blocks.borrow(), routing: r };
-            let result = bank.run(all.place(layer, 0), latent)?;
+            let result = if far { bank.chosen(all.place(layer, 0), latent)? } else { bank.run(all.place(layer, 0), latent)? };
             let ids = e.columns(&plan, 4, 3, 1)?;
             self.pending.borrow_mut().push((layer, ids));
             return Ok(result);
@@ -264,16 +290,31 @@ impl Resident {
         let choices = e.0.read_later(&[&pairs.0, &latent.0])?;
         // The device goes on with the independent mixer while they travel.
         during()?;
+        // Nor does it wait for the host to know which experts it has. It leaves the others out.
+        let made = if far {
+            let bank = Bank { e, table: t, plan: &plan, blocks: &self.blocks.borrow(), routing: r };
+            Some(bank.chosen(all.place(layer, 0), latent)?)
+        } else {
+            None
+        };
         e.0.flush()?;
         let mut choices = choices.wait()?;
         let mut rows = choices.split_off(pairs.elements());
-        let n = scores.elements() / r.per_layer;
         let picks = all.chosen(n, choices.as_chunks::<2>().0.iter().enumerate().map(|(i, pair)| {
             ((i / r.used) as u32, pair[1] as usize, pair[0])
         }));
         crate::experts::routed::count(&mut all.usage, layer, n, &picks);
         let (mut here, mut there): (Vec<_>, Vec<_>) = picks.iter().map(|(&id, on)| (id, on.as_slice())).partition(|j| slot(j.0).is_some());
         let kind = HostPace::kind(n);
+        if let Some(made) = made {
+            self.account(there.len(), 0);
+            if there.is_empty() {
+                return Ok(made);
+            }
+            let (y, took) = all.run(layer, &there, &rows)?;
+            self.learn(kind, &there, took);
+            return e.add(&made, &e.upload(&y)?);
+        }
         // Prompts send some of the others to the device, as many as it takes for both sides to end together. A single row does
         // not pay for a copy.
         if n > 1 && self.limit != 0 {
@@ -293,38 +334,48 @@ impl Resident {
                     slot(*id).is_some() && !matches!(all.place(layer, *id).form, Form::Exl3 { .. })
                 });
             if all_plain_decode {
-                // Single-token decode fast path: no zeroing pass, no pairs upload, no Gather/Capped/Scatter.
-                // Launch all up projections first so hazard-tracked barriers run them in parallel on the GPU.
-                let y = e.output(latent.elements())?;
-                let mut downs = Vec::with_capacity(here.len());
-                for (id, on) in &here {
+                // Single-token decode fast path: no zeroing pass, no pairs upload, no Gather/Scatter.
+                // The same step of all experts goes side by side, so that one barrier serves them all. Every result has
+                // a buffer of its own until the step has ended: to use one again would take a barrier, too.
+                let experts = here.iter().map(|(id, on)| {
                     let s = slot(*id).unwrap();
                     let b = blocks[s.block].as_deref().ok_or_else(|| bad("expert slot was freed"))?;
-                    let p = all.place(layer, *id);
-                    let (first, down) = p.form.kinds();
-                    let runs = p.layout().0;
-                    let mid = if let Some(&up) = first.get(1) {
-                        let a = e.output(r.width)?;
-                        let b_out = e.output(r.width)?;
-                        e.run(Shader::Product(first[0], Epilogue::Plain), &a.0, [b, &latent.0, &latent.0], small(r.width)?,
-                            &[small(r.latent)?, small(r.width)?, small((s.at + runs[0]) / 4)?, 1, 0])?;
-                        e.run(Shader::Product(up, Epilogue::Plain), &b_out.0, [b, &latent.0, &latent.0], small(r.width)?,
-                            &[small(r.latent)?, small(r.width)?, small((s.at + runs[1]) / 4)?, 1, 0])?;
-                        e.gated_sum(&a, &b_out, r.cap)?
+                    Ok((all.place(layer, *id), b, s.at, on[0].1))
+                }).collect::<Result<Vec<_>>>()?;
+                let mul = |(p, b, at): (&Place, &Buffer, usize), kind: u32, run: usize, x: &Vector, down: bool, epilogue: Epilogue, arg: f32| {
+                    let (cols, rows) = if down { (r.width, r.latent) } else { (r.latent, r.width) };
+                    let y = e.output(rows)?;
+                    let params = [small(cols)?, small(rows)?, small((at + p.layout().0[run]) / 4)?, 1, arg.to_bits()];
+                    e.run(Shader::Product(kind, epilogue), &y.0, [b, &x.0, &x.0], small(rows)?, &params)?;
+                    Ok::<_, std::io::Error>(y)
+                };
+                let firsts = experts.iter().map(|&(p, b, at, _)| {
+                    let (first, _) = p.form.kinds();
+                    Ok(if let Some(&up) = first.get(1) {
+                        let gate = mul((p, b, at), first[0], 0, latent, false, Epilogue::Plain, 0.)?;
+                        (gate, Some(mul((p, b, at), up, 1, latent, false, Epilogue::Plain, 0.)?))
                     } else {
-                        let a = e.output(r.width)?;
-                        e.run(Shader::Product(first[0], Epilogue::Capped), &a.0, [b, &latent.0, &latent.0], small(r.width)?,
-                            &[small(r.latent)?, small(r.width)?, small((s.at + runs[0]) / 4)?, 1, r.cap.to_bits()])?;
-                        a
-                    };
-                    downs.push((mid, b, s.at + runs[first.len()], down, on[0].1));
+                        (mul((p, b, at), first[0], 0, latent, false, Epilogue::Capped, r.cap)?, None)
+                    })
+                }).collect::<Result<Vec<_>>>()?;
+                let mids = firsts.iter().map(|(a, b)| match b {
+                    Some(b) => e.gated_sum(a, b, r.cap),
+                    None => Ok(a.clone()),
+                }).collect::<Result<Vec<_>>>()?;
+                let mut shares = experts.iter().zip(&mids).map(|(&(p, b, at, weight), x)| {
+                    let (first, down) = p.form.kinds();
+                    mul((p, b, at), down, first.len(), x, true, Epilogue::Scale, weight)
+                }).collect::<Result<Vec<_>>>()?;
+                // Sums of pairs, so that few steps wait for each other.
+                while shares.len() > 1 {
+                    shares = shares.chunks(2).map(|p| match p {
+                        [a, b] => e.add(a, b),
+                        _ => Ok(p[0].clone()),
+                    }).collect::<Result<_>>()?;
                 }
-                for (idx, (mid, b, at, down, weight)) in downs.into_iter().enumerate() {
-                    let epilogue = if idx == 0 { Epilogue::Scale } else { Epilogue::Accum };
-                    e.run(Shader::Product(down, epilogue), &y.0, [b, &mid.0, &mid.0], small(r.latent)?,
-                        &[small(r.width)?, small(r.latent)?, small(at / 4)?, 1, weight.to_bits()])?;
-                }
-                sum = Some(y);
+                sum = shares.pop();
+                // The device starts on them while the host records the next layer, or has the other experts.
+                e.0.flush()?;
             } else {
                 drop(blocks);
                 let mut late = vec![];
@@ -352,8 +403,6 @@ impl Resident {
         if there.is_empty() {
             return sum.ok_or_else(|| bad("a row without experts"));
         }
-        // The device goes on with its experts while the CPU has the others.
-        e.0.flush()?;
         let (y, took) = all.run(layer, &there, &rows)?;
         self.learn(kind, &there, took);
         let others = e.upload(&y)?;
@@ -632,6 +681,8 @@ fn abreast(e: &Engine, experts: &[(&Place, &Buffer, usize)], r: &Routing, rows: 
 
 struct Table {
     whole: bool,
+    /// All experts have the same formats, and those on the device an address, which `data` has after the rest.
+    alike: bool,
     version: u64,
     blocks: Vec<usize>,
     data: Vector,
@@ -685,8 +736,14 @@ impl Bank<'_> {
         had(Side::After, &y, s.svh_off, rows, 1)
     }
 
+    fn chosen(&self, p: &Place, x: &Vector) -> Result<Vector> {
+        let blocks = self.table.blocks.iter().map(|&i| self.blocks[i].as_deref().ok_or_else(|| bad("missing expert block"))).collect::<Result<Vec<_>>>()?;
+        chosen(self.e, self.table, self.plan, &blocks, &self.routing, p, x)
+    }
+
     fn run(&self, p: &Place, x: &Vector) -> Result<Vector> {
         let (e, r) = (self.e, self.routing);
+
         let y = if let Form::Exl3 { up, down } = p.form {
             let mid = e.capped(&self.exl3(up, x, r.latent, r.width, r.used)?, r.cap)?;
             self.exl3(down, &mid, r.width, r.latent, 1)?
@@ -714,6 +771,39 @@ impl Bank<'_> {
 }
 
 
+/// What the experts of a single row that are on the device make of it, for places that `reads_far` allows. `blocks`: all that the
+/// table names.
+fn chosen(e: &Engine, table: &Table, plan: &Vector, blocks: &[&Buffer], r: &Routing, p: &Place, x: &Vector) -> Result<Vector> {
+    let reach = e.0.reach(blocks.iter().copied())?;
+    let ((first, down), offsets) = (p.form.kinds(), p.layout().0);
+    let mul = |kind, run: usize, x: &Buffer, dims: [usize; 2], down, dot, epilogue, arg| {
+        let y = e.output(r.used * dims[1])?;
+        let buffers = [&*y.0, &*table.data.0, x, &*plan.0];
+        let [cols, rows] = [small(dims[0])?, small(dims[1])?];
+        let step = shader::chosen_plan(kind, [cols, rows], down, dot, epilogue, buffers, small(offsets[run] / 4)?, [small(r.per_layer)?, small(r.used)?], arg)?;
+        e.0.run_reaching(step, Some(&reach))?;
+        Ok::<_, std::io::Error>(y)
+    };
+    let up = |kind, run, epilogue, arg| {
+        let dims = [r.latent, r.width];
+        // All experts share the row, so that it is rounded once.
+        if e.0.dot4() && shader::rounds(kind, small(r.latent)?) {
+            mul(kind, run, &e.0.round(&x.0)?, dims, false, true, epilogue, arg)
+        } else {
+            mul(kind, run, &x.0, dims, false, false, epilogue, arg)
+        }
+    };
+    let mid = match first.get(1) {
+        Some(&second) => {
+            let (gate, y) = (up(first[0], 0, Epilogue::Plain, 0.)?, up(second, 1, Epilogue::Plain, 0.)?);
+            e.gated_sum(&gate, &y, r.cap)?
+        }
+        None => up(first[0], 0, Epilogue::Capped, r.cap)?,
+    };
+    let y = mul(down, first.len(), &mid.0, [r.width, r.latent], true, false, Epilogue::Plain, 0.)?;
+    e.each(Shader::Mix, x.elements(), [&y, plan, x], &[small(r.latent)?, small(r.used)?])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -729,7 +819,7 @@ mod tests {
                 let r = Routing { per_layer: 3, used: 2, latent: 1, width: 1, scale: 2., softmax, cap: 0. };
                 let bias = if biased { vec![1., 0., 0.] } else { vec![] };
                 let data = e.upload(&[0., 0., f32::from(biased), 0., 0., 0., 0., 0., 0.]).unwrap();
-                let t = Table { version: 0, whole: true, blocks: vec![], data, bias };
+                let t = Table { version: 0, whole: true, alike: false, blocks: vec![], data, bias };
                 let before = e.stats();
                 let plan = t.plan(&e, &r, &scores).unwrap();
                 assert_eq!(e.stats().downloaded, before.downloaded);
@@ -798,13 +888,132 @@ mod tests {
         }
     }
 
+    /// Experts that one kernel finds by address give what they give one by one, also when others are not on the device, and
+    /// when new ones come right behind the kernels that read them.
+    #[test]
+    #[ignore = "requires Vulkan"]
+    fn chosen_experts_match_single_ones() {
+        let e = Engine::new(0).unwrap();
+        if !e.0.far() {
+            return;
+        }
+        let used = 4;
+        for (latent, kinds) in [256, 1024].into_iter().flat_map(|l| [[8, 2, 8], [3, 6, 7], [10, 11, 13], [16, 17, 18], [21, 22, 21], [23, 29, 22], [12, 14, 39], [1, 13, 10]].map(|k| (l, k))) {
+            for (form, cap) in [
+                (Form::Gated { gate: kinds[0], up: kinds[1], down: kinds[2] }, 0.),
+                (Form::Plain { up: kinds[0], down: kinds[2] }, 8.),
+            ] {
+                let r = Routing { per_layer: 5, used, latent, width: 512, scale: 1., softmax: false, cap };
+                let (first, down) = form.kinds();
+                let all: Vec<u32> = first.into_iter().chain([down]).collect();
+                let len = |kind: u32| latent * 512 / 256 * match kind {
+                    1 => 512, 2 => 144, 3 => 160, 6 => 176, 7 => 192, 8 => 272, 10 => 84, 11 => 110, 12 => 144, 13 => 176, 14 => 210, 39 => 136,
+                    k => iq::Kind::from_gguf(k).unwrap().bytes(),
+                };
+                let p = Place { runs: all.iter().map(|&k| crate::experts::host::Matrix { file: 0, offset: 0, len: len(k) }).collect(), form };
+                assert!(reads_far(&e, &p, &r), "{all:?} with {latent} columns");
+                let stride = shape(&p) & !1;
+                // Weights around one, whatever the format: halves of an exponent that stays small, in every pair of bytes.
+                let bytes = |seed: usize| -> Vec<u8> {
+                    let mut data: Vec<u8> = (0..stride).map(|i| ((i + seed) * 193 + (i + seed) / 7) as u8).collect();
+                    for ((from, m), &kind) in p.layout().0.into_iter().zip(&p.runs).zip(&all) {
+                        let run = &mut data[from..from + m.len];
+                        // Where the scales of a block are, and its size. For the rest `ordinary` makes them.
+                        let (block, at): (usize, &[usize]) = match kind {
+                            1 => (2, &[0]),
+                            2 => (18, &[0]),
+                            3 => (20, &[0, 2]),
+                            6 => (22, &[0]),
+                            7 => (24, &[0, 2]),
+                            8 => (34, &[0]),
+                            10 => (84, &[80, 82]),
+                            11 => (110, &[108]),
+                            12 => (144, &[0, 2]),
+                            13 => (176, &[0, 2]),
+                            14 => (210, &[208]),
+                            39 => (17, &[]),
+                            k => {
+                                let k = iq::Kind::from_gguf(k).unwrap();
+                                run.chunks_exact_mut(k.bytes()).for_each(|b| iq::ordinary(k, b));
+                                continue;
+                            }
+                        };
+                        for b in run.chunks_exact_mut(block) {
+                            if kind == 39 { b[0] = 120 }
+                            for &at in at {
+                                b[at + 1] = 0x14 | (b[at + 1] & 0x83);
+                            }
+                        }
+                    }
+                    data
+                };
+                // Three experts in two blocks. The one in the middle of the choices and another are not there.
+                let class = shape(&p);
+                let blocks: Vec<_> = [2, 1].map(|n| allocate(&e, class, n, false).unwrap()).into_iter().collect();
+                let homes = [Some((0, 0)), None, Some((1, 0)), Some((0, 1)), None];
+                let place = |(b, i): (usize, usize)| blocks[b].1 + i * stride;
+                let input: Vec<f32> = (0..latent).map(|i| ((i * 37 % 101) as f32 - 50.) / 50.).collect();
+                let x = e.upload(&input).unwrap();
+                let mut data = vec![];
+                for home in homes {
+                    data.extend(home.map_or([u32::MAX, 0], |h| [h.0 as u32, place(h) as u32 / 4]).map(f32::from_bits));
+                    data.push(0.);
+                }
+                for home in homes {
+                    data.extend(home.map_or([0; 2], |h: (usize, usize)| blocks[h.0].0.address().unwrap()).map(f32::from_bits));
+                }
+                let choices = [(3, 0.5), (1, 9.), (0, 0.25), (2, 1.5)];
+                let plan: Vec<f32> = choices.iter().flat_map(|&(id, w)| [data[id * 3], data[id * 3 + 1], w, id as f32]).collect();
+                let plan = e.upload(&plan).unwrap();
+                let table = Table { version: 0, whole: false, alike: true, blocks: vec![0, 1], data: e.upload(&data).unwrap(), bias: vec![] };
+                let write = |round: usize| for (id, home) in homes.iter().enumerate() {
+                    if let Some(h) = *home {
+                        let data = bytes(1000 * round + 77 * id);
+                        e.0.write(&blocks[h.0].0, place(h), &mut &data[..], data.len()).unwrap();
+                    }
+                };
+                let want = |round| {
+                    write(round);
+                    let mut want = vec![0f32; latent];
+                    for (id, w) in choices {
+                        let Some(h) = homes[id] else { continue };
+                        let y = &abreast(&e, &[(&p, &blocks[h.0].0, place(h))], &r, vec![x.clone()]).unwrap()[0];
+                        want.iter_mut().zip(e.download(y).unwrap()).for_each(|(to, y)| *to += w * y);
+                    }
+                    want
+                };
+                let wants = [0, 1, 2].map(want);
+                // Nothing waits in between, so that only barriers keep the rounds apart.
+                let made: Vec<_> = [0, 1, 2].map(|round| {
+                    write(round);
+                    let held: Vec<&Buffer> = blocks.iter().map(|b| &b.0).collect();
+                    chosen(&e, &table, &plan, &held, &r, &p, &x).unwrap()
+                }).into();
+                for (round, (made, want)) in made.iter().zip(&wants).enumerate() {
+                    let most = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    assert!(most > 1e-6 && most.is_finite(), "{all:?}: {most}");
+                    for (i, (g, w)) in e.download(made).unwrap().iter().zip(want).enumerate() {
+                        assert!((g - w).abs() <= 1e-4 * most, "{all:?}, {latent} columns, cap {cap}, round {round}, value {i}: {g}, want {w}, most {most}");
+                    }
+                }
+                assert!(wants[0] != wants[1]);
+            }
+        }
+    }
+
     #[test]
     #[ignore = "requires Vulkan"]
     fn packed_expert_blocks() {
         let e = Engine::new(0).unwrap();
-        for kind in [16, 17, 18, 39] {
+        // Rows of 1024 weights go through the integer products where the device has them.
+        for (kind, blocks) in [16, 17, 18, 21, 22, 23, 29, 39].into_iter().flat_map(|k| [(k, 2), (k, 4)]) {
             let k = iq::Kind::from_gguf(kind).unwrap();
-            let mut data: Vec<u8> = (0..2 * k.bytes()).map(|i| (i * 193 + i / 3) as u8).collect();
+            let cols = blocks * iq::BLOCK;
+            let mut seed = kind;
+            let mut data: Vec<u8> = (0..64 * blocks * k.bytes()).map(|_| {
+                seed = seed.wrapping_mul(0x915F_77F5).wrapping_add(1);
+                (seed >> 24) as u8
+            }).collect();
             for block in data.chunks_exact_mut(k.bytes()) {
                 iq::ordinary(k, block);
             }
@@ -816,10 +1025,6 @@ mod tests {
             e.run(Shader::Product(kind, Epilogue::Plain), &y.0, [&b, &x.0, &x.0], want.len() as u32,
                 &[1, want.len() as u32, at as u32 / 4]).unwrap();
             assert_eq!(e.download(&y).unwrap(), want, "kind {kind}");
-            let cols = want.len();
-            let weights = data.repeat(64);
-            let (b, at) = allocate(&e, weights.len().next_multiple_of(16) | 1, 1, false).unwrap();
-            e.0.write(&b, at, &mut &weights[..], weights.len()).unwrap();
             for batch in [1, 9, 33] {
                 let input: Vec<_> = (0..batch * cols).map(|i| (i % 13) as f32 / 13. - 0.5).collect();
                 let x = e.upload(&input).unwrap();
@@ -827,10 +1032,13 @@ mod tests {
                 e.run(Shader::Product(kind, Epilogue::Plain), &y.0, [&b, &x.0, &x.0], (batch * 64) as u32,
                     &[cols as u32, 64, at as u32 / 4]).unwrap();
                 for (row, result) in input.chunks_exact(cols).zip(e.download(&y).unwrap().chunks_exact(64)) {
-                    let dot = row.iter().zip(&want).map(|(x,w)| x * w).sum::<f32>();
-                    let norm = row.iter().zip(&want).map(|(x,w)| (x * w).abs()).sum::<f32>();
-                    let rel = if batch >= 8 { 2e-3 } else { 1e-5 };
-                    assert!(result.iter().all(|v| (v - dot).abs() <= rel * norm), "kind {kind}, batch {batch}");
+                    for (i, (w, v)) in want.chunks_exact(cols).zip(result).enumerate() {
+                        let dot = row.iter().zip(w).map(|(x, w)| x * w).sum::<f32>();
+                        let norm = row.iter().zip(w).map(|(x, w)| (x * w).abs()).sum::<f32>();
+                        // Integer products read the input in 8 bits.
+                        let rel = if batch >= 8 { 2e-3 } else if cols >= 768 { 5e-3 } else { 1e-5 };
+                        assert!((v - dot).abs() <= rel * norm, "kind {kind}, {cols} columns, batch {batch}, row {i}: {v}, want {dot}");
+                    }
                 }
             }
         }

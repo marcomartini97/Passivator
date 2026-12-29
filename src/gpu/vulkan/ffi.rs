@@ -37,12 +37,16 @@ info!(1000211000, MemoryModelFeatures { model: u32, device_scope: u32, chains: u
 info!(1000225000, SubgroupSizeProps { min: u32, max: u32, max_subgroups: u32, stages: u32 });
 info!(1000225001, RequiredSubgroupSize { size: u32 });
 info!(1000225002, SubgroupSizeFeatures { control: u32, full_subgroups: u32 });
+info!(1000257000, AddressFeatures { address: u32, replay: u32, devices: u32 });
+info!(1000060000, AllocationFlags { flags: u32, devices: u32 });
+info!(1000244001, AddressInfo { buffer: Handle });
 info!(1000280000, DotProductFeatures { enabled: u32 });
 info!(1000506000, CoopMatrixFeatures { coop: u32, robust: u32 });
 info!(1000506001, CoopMatrixProps {
     m: u32, n: u32, k: u32, a_type: u32, b_type: u32, c_type: u32, result_type: u32, saturating: u32, scope: u32,
 });
 info!(1000059001, Properties2 { properties: Properties });
+info!(1000071004, Identity { device: [u8; 16], driver: [u8; 16], luid: [u32; 2], nodes: u32, valid: u32 });
 info!(1000094000, Subgroup { size: u32, stages: u32, operations: u32, quad: u32 });
 info!(1000059006, MemoryInfo { memory: MemoryProperties });
 info!(1000237000, Budget { budget: [u64; 16], usage: [u64; 16] });

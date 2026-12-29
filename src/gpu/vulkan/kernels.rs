@@ -638,10 +638,12 @@ impl Shader {
                     }
                 });
             }
+            // Experts that are not on the device have no values yet.
             Self::Mix => portable::pointwise(m, n, |i| {
                 let [sum] = m.fold(u(0), p(3), 1, [zero], |j, [sum]| {
                     let slot = i / p(2) * p(3) + j;
-                    [sum + m.load(1, slot * p(2) + i % p(2)) * m.load(2, slot * u(4) + u(2))]
+                    let there = m.word(2, slot * u(4)).lt(u(u32::MAX));
+                    [sum + there.pick(m.load(1, slot * p(2) + i % p(2)) * m.load(2, slot * u(4) + u(2)), zero)]
                 });
                 m.store(i, sum);
             }),

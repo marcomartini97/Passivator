@@ -126,11 +126,19 @@ struct Context {
     dot4: bool,
     coop: bool,
     budget_device: Handle,
+    /// vkGetBufferDeviceAddress, if shaders can read buffers by address.
+    address_of: Handle,
     timestamp_bits: u32,
     results: RefCell<Vec<Spent>>,
     name: String,
     limits: Limits,
     local_bytes: Cell<u64>,
+    /// Those of host memory.
+    host_bytes: Cell<u64>,
+    /// The most of them since the last look at `paging`.
+    host_peak: Cell<u64>,
+    #[cfg(windows)]
+    paging: Option<(std::sync::Arc<super::paging::Watch>, Cell<super::paging::Fit>)>,
     /// The most that these may be, if somebody said so.
     most: Cell<Option<u64>>,
     allocations: Cell<u32>,
@@ -241,8 +249,13 @@ impl Context {
                 if is_v13 {
                     subgroup.next = std::ptr::from_mut(&mut sg_props).cast();
                 }
-                let mut props = Properties2 { next: std::ptr::from_mut(&mut subgroup).cast(), ..Properties2::new() };
+                let mut identity = Identity { next: std::ptr::from_mut(&mut subgroup).cast(), ..Identity::new() };
+                let mut props = Properties2 { next: std::ptr::from_mut(&mut identity).cast(), ..Properties2::new() };
                 vkGetPhysicalDeviceProperties2(physical, &mut props);
+                #[cfg(windows)]
+                if separate && identity.valid != 0 {
+                    c.paging = Some((super::paging::Watch::new(identity.luid), Cell::default()));
+                }
                 let mut n = 0;
                 check(vkEnumerateDeviceExtensionProperties(physical, null(), &mut n, null_mut()))?;
                 let mut list = vec![Extension::default(); n as usize];
@@ -265,11 +278,15 @@ impl Context {
                     let mut s16 = Storage16Features { next: std::ptr::from_mut(&mut mem).cast(), ..Storage16Features::new() };
                     let mut f16 = Float16Int8Features { next: std::ptr::from_mut(&mut s16).cast(), ..Float16Int8Features::new() };
                     let mut dot = DotProductFeatures { next: std::ptr::from_mut(&mut f16).cast(), ..DotProductFeatures::new() };
-                    let mut feats = Features2 { next: std::ptr::from_mut(&mut dot).cast(), ..Features2::new() };
+                    let mut address = AddressFeatures { next: std::ptr::from_mut(&mut dot).cast(), ..AddressFeatures::new() };
+                    let mut feats = Features2 { next: std::ptr::from_mut(&mut address).cast(), ..Features2::new() };
                     vkGetPhysicalDeviceFeatures2(physical, &mut feats);
                     c.force_wave32 = base_shuffle && can_force_wave32 && sg_ctrl.control != 0;
                     c.shuffle = base_shuffle && (native_wave32 || c.force_wave32);
                     c.dot4 = c.shuffle && dot.enabled != 0;
+                    if c.shuffle && address.address != 0 {
+                        c.address_of = vkGetInstanceProcAddr(instance, c"vkGetBufferDeviceAddress".as_ptr());
+                    }
                     if c.shuffle && has_coop_ext && f16.float16 != 0 && s16.storage != 0 && mem.model != 0 && coop.coop != 0 {
                         // Dynamically verify the device supports 16x16x16 F16xF16 -> F32 in Subgroup scope.
                         type GetCoopProps = unsafe extern "system" fn(Handle, *mut u32, *mut CoopMatrixProps) -> i32;
@@ -359,6 +376,8 @@ impl Context {
             } else {
                 null()
             };
+            let address = AddressFeatures { next, address: 1, ..AddressFeatures::new() };
+            let next = if c.address_of.is_null() { next } else { std::ptr::from_ref(&address).cast() };
             let info = DeviceInfo {
                 next,
                 count: queues.len() as u32,
@@ -447,7 +466,28 @@ impl Drop for Pipeline {
     }
 }
 
+impl Context {
+    /// Bytes that may still come before Windows moves some out to RAM. A limit of `--gpus` stands for itself.
+    #[cfg(windows)]
+    fn resident(&self, budget: u64) -> u64 {
+        use super::paging::RESERVE;
+        let Some((watch, fit)) = self.paging.as_ref().filter(|_| self.most.get().is_none()) else { return u64::MAX };
+        let local = self.local_bytes.get();
+        let mut now = fit.get();
+        if let Some(reading) = watch.read() && now.learn(reading, self.host_peak.get(), local) {
+            self.host_peak.set(self.host_bytes.get());
+            fit.set(now);
+        }
+        budget.saturating_sub(RESERVE).min(now.limit().unwrap_or(u64::MAX)).saturating_sub(local)
+    }
+    #[cfg(not(windows))]
+    fn resident(&self, _: u64) -> u64 {
+        u64::MAX
+    }
+}
+
 impl Drop for Context {
+
     fn drop(&mut self) {
         // SAFETY: this is the last owner, after every batch and buffer. A failed
         // constructor only installs successful handles. Vulkan allows null children.
@@ -478,6 +518,7 @@ struct Memory {
     context: Rc<Context>,
     handle: Handle,
     local: u64,
+    host: u64,
 }
 impl Memory {
     /// `size` bytes of one of the types in the mask `types` that suits `place`.
@@ -500,12 +541,18 @@ impl Memory {
         if local > 0 && context.local_bytes.get().saturating_add(local) > context.most.get().unwrap_or(u64::MAX) {
             return Err(io::Error::new(io::ErrorKind::OutOfMemory, "Vulkan: out of the memory that --gpus allows"));
         }
-        let info = AllocationInfo { size, index, ..AllocationInfo::new() };
+        // DEVICE_ADDRESS, which the buffers in it ask for.
+        let flags = AllocationFlags { flags: 2, ..AllocationFlags::new() };
+        let far = place == Place::Device && !context.address_of.is_null();
+        let info = AllocationInfo { size, index, next: if far { std::ptr::from_ref(&flags).cast() } else { null() }, ..AllocationInfo::new() };
         // SAFETY: a live device and one of its memory types. The driver refuses sizes that it does not have.
         let handle = unsafe { create(|p| vkAllocateMemory(context.device, &info, null(), p))? };
         context.allocations.set(context.allocations.get() + 1);
         context.local_bytes.set(context.local_bytes.get() + local);
-        Ok(Self { context: context.clone(), handle, local })
+        let host = size - local;
+        context.host_bytes.set(context.host_bytes.get() + host);
+        context.host_peak.set(context.host_peak.get().max(context.host_bytes.get()));
+        Ok(Self { context: context.clone(), handle, local, host })
     }
 }
 impl Drop for Memory {
@@ -514,6 +561,7 @@ impl Drop for Memory {
         unsafe { vkFreeMemory(self.context.device, self.handle, null()) };
         self.context.allocations.set(self.context.allocations.get() - 1);
         self.context.local_bytes.set(self.context.local_bytes.get() - self.local);
+        self.context.host_bytes.set(self.context.host_bytes.get() - self.host);
     }
 }
 
@@ -545,10 +593,14 @@ impl Block {
             return Err(io::Error::other("unsupported Vulkan buffer size"));
         }
         let mut block = Self { context: context.clone(), buffer: null_mut(), memory: None, part: None, mapped: null_mut(), size, place, used: Cell::new(0) };
-        // Transfer source and destination, plus storage on the GPU.
+        // Transfer source and destination, plus storage on the GPU, with an address where shaders can use it.
         let info = BufferInfo {
             size: size as u64,
-            usage: if place == Place::Device { 3 | 0x20 } else { 3 },
+            usage: match place {
+                Place::Device if context.address_of.is_null() => 3 | 0x20,
+                Place::Device => 3 | 0x20 | 0x20000,
+                _ => 3,
+            },
             // Both queues may use it without a change of owner.
             sharing: u32::from(context.families.len() > 1), count: context.families.len() as u32, families: context.families.as_ptr().cast(),
             ..BufferInfo::new()
@@ -597,6 +649,20 @@ impl Block {
         }
         Ok(None)
     }
+    /// Where shaders find it: the low and the high word.
+    fn address(&self) -> Option<[u32; 2]> {
+        if self.context.address_of.is_null() || self.place != Place::Device || self.memory.is_none() {
+            return None;
+        }
+        type AddressOf = unsafe extern "system" fn(Handle, &AddressInfo) -> u64;
+        // SAFETY: the driver gave this function under its name, and the device has the feature. The buffer has the usage and
+        // memory with the flag, as every one on the device.
+        let at = unsafe {
+            let of: AddressOf = std::mem::transmute(self.context.address_of);
+            of(self.context.device, &AddressInfo { buffer: self.buffer, ..AddressInfo::new() })
+        };
+        (at != 0).then_some([at as u32, (at >> 32) as u32])
+    }
     fn memory(&self) -> Handle {
         self.memory.as_ref().map_or(null_mut(), |m| m.handle)
     }
@@ -617,6 +683,12 @@ impl Drop for Block {
         }
     }
 }
+
+/// Buffers that a kernel may read by address. Descriptors do not name them, so that the batch has to know.
+#[derive(Clone)]
+pub(super) struct Reach(Rc<[Rc<Block>]>);
+/// Stands for all of them where a batch looks for hazards. No buffer has this handle.
+const ANY: Handle = null_mut();
 
 /// Only coherent transfer buffers enter the staging pool. A pending transfer holds
 /// a second Rc, so the host cannot obtain a mapping while the queue uses the bytes.
@@ -702,6 +774,7 @@ struct Batch {
     measurements: Vec<Spent>,
     fence: Handle,
     held: Vec<Rc<Block>>,
+    reached: Vec<Reach>,
     pipelines: Vec<Rc<Pipeline>>,
     staging: Vec<Staging>,
     written: Vec<Handle>,
@@ -720,7 +793,7 @@ impl Batch {
     fn new(context: &Rc<Context>, lane: Lane) -> io::Result<Self> {
         let mut b = Self {
             context: context.clone(), lane, waits: vec![], signal: None, pool: null_mut(), cmd: null_mut(), descriptors: null_mut(),
-            sets: vec![], used_sets: 0, queries: null_mut(), measurements: vec![], fence: null_mut(), held: vec![], pipelines: vec![], staging: vec![],
+            sets: vec![], used_sets: 0, queries: null_mut(), measurements: vec![], fence: null_mut(), held: vec![], reached: vec![], pipelines: vec![], staging: vec![],
             written: vec![], read: vec![], bytes: 0, count: 0, serial: 0, together: false, joined: false, open: None,
         };
         let d = context.device;
@@ -867,7 +940,9 @@ impl Batch {
         {
             return Err(io::Error::other("invalid Vulkan copy"));
         }
-        self.sync(&[src.buffer], &[dst.buffer], part.is_some());
+        // It may go to memory that kernels read by address.
+        let writes = [dst.buffer, ANY];
+        self.sync(&[src.buffer], &writes[..1 + usize::from(dst.place == Place::Device)], part.is_some());
         let query = self.measure(part, "Copy", Work::Copy, size)?;
         let region = CopyRegion { src: from as u64, dst: offset as u64, size: size as u64 };
         // SAFETY: disjoint, aligned, in-bounds regions of transfer-capable
@@ -908,7 +983,7 @@ impl Batch {
         Ok(())
     }
 
-    fn dispatch(&mut self, mut plan: Plan<'_>, part: Option<&'static str>) -> io::Result<()> {
+    fn dispatch(&mut self, mut plan: Plan<'_>, reach: Option<&Reach>, part: Option<&'static str>) -> io::Result<()> {
         let pipeline = self.context.pipeline(plan.kernel, self.serial)?;
         if self.pipelines.iter().all(|p| !Rc::ptr_eq(p, &pipeline)) {
             self.pipelines.push(pipeline.clone());
@@ -932,7 +1007,12 @@ impl Batch {
         self.held.extend(plan.buffers.map(|b| b.block.clone()));
         let handles = plan.buffers.map(|b| b.block.buffer);
         let written = if plan.kernel.writes_binding1() { &handles[..2] } else { &handles[..1] };
-        self.sync(&handles, written, part.is_some());
+        if let Some(reach) = reach {
+            reach.0.iter().for_each(|b| b.used.set(self.serial));
+            self.reached.push(reach.clone());
+        }
+        let [a, b, c, d] = handles;
+        self.sync(&[a, b, c, d, ANY][..BINDINGS + usize::from(reach.is_some())], written, part.is_some());
         let query = self.measure(part, plan.kernel.name(), Work::Kernel, 0)?;
         let c = &self.context;
         // SAFETY: a checked plan uses this device's buffers. Every descriptor
@@ -1036,6 +1116,7 @@ impl Queue {
         if let Some(mut b) = self.pending.pop_front() {
             b.collect()?;
             b.held.clear();
+            b.reached.clear();
             b.pipelines.clear();
             b.signal = None;
             self.signals.append(&mut b.waits);
@@ -1194,6 +1275,10 @@ pub struct Buffer {
 }
 
 impl Buffer {
+    /// Where kernels find it: the low and the high word, if they can.
+    pub(super) fn address(&self) -> Option<[u32; 2]> {
+        self.block.address()
+    }
     pub(super) fn size(&self) -> usize {
         self.size
     }
@@ -1700,9 +1785,7 @@ impl Device {
         }
         if self.dot4()
             && let Kernel::BlockProduct { kind, tokens: 3 | 4, epilogue } = plan.kernel
-            && matches!(kind, 2 | 3 | 6..=8 | 10..=14 | 16..=18)
-            && plan.params[1] >= 768
-            && plan.params[1].is_multiple_of(256)
+            && shader::rounds(kind, plan.params[1])
         {
             let q8 = self.round(plan.buffers[2])?;
             // 4 warps (128 lanes) per workgroup, 2 rows per warp (8 rows per workgroup) for max SM occupancy.
@@ -1735,6 +1818,22 @@ impl Device {
     }
 
     fn run_plan(self: &Rc<Self>, plan: Plan<'_>) -> io::Result<()> {
+        self.run_reaching(plan, None)
+    }
+
+    /// Whether kernels can read buffers by address.
+    pub(super) fn far(&self) -> bool {
+        !self.context.address_of.is_null()
+    }
+    pub(super) fn reach<'b>(self: &Rc<Self>, buffers: impl Iterator<Item = &'b Buffer>) -> io::Result<Reach> {
+        let blocks = buffers.map(|b| b.belongs(self).then(|| b.block.clone())).collect::<Option<_>>();
+        blocks.map(Reach).ok_or_else(|| io::Error::other("foreign Vulkan buffer"))
+    }
+    /// A kernel that also reads what `reach` has, by address.
+    pub(super) fn run_reaching(self: &Rc<Self>, plan: Plan<'_>, reach: Option<&Reach>) -> io::Result<()> {
+        if plan.buffers.iter().any(|b| !b.belongs(self)) {
+            return Err(io::Error::other("foreign Vulkan buffer"));
+        }
         self.invalidate_caches(plan.buffers[0].block.buffer);
         let stamp = self.stamp();
         let timing = if self.timed.get() && stamp.is_none() {
@@ -1742,7 +1841,7 @@ impl Device {
             Some((plan.kernel.name(), std::time::Instant::now()))
         } else { None };
         let launches = plan.groups.div_ceil(MAX_GROUPS);
-        self.queue.borrow_mut().record()?.dispatch(plan, stamp)?;
+        self.queue.borrow_mut().record()?.dispatch(plan, reach, stamp)?;
         let mut stats = self.stats.get();
         if let Some((name, start)) = timing {
             self.sync()?;
@@ -1786,7 +1885,8 @@ impl Device {
             if let Some(i) = c.memory.heaps[..c.memory.heap_count as usize].iter()
                 .position(|h| h.flags & 1 != 0 && h.size == total)
             {
-                return Ok(local.min(budget.budget[i].saturating_sub(budget.usage[i])));
+                let free = local.min(budget.budget[i].saturating_sub(budget.usage[i]));
+                return Ok(free.min(c.resident(budget.budget[i])));
             }
         }
         Ok(local)

@@ -3,7 +3,7 @@
 use super::{
     Buffer, Dispatch,
     kernels::Shader,
-    blocks, math, nucleus::{self, Phase}, portable, selection,
+    blocks::{self, Grid}, math, nucleus::{self, Phase}, portable, selection,
     spirv::{BINDINGS, Float, Index, LANES, Module, PARAMS},
     standard::{Command, Map, Pointwise},
 };
@@ -14,7 +14,6 @@ pub(super) enum Epilogue {
     Plain,
     Capped,
     Scale,
-    Accum,
 }
 
 /// `max(0, cap * tanh(y / cap))^2`
@@ -31,7 +30,6 @@ pub(super) fn apply_epilogue<'a>(m: &'a Module, epilogue: Epilogue, dst: Index<'
             m.store(dst, capped(m, y, m.param(5).as_float()));
         }
         Epilogue::Scale => m.store(dst, m.param(5).as_float() * y),
-        Epilogue::Accum => m.store(dst, m.load(0, dst) + m.param(5).as_float() * y),
     }
 }
 
@@ -54,6 +52,8 @@ pub(super) enum Kernel {
     BlockProduct { kind: u32, tokens: u32, epilogue: Epilogue },
     Round,
     DotProduct { kind: u32, rows_per_group: u32, epilogue: Epilogue },
+    /// The same step of all experts that a token chose, each with its matrix at an address: `chosen_plan`.
+    Chosen { kind: u32, down: bool, dot: bool, epilogue: Epilogue },
     /// Rows of floats, or of a matrix, as half floats in panels.
     InputPanels { listed: bool },
     WeightPanels(u32),
@@ -146,6 +146,61 @@ impl<'a> Plan<'a> {
     }
 }
 
+/// Whether kernels read a type in eights by a grid (`src/quant/iq.rs` has the layouts).
+pub(super) fn grid(kind: u32) -> bool {
+    matches!(kind, 16..=18) || blocks::in_grid(kind)
+}
+/// Whether its grid is too large for the code, so that it lies before the matrices.
+pub(super) fn tabled(kind: u32) -> bool {
+    grid(kind) && kind != 23
+}
+/// Words where the later grids start, with two entries each. Then all words.
+const TWO_1024: u32 = 256 + 2 * (256 + 512);
+const THREE_512: u32 = TWO_1024 + 1024 / 2;
+const ONE_2048: u32 = THREE_512 + 512 / 2;
+pub(super) const GRID_WORDS: u32 = ONE_2048 + 2048 / 2;
+
+/// The matrix from a word of binding 1 on.
+#[derive(Clone, Copy)]
+struct Bound<'a>(Index<'a>);
+impl<'a> Bound<'a> {
+    fn from(self, at: Index<'a>) -> Index<'a> {
+        let m = at.module();
+        m.word(1, self.0 + at / m.u(4)) >> (at % m.u(4) * m.u(8))
+    }
+}
+impl<'a> blocks::Load<Index<'a>> for Bound<'a> {
+    fn byte(self, at: Index<'a>) -> Index<'a> { self.from(at) & at.module().u(255) }
+    fn short(self, at: Index<'a>) -> Index<'a> { self.from(at) & at.module().u(0xffff) }
+    fn word(self, at: Index<'a>) -> Index<'a> {
+        let m = at.module();
+        m.word(1, self.0 + at / m.u(4))
+    }
+    fn half(self, bits: Index<'a>) -> Float<'a> { bits.low_half() }
+    fn entry(self, grid: Grid, i: Index<'a>) -> Index<'a> {
+        let m = i.module();
+        let u = |n| m.u(n);
+        let first = match grid {
+            Grid::TwoS => TWO_1024,
+            Grid::ThreeS => THREE_512,
+            Grid::OneM => ONE_2048,
+            Grid::FourXs => {
+                // Small enough for the code.
+                let [a, b, c, d] = std::array::from_fn(|w| {
+                    u(u32::from_le_bytes(std::array::from_fn(|n| crate::quant::grids::FOUR[4 * w + n].cast_unsigned())))
+                });
+                let word = i.lt(u(8)).index(i.lt(u(4)).index(a, b), i.lt(u(12)).index(c, d));
+                return (word >> (i % u(4) * u(8))) & u(255);
+            }
+        };
+        (m.word(1, u(first) + i / u(2)) >> (i % u(2) * u(16))) & u(0xffff)
+    }
+}
+/// Bytes of a block of 256 weights of a type with a grid.
+fn grid_bytes(kind: u32) -> u32 {
+    crate::quant::iq::Kind::from_gguf(kind).map_or(0, |k| k.bytes() as u32)
+}
+
 /// Storage buffers use words. A packed half may occupy either half of a word.
 /// The transfer path pads the last word, including for a single 34-byte Q8_0 block.
 fn weight<'a>(m: &'a Module, kind: u32, i: Index<'a>) -> Float<'a> {
@@ -207,13 +262,14 @@ pub(super) fn packed<'a>(m: &'a Module, kind: u32, base: Index<'a>, i: Index<'a>
             let value = half(block) * scale * size.float();
             sign.eq(u(0)).pick(value, -value)
         }
+        _ if blocks::in_grid(kind) => blocks::grid_weight(kind, grid_bytes(kind) as usize, i, Bound(base)),
         _ => unreachable!("checked by readable"),
     }
 }
 
 impl Kernel {
     pub fn compile(self, shuffle: bool, dot4: bool) -> Vec<u32> {
-        let needs_dot4 = matches!(self, Self::DotProduct { .. });
+        let needs_dot4 = matches!(self, Self::DotProduct { .. } | Self::Chosen { dot: true, .. });
         let needs_coop = matches!(self, Self::PanelProduct { .. });
         let m = Module::with_caps(shuffle, dot4 && needs_dot4, needs_coop);
         if let Self::More(shader) = self {
@@ -334,10 +390,10 @@ impl Kernel {
             }
             Self::BlockProduct { kind, tokens, epilogue } => {
                 match tokens {
-                    1 => vector_rows::<1>(&m, kind, true, epilogue),
-                    2 => vector_rows::<1>(&m, kind, false, epilogue),
-                    3 => vector_rows::<2>(&m, kind, true, epilogue),
-                    4 => vector_rows::<4>(&m, kind, matches!(kind, 12..=14 | 16..=18), epilogue),
+                    1 => vector_rows::<1>(&m, kind, true, epilogue, None),
+                    2 => vector_rows::<1>(&m, kind, false, epilogue, None),
+                    3 => vector_rows::<2>(&m, kind, true, epilogue, None),
+                    4 => vector_rows::<4>(&m, kind, matches!(kind, 12..=14) || grid(kind), epilogue, None),
                     _ => {
                         block_product(&m, kind, tokens, epilogue);
                         return m.finish_group(128, 16 * (64 + tokens + 2));
@@ -347,11 +403,22 @@ impl Kernel {
             Self::Round => round_q8(&m),
             Self::DotProduct { kind, rows_per_group, epilogue } => {
                 if rows_per_group == 2 {
-                    dot_rows::<2>(&m, kind, epilogue);
+                    dot_rows::<2>(&m, kind, epilogue, None);
                 } else {
-                    dot_rows::<4>(&m, kind, epilogue);
+                    dot_rows::<4>(&m, kind, epilogue, None);
                 }
                 return m.finish_group(128, 1);
+            }
+            Self::Chosen { kind, down, dot: true, epilogue } => {
+                dot_rows::<2>(&m, kind, epilogue, Some(down));
+                return m.finish_group(128, 1);
+            }
+            Self::Chosen { kind, down, dot: false, epilogue } => {
+                if grid(kind) {
+                    vector_rows::<2>(&m, kind, true, epilogue, Some(down));
+                } else {
+                    vector_rows::<4>(&m, kind, matches!(kind, 12..=14), epilogue, Some(down));
+                }
             }
             Self::InputPanels { listed } => {
                 input_panels(&m, listed);
@@ -416,6 +483,7 @@ impl Kernel {
             Self::Multiply => "Multiply",
             Self::Gated { .. } => "Gated",
             Self::BlockProduct { tokens: 1..=4, .. } | Self::DotProduct { .. } => "Vector product",
+            Self::Chosen { .. } => "Chosen product",
             Self::BlockProduct { .. } => "Block product",
             Self::InputPanels { .. } => "Input panels",
             Self::WeightPanels(..) => "Weight panels",
@@ -442,20 +510,29 @@ pub(super) fn product_grid(kind: u32, cols: u32, rows: u32, batch: u32, epilogue
             64
         };
         Ok((Kernel::BlockProduct { kind, tokens, epilogue }, rows / 64 * batch.div_ceil(tokens)))
-    } else if batch == 1 && matches!(kind, 16..=18) && rows.is_multiple_of(2) && cols.is_multiple_of(256) {
+    } else if batch == 1 && grid(kind) && rows.is_multiple_of(2) && cols.is_multiple_of(256) {
         Ok((Kernel::BlockProduct { kind, tokens: 3, epilogue }, rows / 2))
     } else if batch == 1
         && rows.is_multiple_of(4)
-        && cols.is_multiple_of(if matches!(kind, 10..=14 | 16..=18) { 256 } else { 128 })
+        && cols.is_multiple_of(if matches!(kind, 10..=14) || grid(kind) { 256 } else { 128 })
     {
         Ok((Kernel::BlockProduct { kind, tokens: 4, epilogue }, rows / 4))
     } else if cols.is_multiple_of(256) {
         Ok((Kernel::BlockProduct { kind, tokens: 1, epilogue }, count))
-    } else if !matches!(kind, 16..=18) && cols.is_multiple_of(128) {
+    } else if !grid(kind) && cols.is_multiple_of(128) {
         Ok((Kernel::BlockProduct { kind, tokens: 2, epilogue }, count))
     } else {
         Ok((Kernel::More(Shader::Product(kind, epilogue)), count))
     }
+}
+
+/// Whether products with a single row take a few rows of a matrix at once.
+pub(super) fn by_rows(kind: u32, cols: u32, rows: u32) -> bool {
+    matches!(product_grid(kind, cols, rows, 1, Epilogue::Plain), Ok((Kernel::BlockProduct { tokens: 3 | 4, .. }, _)))
+}
+/// Whether these read a rounded row where the device has integer products.
+pub(super) fn rounds(kind: u32, cols: u32) -> bool {
+    (matches!(kind, 2 | 3 | 6..=8 | 10..=14) || grid(kind)) && cols >= 768 && cols.is_multiple_of(256)
 }
 
 /// Unpacks eight consecutive weights starting at an 8-aligned element index `at`,
@@ -637,6 +714,15 @@ pub(super) fn packed8<'a>(m: &'a Module, kind: u32, base: Index<'a>, at: Index<'
                 ((sign_mask >> u(i as u32)) & u(1)).eq(u(0)).pick(val, -val)
             })
         }
+        _ if blocks::in_grid(kind) => {
+            let block = at / u(256) * u(grid_bytes(kind));
+            let (scale, words, shift) = blocks::grid(kind, block, at % u(256), [u(0), u(1)], Bound(base));
+            std::array::from_fn(|i| {
+                let code = (words[i / 4] >> u(i as u32 % 4 * 8)) & u(255);
+                let code = (code ^ u(128)).float() - m.f(128.);
+                scale * shift.map_or(code, |s| code + s)
+            })
+        }
         39 => {
             // MXFP4: 32 weights = 17 bytes (1 shared E8M0 exponent + 16 packed 4-bit codes).
             let (b, j0) = (at / u(32), at % u(32));
@@ -669,20 +755,63 @@ pub(super) fn dot_row<'a>(
     m.when_less(m.lane(), u(1), || m.store(out, y));
 }
 
+/// The part of a product that a workgroup has: its number within the matrix, and where matrix, input and output start.
+struct Part<'a> {
+    group: Index<'a>,
+    base: Index<'a>,
+    x: Index<'a>,
+    out: Index<'a>,
+}
+
+/// `work` on the matrix of the parameters. Or, with `chosen`, on that of an expert, which `down` says the input of: a row of
+/// its own or the one that all share. `each` rows are the work of a group. Experts that are not on the device are left out.
+fn part<'a>(m: &'a Module, each: u32, chosen: Option<bool>, work: impl FnOnce(Part<'a>)) {
+    let u = |n| m.u(n);
+    let (n, rows, base, group) = (m.param(1), m.param(2), m.param(3), m.group());
+    let Some(down) = chosen else { return work(Part { group, base, x: u(0), out: u(0) }) };
+    // The plan of `Picks` holds the block, word offset, weight and ID of each choice. The table has three words for each
+    // expert of the layer, and then the address of its block.
+    let groups = (rows + u(each - 1)) / u(each);
+    let slot = group / groups;
+    let choice = slot * u(4);
+    m.when_less(m.word(3, choice), u(u32::MAX), || {
+        let at = m.param(4) * u(3) + m.load(3, choice + u(3)).uint() * u(2);
+        let (low, high) = (m.word(1, at), m.word(1, at + u(1)));
+        m.reach(low, high);
+        let base = m.word(3, choice + u(1)) + base;
+        work(Part { group: group % groups, base, x: if down { slot * n } else { u(0) }, out: slot * rows });
+    });
+}
+
+/// One step of all experts that a token chose. Buffers: output, table with addresses, input (rounded for `dot`), plan. The matrix
+/// starts `run` words after its expert. None if a kernel would have to read single rows.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn chosen_plan<'a>(kind: u32, [cols, rows]: [u32; 2], down: bool, dot: bool, epilogue: Epilogue, buffers: [&'a Buffer; BINDINGS], run: u32, [layer, used]: [u32; 2], arg: f32) -> io::Result<Plan<'a>> {
+    let each = if dot { 8 } else if grid(kind) { 2 } else { 4 };
+    let groups = rows.div_ceil(each).checked_mul(used).ok_or_else(|| io::Error::other("product too large"))?;
+    let mut params = [0; PARAMS];
+    params[1..6].copy_from_slice(&[cols, rows, run, layer, arg.to_bits()]);
+    Ok(Plan { kernel: Kernel::Chosen { kind, down, dot, epilogue }, buffers, groups, params })
+}
+
 /// Coalesced single- or multi-row matrix-vector product.
+
 /// `R = 4` computes four consecutive output rows per 32-lane workgroup for `batch == 1`,
 /// sharing input vector loads across all four rows.
-fn vector_rows<'a, const R: usize>(m: &'a Module, kind: u32, wide: bool, epilogue: Epilogue) {
+fn vector_rows<const R: usize>(m: &Module, kind: u32, wide: bool, epilogue: Epilogue, chosen: Option<bool>) {
+    part(m, R as u32, chosen, |p| vector_part::<R>(m, kind, wide, epilogue, p));
+}
+fn vector_part<'a, const R: usize>(m: &'a Module, kind: u32, wide: bool, epilogue: Epilogue, p: Part<'a>) {
     let u = |n| m.u(n);
-    let (n, rows, base) = (m.param(1), m.param(2), m.param(3));
-    let (group, lane, zero) = (m.group(), m.lane(), m.f(0.));
+    let (n, rows, group, base) = (m.param(1), m.param(2), p.group, p.base);
+    let (lane, zero) = (m.lane(), m.f(0.));
     let (row0, x) = if R == 1 {
         (group % rows, group / rows * n)
     } else {
-        (group * u(R as u32), u(0))
+        (group * u(R as u32), p.x)
     };
     let byte = |b: Index<'a>| (m.word(1, base + b / u(4)) >> ((b % u(4)) * u(8))) & u(255);
-    let sums = if matches!(kind, 16..=18) {
+    let sums = if grid(kind) {
         m.fold(lane * u(8), n, 256, [zero; R], |k, mut sums| {
             let xs: [_; 8] = std::array::from_fn(|i| m.load(2, x + k + u(i as u32)));
             let ws_all: [_; R] = std::array::from_fn(|r| packed8(m, kind, base, (row0 + u(r as u32)) * n + k));
@@ -825,7 +954,7 @@ fn vector_rows<'a, const R: usize>(m: &'a Module, kind: u32, wide: bool, epilogu
     let ys = sums.map(|s| m.sum(s));
     m.when_less(lane, u(1), || {
         for (r, y) in ys.into_iter().enumerate() {
-            apply_epilogue(m, epilogue, if R == 1 { group } else { row0 + u(r as u32) }, y);
+            apply_epilogue(m, epilogue, if R == 1 { group } else { p.out + row0 + u(r as u32) }, y);
         }
     });
 }
@@ -858,7 +987,7 @@ fn tile<const N: usize>(m: &Module, kind: u32, epilogue: Epilogue) {
     let values = u(16 * 65);
     let sums = m.fold(u(0), cols, 16, [m.f(0.); N], |k, mut sums| {
         let col = k + column;
-        if matches!(kind, 16..=18) {
+        if grid(kind) {
             let ws = packed8(m, kind, base, (channel + w_row) * cols + k + w_first);
             for (i, w) in ws.into_iter().enumerate() {
                 m.share((w_first + u(i as u32)) * u(65) + w_row, w);
@@ -1109,10 +1238,14 @@ fn round_q8(m: &Module) {
 
 /// Hardware `OpSDot` (`dp4a`) 4-warp (128-lane) matrix-vector product against Q8_1-quantized inputs.
 /// Each 32-lane warp independently computes `R` output rows with subgroup shuffles (zero shared memory).
-fn dot_rows<'a, const R: usize>(m: &'a Module, kind: u32, epilogue: Epilogue) {
+fn dot_rows<const R: usize>(m: &Module, kind: u32, epilogue: Epilogue, chosen: Option<bool>) {
+    assert!(chosen != Some(true), "rounded rows of their own");
+    part(m, 4 * R as u32, chosen, |p| dot_part::<R>(m, kind, epilogue, p));
+}
+fn dot_part<'a, const R: usize>(m: &'a Module, kind: u32, epilogue: Epilogue, p: Part<'a>) {
     let u = |n| m.u(n);
-    let (n, rows, base) = (m.param(1), m.param(2), m.param(3));
-    let (group, local, zero) = (m.group(), m.lane(), m.f(0.));
+    let (n, rows, group, base) = (m.param(1), m.param(2), p.group, p.base);
+    let (local, zero) = (m.lane(), m.f(0.));
     let warp = local / u(LANES);
     let lane = local % u(LANES);
     let row0 = (group * u(4) + warp) * u(R as u32);
@@ -1372,6 +1505,26 @@ fn dot_rows<'a, const R: usize>(m: &'a Module, kind: u32, epilogue: Epilogue) {
                 }
                 sums
             })
+        } else if blocks::in_grid(kind) {
+            let bytes = u(grid_bytes(kind));
+            let row_blocks = n / u(256);
+            m.fold(u(0), n, 256, [zero; R], |k, mut sums| {
+                let x_blk = (k / u(32) + lane / u(4)) * u(9);
+                let x_at = x_blk + (lane % u(4)) * u(2);
+                let (x0, x1) = (m.word(2, x_at), m.word(2, x_at + u(1)));
+                let x_scale = m.load(2, x_blk + u(8));
+                for r in 0..R {
+                    let block = ((row0 + u(r as u32)) * row_blocks + k / u(256)) * bytes;
+                    let (scale, [w0, w1], shift) = blocks::grid(kind, block, lane * u(8), [u(0), u(1)], Bound(base));
+                    let mut dot = (m.sdot_i32(w0, x0) + m.sdot_i32(w1, x1)).signed_float();
+                    if let Some(s) = shift {
+                        let ones = u(0x0101_0101);
+                        dot = dot + s * (m.sdot_i32(ones, x0) + m.sdot_i32(ones, x1)).signed_float();
+                    }
+                    sums[r] = sums[r] + scale * x_scale * dot;
+                }
+                sums
+            })
         } else {
             // IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18)
             let bsize = match kind { 16 => 66, 17 => 74, _ => 98 };
@@ -1439,7 +1592,7 @@ fn dot_rows<'a, const R: usize>(m: &'a Module, kind: u32, epilogue: Epilogue) {
         let ys = sums.map(|s| m.sum(s));
         m.when_less(lane, u(1), || {
             for (r, y) in ys.into_iter().enumerate() {
-                apply_epilogue(m, epilogue, row0 + u(r as u32), y);
+                apply_epilogue(m, epilogue, p.out + row0 + u(r as u32), y);
             }
         });
     });

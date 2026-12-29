@@ -48,7 +48,10 @@ const COOP_B: u32 = 38;
 const COOP_C: u32 = 39;
 const COOP_ZERO: u32 = 40;
 const VEC2H: u32 = 41;
-const MAIN: u32 = 42;
+const FAR_PTR: u32 = 42;
+const FAR_WORD_PTR: u32 = 43;
+const VEC2U: u32 = 44;
+const MAIN: u32 = 45;
 
 fn instruction(code: &mut Vec<u32>, op: u32, operands: &[u32]) {
     code.push(((1 + operands.len() as u32) << 16) | op);
@@ -68,6 +71,8 @@ pub(super) struct Module {
     shuffle: bool,
     dot4: bool,
     coop: bool,
+    /// The pointer that stands for binding 1, once `reach` made one.
+    far: Cell<Option<u32>>,
     next: Cell<u32>,
     block: Cell<u32>,
     constants: RefCell<BTreeMap<(u32, u32), u32>>,
@@ -87,6 +92,7 @@ impl Module {
             shuffle,
             dot4,
             coop,
+            far: Cell::new(None),
             next: Cell::new(MAIN + 1),
             block: Cell::new(0),
             constants: RefCell::default(),
@@ -137,8 +143,13 @@ impl Module {
             op(17, &[6022]); // CooperativeMatrixKHR
             op(10, &string_words(b"SPV_KHR_cooperative_matrix"));
         }
+        let far = self.far.get().is_some();
+        if far {
+            op(17, &[5347]); // PhysicalStorageBufferAddresses
+            op(10, &string_words(b"SPV_KHR_physical_storage_buffer"));
+        }
         op(11, &[GLSL, 0x4c53_4c47, 0x6474_732e, 0x3035_342e, 0]); // GLSL.std.450
-        op(14, &[0, if self.coop { 3 } else { 1 }]); // Logical, Vulkan or GLSL450
+        op(14, &[if far { 5348 } else { 0 }, if self.coop { 3 } else { 1 }]); // PhysicalStorageBuffer64 or Logical, Vulkan or GLSL450
         if version >= 0x0001_0400 {
             let mut iface = vec![5, MAIN, 0x6e69_616d, 0, GROUP, LANE, PARAMETERS, SHARED];
             iface.extend_from_slice(&BUFFERS);
@@ -180,6 +191,11 @@ impl Module {
         op(30, &[STORAGE, WORDS]);
         op(32, &[STORAGE_PTR, storage_class, STORAGE]);
         op(32, &[WORD_PTR, storage_class, UINT]);
+        if far {
+            op(32, &[FAR_PTR, 5349, STORAGE]); // PhysicalStorageBuffer
+            op(32, &[FAR_WORD_PTR, 5349, UINT]);
+            op(23, &[VEC2U, UINT, 2]);
+        }
         let mut push = [UINT; PARAMS + 1];
         push[0] = PUSH;
         op(30, &push);
@@ -276,7 +292,19 @@ impl Module {
         self.value(65, WORD_PTR, &[BUFFERS[binding], self.u(0).1, i.1])
     }
 
+    /// From here on, binding 1 is the buffer at an address, given as its low and high word. Nothing checks reads from it. Only
+    /// for modules with `shuffle`, and within the block that this is called in.
+    pub fn reach(&self, low: Index, high: Index) {
+        assert!(self.shuffle && !self.coop);
+        let address = self.value(80, VEC2U, &[low.1, high.1]); // OpCompositeConstruct
+        self.far.set(Some(self.value(124, FAR_PTR, &[address]))); // OpBitcast
+    }
+
     pub fn word(&self, binding: usize, i: Index) -> Index<'_> {
+        if let (1, Some(far)) = (binding, self.far.get()) {
+            let at = self.value(65, FAR_WORD_PTR, &[far, self.u(0).1, i.1]);
+            return Index(self, self.value(61, UINT, &[at, 2, 4])); // Aligned to 4 bytes
+        }
         Index(self, self.value(61, UINT, &[self.address(binding, i)]))
     }
 
@@ -546,6 +574,7 @@ impl<'a> Index<'a> {
     pub fn as_float(self) -> Float<'a> {
         Float(self.0, self.0.value(124, FLOAT, &[self.1])) // OpBitcast
     }
+    pub fn module(self) -> &'a Module { self.0 }
     pub fn low_half(self) -> Float<'a> {
         self.unpack_halves().0
     }

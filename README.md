@@ -77,7 +77,7 @@ The differences to CUDA:
 - `--profile` and `--flame` use GPU timestamps. On queues without timestamps they measure elapsed time with a wait around each dispatch.
 - The GPU chooses experts. Layers with all experts resident in a common layout run entirely on that device. Other layers return the choices and input rows to the CPU once. In a prompt, some of the misses in supported formats are copied to the GPU and the CPU runs the others, split so that both should finish together. When a single token is computed, misses run on the CPU.
 - Matrices in formats without a Vulkan kernel become half floats, or floats if their values are too large, and take more memory.
-- Vulkan uses the driver's current memory budget with `VK_EXT_memory_budget`. On drivers without it, the estimate excludes other programs. For a shared card, set `--experts-mib`.
+- Vulkan uses the driver's current memory budget with `VK_EXT_memory_budget`. On Windows, where that promises more than fits, it leaves 640 MiB of it free, and gives memory back when Windows moves some of it to RAM, as when a game starts. A limit such as `--gpus 0:vulkan=5000` turns both off. On drivers without it, the estimate excludes other programs. For a shared card, set `--experts-mib`.
 
 ### CUDA and Vulkan together
 

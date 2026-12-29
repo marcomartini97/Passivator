@@ -98,7 +98,31 @@ unsafe fn rare_weight(w: *const u8, i: usize, kind: u32) -> f32 {
         }
     }
 }
-/// Weight `j` of a block of an IQ type. `src/quant/iq.rs` has the layouts.
+/// A matrix as `blocks::grid` reads it.
+#[derive(Clone, Copy)]
+struct Blocks(*const u8);
+// SAFETY of all: `grid` addresses only the bytes of a block of a validated matrix, at multiples of what it reads, and entries
+// that the tables have.
+impl blocks::Load<Offset<usize>> for Blocks {
+    #[inline(always)]
+    fn byte(self, Offset(at): Offset<usize>) -> Offset<usize> { Offset(unsafe { *self.0.add(at) } as usize) }
+    #[inline(always)]
+    fn short(self, Offset(at): Offset<usize>) -> Offset<usize> { Offset(unsafe { *(self.0.add(at) as *const u16) } as usize) }
+    #[inline(always)]
+    fn word(self, Offset(at): Offset<usize>) -> Offset<usize> { Offset(unsafe { *(self.0.add(at) as *const u32) } as usize) }
+    #[inline(always)]
+    fn half(self, Offset(bits): Offset<usize>) -> f32 { f16::from_bits(bits as u16) as f32 }
+    #[inline(always)]
+    fn entry(self, grid: blocks::Grid, Offset(i): Offset<usize>) -> Offset<usize> {
+        Offset(match grid {
+            blocks::Grid::TwoS => grids::TWO_1024[i] as usize,
+            blocks::Grid::ThreeS => grids::THREE_512[i] as usize,
+            blocks::Grid::OneM => grids::ONE_2048[i] as usize,
+            blocks::Grid::FourXs => grids::FOUR[i] as u8 as usize,
+        })
+    }
+}
+/// Weight `j` of a block of another IQ type, or MXFP4. `src/quant/iq.rs` has the layouts.
 #[inline(always)]
 unsafe fn grid_weight(w: *const u8, block: usize, j: usize, kind: u32) -> f32 {
     // Groups of 8 weights; `at` is the place in the group.
@@ -128,13 +152,6 @@ unsafe fn grid_weight(w: *const u8, block: usize, j: usize, kind: u32) -> f32 {
             let scale = 2. * nibble(p.add(66), j / 16) + 1.;
             (half(p) * 0.125 * scale * two(grids::TWO_512[(v & 511) as usize]), seven((v >> 9) as u32))
         }
-        22 => {
-            let p = w.add(block * 82);
-            let high = (*p.add(66 + group / 4) >> (2 * (group % 4))) & 3;
-            let entry = grids::TWO_1024[*p.add(2 + group) as usize | (high as usize) << 8];
-            let scale = 2. * nibble(p.add(74), j / 16) + 1.;
-            (half(p) * 0.125 * scale * two(entry), ((*p.add(34 + group) >> at) & 1) as u32)
-        }
         18 => {
             let p = w.add(block * 98);
             let bits = *(p.add(66 + j / 32 * 4) as *const [u16; 2]);
@@ -144,37 +161,12 @@ unsafe fn grid_weight(w: *const u8, block: usize, j: usize, kind: u32) -> f32 {
             let v = if code == 7 { 62. } else { (4 + 8 * code) as f32 };
             (half(p) * 0.25 * (2 * (bits >> 28) + 1) as f32 * v, seven(bits >> (7 * (group % 4))))
         }
-        21 => {
-            let p = w.add(block * 110);
-            let high = (*p.add(66 + j / 32) >> (j / 4 % 8)) & 1;
-            let entry = grids::THREE_512[*p.add(2 + j / 4) as usize | (high as usize) << 8];
-            let v = (2 * ((entry >> (3 * (j % 4))) & 7) + 1) as f32;
-            (half(p) * (2. * nibble(p.add(106), j / 32) + 1.) * v, ((*p.add(74 + group) >> at) & 1) as u32)
-        }
-        23 => {
-            let p = w.add(block * 136);
-            let part = j / 32;
-            let high = (*(p.add(2) as *const u16) >> (2 * part)) & 3;
-            let code = (*p.add(8 + part * 16 + j % 16) >> (j % 32 / 16 * 4)) & 15;
-            let scale = nibble(p.add(4), part) + high as f32 * 16. - 32.;
-            (half(p) * scale * grids::FOUR[code as usize] as f32, 0)
-        }
-        39 => {
+        _ => {
             let p = w.add(block * 136 + j / 32 * 17);
             let code = (*p.add(1 + j % 16) >> (j % 32 / 16 * 4)) & 15;
             // 0 to 3 in halves, then 2, 3, 4 and 6: a float of two bits of exponent and two of fraction.
             let v = if code & 4 == 0 { (code & 3) as f32 * 0.5 } else { (2 + (code & 1)) as f32 * (1 + (code >> 1 & 1)) as f32 };
             (f32::from_bits((*p as u32) << 23) * v, (code >> 3) as u32)
-        }
-        _ => {
-            let p = w.add(block * 56);
-            let s = p.add(48) as *const u16;
-            let bits = *s.add(0) >> 12 | *s.add(1) >> 12 << 4 | *s.add(2) >> 12 << 8 | *s.add(3) >> 12 << 12;
-            let high = *p.add(32 + group / 2) >> (4 * (group % 2));
-            let entry = grids::ONE_2048[*p.add(group) as usize | ((high & 7) as usize) << 8];
-            let scale = (2 * ((*s.add(j / 64) >> (3 * (j / 16 % 4))) & 7) + 1) as f32;
-            let shift = if high & 8 == 0 { 0.125 } else { -0.125 };
-            (f16::from_bits(bits) as f32 * scale * (pick(entry) as f32 - 1. + shift), 0)
         }
     };
     if negative == 0 { value } else { -value }
@@ -213,6 +205,10 @@ unsafe fn weight(w: *const u8, i: usize, kind: u32) -> f32 {
     }
     if matches!(kind, 19 | 34 | 35 | 40 | 41 | 43 | 46 | 143) {
         return rare_weight(w, i, kind);
+    }
+    if blocks::in_grid(kind) {
+        let bytes = match kind { 21 => 110, 22 => 82, 23 => 136, _ => 56 };
+        return blocks::grid_weight(kind, bytes, Offset(i), Blocks(w));
     }
     grid_weight(w, i / 256, i % 256, kind)
 }

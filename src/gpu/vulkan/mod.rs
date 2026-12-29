@@ -20,6 +20,9 @@ mod image;
 mod recurrent;
 #[allow(unsafe_code)] // Vulkan driver calls and mapped staging memory.
 mod driver;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod paging;
 
 pub use driver::{Buffer, Device};
 
@@ -66,7 +69,7 @@ pub(crate) fn probe() -> Vec<super::registry::DeviceInfo> {
 }
 
 pub(super) fn readable(kind: u32) -> bool {
-    matches!(kind, 0..=3 | 6..=8 | 10..=14 | 30)
+    matches!(kind, 0..=3 | 6..=8 | 10..=14 | 23 | 30)
 }
 
 impl super::Buffer<Device> for Buffer {

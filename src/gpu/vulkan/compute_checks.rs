@@ -312,6 +312,7 @@ fn packed8_quantized_products_match_cpu() {
         (12, 256, 144),
         (13, 256, 176),
         (14, 256, 210),
+        (23, 256, 136),
     ];
     for &(kind, block, bytes) in specs {
         let count = (cols * rows) / block;
@@ -328,7 +329,7 @@ fn packed8_quantized_products_match_cpu() {
                 }
                 1 => chunk.copy_from_slice(&(0x3400u16 + (b % 256) as u16).to_le_bytes()),
                 30 => chunk.copy_from_slice(&(0x3e00u16 + (b % 64) as u16).to_le_bytes()),
-                2 | 8 => chunk[0..2].copy_from_slice(&(0x2800u16 + (b % 64) as u16).to_le_bytes()),
+                2 | 8 | 23 => chunk[0..2].copy_from_slice(&(0x2800u16 + (b % 64) as u16).to_le_bytes()),
                 12 | 13 => {
                     chunk[0..2].copy_from_slice(&(0x2800u16 + (b % 32) as u16).to_le_bytes());
                     chunk[2..4].copy_from_slice(&(0x2400u16 + (b % 32) as u16).to_le_bytes());
