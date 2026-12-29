@@ -529,7 +529,7 @@ impl Cuda {
         let (vram, blocks, late) = (self.vram.borrow(), self.blocks.borrow(), seat.late.borrow());
         let gains = self.bias(&seat.e, all.layers(), layer, bias)?;
         let ahead = &mut *self.ahead.borrow_mut();
-        let Some(vram) = vram.as_ref().filter(|_| seat.e.relays() && rows <= relay::ROWS && (bias.is_empty() || !r.softmax)) else {
+        let Some(vram) = vram.as_ref().filter(|_| rows <= relay::ROWS && (bias.is_empty() || !r.softmax)) else {
             return Ok(None);
         };
         ahead.slots.resize_with(all.layers(), || None);
@@ -1421,8 +1421,6 @@ mod tests {
             let want = all.run(0, &jobs, &input).unwrap().0;
             let scores = self.e.upload(&scores).unwrap();
             let input = self.e.upload(&input).unwrap();
-            // Where the GPU cannot wait for the CPU, as with WDDM on Windows, the host routes and splits instead.
-            let relays = self.e.relays();
             // The first pass establishes the miss history. Reuse the same
             // letters across transitions, including a zero CPU contribution.
             let mut warm = false;
@@ -1430,15 +1428,9 @@ mod tests {
                 self.allocation.set((0, 0));
                 self.seats[0].pace.set(Pace { gpu, hidden: 0., copy: 0., setup: 0., cpu: HostPace([(1., 0.); 2]) });
                 let before = self.e.stats();
-                let out = if relays {
-                    self.relayed(&self.seats[0], all, 0, &[], &scores, &input, &mut || Ok(())).unwrap().unwrap()
-                } else {
-                    self.experts_on(&self.seats[0], all, 0, &[], &scores, &input, &mut || Ok(())).unwrap()
-                };
+                let out = self.relayed(&self.seats[0], all, 0, &[], &scores, &input, &mut || Ok(())).unwrap().unwrap();
                 let after = self.e.stats();
-                // The host needs the choices and the input to route, but a relay sends them without a readback.
-                let read = if relays { 0 } else { 8 * r.used + 4 * r.latent };
-                assert_eq!(after.downloaded - before.downloaded, read as u64);
+                assert_eq!(before.downloaded, after.downloaded);
                 let bytes = all.place(0, 0).len() as u64;
                 assert_eq!((after.uploaded - before.uploaded) / bytes, 3 - cpu);
                 if warm && cpu == 0 { assert_eq!(after.allocations, before.allocations); }

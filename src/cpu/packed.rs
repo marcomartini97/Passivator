@@ -381,6 +381,10 @@ const TOGETHER: usize = 8;
 /// How many inputs a product has, and the rows and columns of its matrix.
 pub(crate) type Size = (usize, usize, usize);
 
+/// Up to so many weights take the `FEW` threads. Windows takes long to wake more: an expert of a million weights took half as
+/// long again on 32 threads.
+const SMALL: usize = if cfg!(windows) { 1 << 23 } else { 0 };
+
 /// Outputs of these sizes, the inputs of each one after the other. `f(i, rows, outs)` fills rows of output `i` for all its inputs.
 /// The threads share the ranges of all of them.
 pub(crate) fn in_ranges(sizes: &[Size], f: impl Fn(usize, std::ops::Range<usize>, &mut [&mut [f32]]) + Sync) -> Vec<Vec<f32>> {
@@ -392,7 +396,9 @@ pub(crate) fn in_ranges(sizes: &[Size], f: impl Fn(usize, std::ops::Range<usize>
         let step = ((1 << 17) / (n * cols)).clamp(32, 128).next_multiple_of(8);
         parts.extend((0..rows).step_by(step).map(|from| (i, from..rows.min(from + step))));
     }
-    parallel::run_with(parts.len(), Vec::new, |own: &mut Vec<f32>, part| {
+    let work: usize = sizes.iter().map(|&(n, rows, cols)| n * rows * cols).sum();
+    let most = if work <= SMALL { parallel::FEW } else { parallel::threads() };
+    parallel::run_on(most, parts.len(), Vec::new, |own: &mut Vec<f32>, part| {
         let (i, range) = parts[part].clone();
         let (n, rows, _) = sizes[i];
         own.clear();

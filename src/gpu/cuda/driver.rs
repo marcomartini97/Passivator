@@ -14,6 +14,7 @@ unsafe extern "C" {
     fn cuCtxPopCurrent_v2(ctx: *mut Ptr) -> i32;
     fn cuStreamCreate(stream: *mut Ptr, flags: u32) -> i32;
     fn cuStreamSynchronize(stream: Ptr) -> i32;
+    fn cuStreamQuery(stream: Ptr) -> i32;
     fn cuStreamWaitEvent(stream: Ptr, e: Ptr, flags: u32) -> i32;
     fn cuMemFreeAsync(p: u64, stream: Ptr) -> i32;
     fn cuMemAlloc_v2(p: *mut u64, size: usize) -> i32;
@@ -79,7 +80,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
     rc::Rc,
-    sync::{Arc, atomic::AtomicU32},
+    sync::{Arc, atomic::{AtomicU32, Ordering}},
 };
 const CHUNK: usize = 4 << 20;
 /// Chunks on their way at the same time. Copies wait behind the kernels queued before them, and the host fills the next
@@ -880,6 +881,13 @@ impl Device {
             }
             d.cores.set(cores.unsigned_abs().max(1));
             d.most.set(most);
+            // The usual driver of Windows never refuses memory. What does not fit goes to RAM, where kernels are many times
+            // slower, so buffers end at what is free now. `--gpus` can set another limit.
+            if !d.waits.get() {
+                let (mut free, mut total) = (0, 0);
+                check(cuMemGetInfo_v2(&mut free, &mut total))?;
+                d.limit.set(free as u64);
+            }
         }
         Ok(Rc::new(d))
     }
@@ -1052,7 +1060,7 @@ impl Device {
         let (held, kept) = self.held()?;
         let more = (size as u64).saturating_sub(if pooled { kept } else { 0 });
         if held.saturating_add(more) <= self.limit.get() { Ok(()) } else {
-            Err(io::Error::new(io::ErrorKind::OutOfMemory, "CUDA: out of the memory that --gpus allows"))
+            Err(io::Error::new(io::ErrorKind::OutOfMemory, "CUDA: out of the memory that the GPU has or --gpus allows"))
         }
     }
     /// Bytes that this device has from the driver, and those of them that its pools hold without use.
@@ -1399,13 +1407,27 @@ impl Device {
         }
         Ok(Shared { owner: self.clone(), ptr, words: words.clone() })
     }
-    pub(super) fn waits(&self) -> bool {
-        self.waits.get()
+    /// Has the driver of Windows start what is queued, which it otherwise holds back for more.
+    pub(super) fn start(&self) -> io::Result<()> {
+        if self.waits.get() {
+            return Ok(());
+        }
+        let _active = self.enter()?;
+        // SAFETY: the stream belongs to the device. 600 only says that it is not done yet.
+        match unsafe { cuStreamQuery(self.stream) } { 600 => Ok(()), status => check(status) }
     }
-    /// What is queued after this waits until word `at` is `value` or a little more.
+    /// What is queued after this waits until word `at` is `value` or a little more. Where the GPU cannot wait, the host does.
     pub(super) fn wait_for(self: &Rc<Self>, s: &Shared, at: usize, value: u32) -> io::Result<()> {
         if !s.belongs(self) || at >= s.len() {
             return Err(io::Error::other("no such shared word"));
+        }
+        if !self.waits.get() {
+            self.start()?;
+            // The other half of the numbers is older. The thread of the relay answers in any case, also after an error.
+            while s.words[at].load(Ordering::Acquire).wrapping_sub(value) > u32::MAX / 2 {
+                std::hint::spin_loop();
+            }
+            return Ok(());
         }
         let _active = self.enter()?;
         // SAFETY: the word is there, and `Shared` waits for the stream before it goes.
@@ -1591,6 +1613,24 @@ impl Device {
 mod tests {
     use super::*;
 
+    /// Also where the driver would go on in RAM.
+    #[test]
+    #[ignore = "requires NVIDIA GPU"]
+    fn buffers_end_where_the_card_does() {
+        let d = Device::open(0).unwrap();
+        let all = d.unused().unwrap().2;
+        for recycle in [true, false] {
+            let mut held = vec![];
+            let e = loop {
+                match d.allocate(256 << 20, recycle) {
+                    Ok(b) => held.push(b),
+                    Err(e) => break e,
+                }
+                assert!((held.len() as u64) << 28 <= all, "{} blocks", held.len());
+            };
+            assert!(!held.is_empty() && e.kind() == io::ErrorKind::OutOfMemory, "{e}");
+        }
+    }
     #[test]
     #[ignore = "needs a GPU"]
     fn growing_scratch_replaces_cold_buffers_without_exposing_padding() {

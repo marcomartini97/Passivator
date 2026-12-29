@@ -91,21 +91,32 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn workers() -> &'static Workers {
-    static WORKERS: OnceLock<Workers> = OnceLock::new();
-    static START: std::sync::Once = std::sync::Once::new();
-    let w = WORKERS.get_or_init(|| Workers {
+/// Loops of so few parts have threads of their own on Windows, which takes long to wake one. The same few are then still awake
+/// for the next loop, while a call to any of many finds another one asleep.
+pub const FEW: usize = 8;
+
+fn all() -> usize {
+    static ALL: OnceLock<usize> = OnceLock::new();
+    *ALL.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
+fn workers(count: usize) -> &'static Workers {
+    static MANY: (OnceLock<Workers>, std::sync::Once) = (OnceLock::new(), std::sync::Once::new());
+    static SOME: (OnceLock<Workers>, std::sync::Once) = (OnceLock::new(), std::sync::Once::new());
+    if cfg!(windows) && count <= FEW && all() > FEW { start(&SOME, FEW) } else { start(&MANY, all()) }
+}
+fn start((workers, started): &'static (OnceLock<Workers>, std::sync::Once), threads: usize) -> &'static Workers {
+    let w = workers.get_or_init(|| Workers {
         jobs: Mutex::default(),
         wake: Condvar::new(),
         started: AtomicUsize::new(0),
         asleep: AtomicUsize::new(0),
-        threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
+        threads,
     });
-    START.call_once(|| {
+    started.call_once(|| {
         for i in 1..w.threads {
             // Without the thread the others do its share.
             let _ = std::thread::Builder::new()
-                .name(format!("passivator-cpu-{i}"))
+                .name(format!("passivator-cpu-{i}-of-{threads}"))
                 .spawn(move || {
                     let mut seen = 0;
                     loop {
@@ -135,7 +146,7 @@ fn workers() -> &'static Workers {
 
 /// Threads a loop runs on, with the caller.
 pub fn threads() -> usize {
-    workers().threads
+    all()
 }
 
 /// Calls `f` with every index below `count`, each once and in any order. A panic in one of them comes out here, after
@@ -158,7 +169,7 @@ pub fn run(count: usize, f: impl Fn(usize) + Sync) {
         done: Condvar::new(),
         ended: AtomicBool::new(false),
     });
-    let w = workers();
+    let w = workers(count);
     let asleep = {
         let mut jobs = lock(&w.jobs);
         jobs.push_back(job.clone());
@@ -190,8 +201,12 @@ pub fn run(count: usize, f: impl Fn(usize) + Sync) {
 
 /// `run` with a value of its own for each thread, such as a buffer.
 pub fn run_with<S>(count: usize, init: impl Fn() -> S + Sync, f: impl Fn(&mut S, usize) + Sync) {
+    run_on(threads(), count, init, f);
+}
+/// The same on at most `most` threads.
+pub fn run_on<S>(most: usize, count: usize, init: impl Fn() -> S + Sync, f: impl Fn(&mut S, usize) + Sync) {
     let next = AtomicUsize::new(0);
-    run(count.min(threads()), |_| {
+    run(count.min(threads()).min(most.max(1)), |_| {
         let mut state = None;
         loop {
             let i = next.fetch_add(1, Relaxed);
@@ -254,6 +269,15 @@ mod tests {
                 hits[i].fetch_add(1, Relaxed);
             });
             assert!(hits.iter().all(|h| h.load(Relaxed) == 1));
+        }
+        for most in [0, 1, 3, 1000] {
+            let hits: Vec<AtomicUsize> = (0..100).map(|_| AtomicUsize::new(0)).collect();
+            let states = AtomicUsize::new(0);
+            run_on(most, 100, || states.fetch_add(1, Relaxed), |_, i| {
+                hits[i].fetch_add(1, Relaxed);
+            });
+            assert!(hits.iter().all(|h| h.load(Relaxed) == 1));
+            assert!((1..=most.max(1)).contains(&states.load(Relaxed)));
         }
         let sums = map(40, |i| map(50, |j| i * j).into_iter().sum::<usize>());
         assert!(sums.iter().enumerate().all(|(i, &s)| s == i * 1225));

@@ -173,7 +173,8 @@ Such a program has the backends of the machine that built it, and does not start
 What differs on Windows:
 
 - Sessions over Unix sockets are not available.
-- With the usual NVIDIA driver (WDDM), CUDA does not let the GPU wait for experts that the CPU runs. The CPU then chooses the experts of each layer, which can be slower if they do not all fit in VRAM.
+- With the usual NVIDIA driver (WDDM), CUDA does not let the GPU wait for experts that the CPU runs. The CPU then waits for them before it queues the next work of the layer, which can be a little slower if they do not all fit in VRAM.
+- That driver never refuses VRAM, but moves what does not fit to RAM, which is many times slower. So CUDA takes at most what is free when the program starts, unless `--gpus` sets a limit. Close programs that use much VRAM before.
 - CUDA and Vulkan passed the tests on Windows 11 with one RTX 2080 SUPER. The CPU and Vulkan were also tested with Wine.
 
 ## Running

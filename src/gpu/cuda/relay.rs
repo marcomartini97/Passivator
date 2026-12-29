@@ -69,10 +69,6 @@ fn spacing(width: usize) -> usize {
 pub(crate) struct Post(Shared);
 
 impl Engine {
-    /// Whether the GPU can choose experts and wait for those that the CPU runs.
-    pub(crate) fn relays(&self) -> bool {
-        self.0.waits()
-    }
     pub(crate) fn post(&self, r: &Relay) -> io::Result<Post> {
         self.0.share(r.words()).map(Post)
     }
@@ -150,6 +146,8 @@ impl Engine {
         let (parts, pairs) = (self.0.allocate(32 * count as usize, true)?, self.0.allocate(8 * count as usize, true)?);
         let back = t.back.as_ref().map(|_| self.0.allocate(32 * count as usize, true)).transpose()?;
         self.0.run(Op::Choose { c: &c, scores: &scores.0, input: &input.0, parts: &parts, back: back.as_ref(), pairs: &pairs })?;
+        // The thread that `sent` tells needs the letters soon.
+        self.0.start()?;
         sent()?;
         if rows > ONES {
             return Err(bad("too many rows"));
