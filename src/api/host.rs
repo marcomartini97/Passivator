@@ -323,8 +323,8 @@ fn ending<M: Host>(m: &M, ids: impl IntoIterator<Item = u32>) -> [u8; 4] {
 }
 
 /// Writes one reply on `text`, as the server would. `each` gets the tokens before the one that ends it, and can end it
-/// too.
-pub fn reply<M: Host>(text: M, prompt: Vec<u32>, extra: M::Extra, max: usize, (sampling, filters): (Sampling, &Filters), each: impl FnMut(u32) -> bool) -> Result<End> {
+/// too. Also how its drafts went.
+pub fn reply<M: Host>(text: M, prompt: Vec<u32>, extra: M::Extra, max: usize, (sampling, filters): (Sampling, &Filters), each: impl FnMut(u32) -> bool) -> Result<(End, Counts)> {
     struct Each<'a, F>(F, &'a mut Option<Result<End>>);
     impl<F: FnMut(u32) -> bool> Writer for Each<'_, F> {
         fn token(&mut self, id: u32, ends: bool) -> bool {
@@ -340,8 +340,9 @@ pub fn reply<M: Host>(text: M, prompt: Vec<u32>, extra: M::Extra, max: usize, (s
     while !s.is_idle() {
         s.tick();
     }
+    let counts = s.counts();
     drop(s);
-    how.unwrap_or_else(|| Err(io::Error::other("the reply never ended")))
+    Ok((how.unwrap_or_else(|| Err(io::Error::other("the reply never ended")))?, counts))
 }
 
 /// The same draws whether or not others are in the pass.

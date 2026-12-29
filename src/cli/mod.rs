@@ -411,12 +411,39 @@ fn on<C: Gpu>(command: &str, path: &str, rest: &[&str], kind: Kind, mut f: Flags
         Kind::Qwen4 => with(command, path, rest, &open::<C>(path, team, &f)?.with(&aids), &f, &tokenizer),
     }
 }
+/// Says where drafts come from, and whether the model has a layer for them.
+fn show_drafts<C: Gpu, M: Decoder<C>>(m: &Loaded<M>, f: &Flags) -> Result<()> {
+    let most = f.get("drafts", 0usize)?;
+    match (&m.aids.helper, m.model.drafting().is_some()) {
+        (Some((_, most)), _) => eprintln!("drafts: on, up to {most} tokens from the --draft-model"),
+        (_, true) if most > 0 => {
+            let from = f.0.get("draft-head").map_or("the draft layer found inside the model".into(), |path| format!("the --draft-head {path}"));
+            eprintln!("drafts: on, up to {most} tokens from {from}");
+        }
+        (_, false) if most > 0 => eprintln!("drafts: no draft layer found inside the model, so --drafts {most} does nothing"),
+        (_, true) => eprintln!("drafts: off, but the model has a draft layer inside. --drafts 2 turns it on"),
+        _ => {}
+    }
+    let copies = f.get("copy", 0usize)?;
+    if copies > 0 {
+        eprintln!("drafts: also up to {copies} tokens copied from earlier text (--copy 0 turns that off)");
+    }
+    Ok(())
+}
 fn with<C: Gpu, M: Decoder<C>>(command: &str, path: &str, rest: &[&str], m: &Loaded<M>, f: &Flags, tokenizer: &dyn Fn() -> Result<Tokenizer>) -> Result<()> {
     let limit = f.get("tokens", 128usize)?;
     let (mut f, quotes) = (Flags(f.0.clone()), f.0.contains_key("draft-text"));
     // A bench repeats its prompt, which would make copies look too good.
     f.0.entry("copy".into()).or_insert_with(|| if command == "bench" && !quotes { "0" } else { "8" }.into());
     let f = &f;
+    let drafting = match command {
+        "run" | "serve" | "generate" => true,
+        "bench" => !f.0.contains_key("image") && !f.0.contains_key("parallel"),
+        _ => false,
+    };
+    if drafting {
+        show_drafts(m, f)?;
+    }
     match (command, rest) {
         ("run", [prompt]) => {
             let tokenizer = tokenizer()?;
@@ -439,7 +466,7 @@ fn with<C: Gpu, M: Decoder<C>>(command: &str, path: &str, rest: &[&str], m: &Loa
             o.timelines(timed)?;
             let (n, mut start, mut first, mut count, mut shown) = (ids.len(), Instant::now(), true, 0, Ok(()));
             let greedy = (Sampling::default(), &Filters::default());
-            api::reply(t, ids, pictures, limit, greedy, |id| {
+            let (_, drafts) = api::reply(t, ids, pictures, limit, greedy, |id| {
                 if std::mem::take(&mut first) {
                     let seconds = start.elapsed().as_secs_f64();
                     eprintln!("{n} tokens read in {seconds:.3} s ({:.1} tok/s)", n as f64 / seconds);
@@ -457,6 +484,9 @@ fn with<C: Gpu, M: Decoder<C>>(command: &str, path: &str, rest: &[&str], m: &Loa
             if count > 0 {
                 let seconds = start.elapsed().as_secs_f64();
                 eprintln!("{count} tokens after the first in {seconds:.3} s ({:.1} tok/s)", count as f64 / seconds);
+            }
+            if let Some(drafts) = drafts.since(&Default::default()) {
+                eprintln!("{drafts}");
             }
             if timed && count > 0 {
                 show(f, ("writing", ""), start, count, o, false, &mut unused)?;

@@ -116,6 +116,9 @@ impl State {
                 write!(out, " | {name} {:.1} tok/s", tokens as f64 / time).unwrap();
             }
         }
+        if let Some(drafts) = self.drafts.since(&old.drafts) {
+            write!(out, " | {drafts}").unwrap();
+        }
         let first = self.ttft.count() - old.ttft.count();
         if first > 0 {
             write!(out, " | first token after {:.2} s", (self.ttft.sum - old.ttft.sum) / first as f64).unwrap();
@@ -353,11 +356,11 @@ fn lines_tell_what_is_new() {
     let reading = now();
     assert_eq!(reading.line(&start).unwrap(), "1 running, 0 waiting, 0 done | reading 150.0 tok/s | context 25% full");
     job.token(300);
-    m.worked([of(300, 2000), of(1, 100)], Default::default(), None);
+    m.worked([of(300, 2000), of(1, 100)], Counts { offered: 8, accepted: 6, ..Default::default() }, None);
     job.finish(300, 1, false);
     let end = now();
     let line = end.line(&reading).unwrap();
-    assert!(line.starts_with("0 running, 0 waiting, 1 done | writing 10.0 tok/s | first token after 0.0"), "{line}");
+    assert!(line.starts_with("0 running, 0 waiting, 1 done | writing 10.0 tok/s | drafts 75% accepted (6 of 8 tokens) | first token after 0.0"), "{line}");
     assert_eq!(end.line(&end), None);
 }
 #[test]

@@ -209,6 +209,7 @@ Any OpenAI-compatible client works with `http://127.0.0.1:8080/v1` as its addres
 | `--parallel <n>` | replies written at the same time (default 4) |
 | `--experts-mib <n>`, `--ram-mib <n>` | most VRAM and RAM for experts |
 | `--copy <n>` | most tokens copied at once as a draft (default 8) |
+| `--drafts <n>` | most tokens guessed at once by the draft layer of the model, if its file has one (default 0). The start of the program says whether one was found, and the server's status line how many drafted tokens were accepted |
 | `--chats-dir <folder>` | where idle chats go when their RAM is full |
 | `--mmproj <file>` | image projector, for models that read images |
 | `--oecp-socket <path>` | socket for OECP level 1 |

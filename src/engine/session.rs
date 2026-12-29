@@ -54,6 +54,13 @@ pub struct Counts {
     pub check: Duration,
     pub commit: Duration,
 }
+impl Counts {
+    /// How many tokens of drafts were right since `old`, for people. None if there were no drafts.
+    pub fn since(&self, old: &Self) -> Option<String> {
+        let (offered, accepted) = (self.offered - old.offered, self.accepted - old.accepted);
+        (offered > 0).then(|| format!("drafts {:.0}% accepted ({accepted} of {offered} tokens)", 100. * accepted as f64 / offered as f64))
+    }
+}
 impl std::ops::AddAssign for Counts {
     fn add_assign(&mut self, o: Self) {
         self.rounds += o.rounds;
