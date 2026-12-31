@@ -822,3 +822,97 @@ fn layer_norm_activations_and_broadcast_gates() {
         close(&e.download(&got).unwrap(), &expected);
     }
 }
+
+#[test]
+#[ignore = "requires the compiled GPU backends"]
+fn stream_kernel_profile() {
+    use crate::{cpu::compute::Cpu, engine::compute::Compute};
+    fn run(g: impl Compute, backend: &str, stats: impl Fn() -> Stats) {
+        for (streams, rows, width) in [(5, 3, 67), (3, 2, 161), (4, 128, 2048)] {
+            let len = rows * width;
+            let data = |n, step| (0..n).map(|i: usize| (i * step % 127usize) as f32 / 64. - 1.).collect::<Vec<_>>();
+            let (x, gates, value) = (data(len * streams, 7usize), data(len * streams, 13), data(len, 11));
+            let (a, b, v) = (g.row(&x).unwrap(), g.row(&gates).unwrap(), g.row(&value).unwrap());
+            for matched in [false, true] {
+                let expected = if matched {
+                    Cpu.matched(&x, &gates, &value, streams, width)
+                } else {
+                    Cpu.gated_mean(&x, &gates, streams, width)
+                }.unwrap();
+                let launch = || if matched {
+                    g.matched(&a, &b, &v, streams, width)
+                } else {
+                    g.gated_mean(&a, &b, streams, width)
+                }.unwrap();
+                close(&g.host(&launch()).unwrap(), &expected);
+                let mut times = [0.; 7];
+                for time in &mut times {
+                    let before = stats();
+                    let start = std::time::Instant::now();
+                    let mut out = launch();
+                    for _ in 1..64 {
+                        out = launch();
+                    }
+                    let after = stats();
+                    assert_eq!(after.uploaded, before.uploaded);
+                    assert_eq!(after.downloaded, before.downloaded);
+                    let got = g.host(&out).unwrap();
+                    *time = start.elapsed().as_secs_f64() * 1e6 / 64.;
+                    close(&got, &expected);
+                }
+                times.sort_by(f64::total_cmp);
+                eprintln!("{backend} width={width} matched={matched} {:.2} us/call", times[3]);
+            }
+        }
+    }
+    #[cfg(backend = "cuda")]
+    {
+        let e = cuda::Engine::new(0).unwrap();
+        run(cuda::compute::Cuda::new(&e, 0), "CUDA", || e.stats());
+    }
+    #[cfg(backend = "vulkan")]
+    {
+        let e = vulkan::Engine::new(0).unwrap();
+        run(vulkan::compute::Vulkan::new(&e, 0), "Vulkan", || e.stats());
+    }
+}
+
+#[test]
+#[ignore = "requires the compiled GPU backends"]
+fn shared_stream_updates_and_norms() {
+    use crate::{cpu::compute::Cpu, engine::compute::Compute};
+
+    fn run(g: &impl Compute, width: usize) -> Vec<f32> {
+        let data = |n: usize, k: usize| {
+            let v: Vec<_> = (0..n).map(|i| (i * k % 101) as f32 / 64. - 0.75).collect();
+            g.row(&v).unwrap()
+        };
+        let (rows, streams) = (5, 3);
+        let x = data(rows * streams * width, 7);
+        let mut state = g.from_rows(&x, streams, width).unwrap();
+        let other = g.from_rows(&x, streams, width).unwrap();
+        let update = data(rows * width, 3);
+        let weights = g.gate(&[0.5, 0.25, -0.5, 1., 0.75, 0.25]).unwrap();
+        let strengths = data(rows * streams, 17);
+        for _ in 0..2 {
+            g.write(&mut state, &weights, &update).unwrap();
+            g.write_plain(&mut state, &strengths, &update).unwrap();
+        }
+        let read = g.read(&state, &g.gate(&[0.5, -0.25, 1.]).unwrap()).unwrap();
+        let gain = data(width, 11);
+        let layer = g.layer_norm(&read, &gain, &data(width, 5), 1e-5).unwrap();
+        let rms = g.rms_norm(&read, &gain, 1e-5).unwrap();
+        let unchanged = g.stream_rows(&other, width).unwrap();
+        assert_eq!(g.host(&unchanged).unwrap(), g.host(&x).unwrap());
+        [read, layer, rms].iter().flat_map(|v| g.host(v).unwrap()).collect()
+    }
+    fn check(g: impl Compute) {
+        for width in [31, 259, 1024, 1057, 4096] {
+            close(&run(&g, width), &run(&Cpu, width));
+        }
+    }
+    #[cfg(backend = "cuda")]
+    check(cuda::compute::Cuda::new(&cuda::Engine::new(0).unwrap(), 0));
+    #[cfg(backend = "vulkan")]
+    check(vulkan::compute::Vulkan::new(&vulkan::Engine::new(0).unwrap(), 0));
+}

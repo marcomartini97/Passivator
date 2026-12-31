@@ -156,7 +156,7 @@ pub(super) struct Resident {
     expert_count: Cell<usize>,
     vram: RefCell<Option<Vram<Slot>>>,
     blocks: RefCell<Vec<Option<Rc<Buffer>>>>,
-    tables: RefCell<std::collections::HashMap<usize, Table>>,
+    tables: RefCell<std::collections::HashMap<(usize, usize), Table>>,
     jobs: Cell<(u64, u64)>,
     pending: RefCell<Vec<(usize, Vector)>>,
     /// Bytes in use before the pass, and what a row of a prompt has needed so far.
@@ -217,8 +217,13 @@ impl Resident {
     }
     #[allow(clippy::too_many_arguments)]
     pub fn route(&self, e: &Engine, all: &mut Experts, layer: usize, bias: &[f32], scores: &Vector, latent: &Vector, during: &mut dyn FnMut() -> Result<()>) -> Result<Vector> {
+        let rows = latent.elements() / all.routing.latent;
         let home = self.homes.borrow().get(layer).copied().unwrap_or(0);
-        if let Some(other) = self.beside.of(layer) {
+        if let Some(other) = self.beside.of(layer, rows) {
+            if let Some(n) = self.beside.prefix(layer, rows) {
+                return crate::gpu::team::split_prompt(e, &self.beside, other, all, layer, bias, scores, latent, n,
+                    |all, s, x| self.local(0, e, all, layer, bias, s, x, during));
+            }
             // One wait for both. The device goes on with the independent mixer meanwhile.
             let rows = e.0.read_later(&[&scores.0, &latent.0])?;
             during()?;
@@ -227,22 +232,29 @@ impl Resident {
             let latent = scores.split_off(scores.len() - latent.elements());
             return e.upload(&other.run(all, layer, bias, &scores, &latent)?);
         }
-        if home == 0 {
-            return self.local(e, all, layer, bias, scores, latent, during);
+        if home == 0 || home == AWAY || self.beside.peer_local(home, rows) {
+            return self.local(0, e, all, layer, bias, scores, latent, during);
+        }
+        if let Some(n) = self.beside.peer_prefix(home, rows) {
+            return self.team.visit_split(
+                home, all, scores, latent, n,
+                |all, s, x| self.local(home, self.team.engine(home), all, layer, bias, &s, &x, &mut || Ok(())),
+                |all, s, x| self.local(0, e, all, layer, bias, &s, &x, during),
+            );
         }
         during()?;
         self.team.visit(home, [scores, latent], latent.elements(), |[scores, latent]| {
-            self.local(self.team.engine(home), all, layer, bias, &scores, &latent, &mut || Ok(()))
+            self.local(home, self.team.engine(home), all, layer, bias, &scores, &latent, &mut || Ok(()))
         })
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn local(&self, e: &Engine, all: &mut Experts, layer: usize, bias: &[f32], scores: &Vector, latent: &Vector, during: &mut dyn FnMut() -> Result<()>) -> Result<Vector> {
+    fn local(&self, card: usize, e: &Engine, all: &mut Experts, layer: usize, bias: &[f32], scores: &Vector, latent: &Vector, during: &mut dyn FnMut() -> Result<()>) -> Result<Vector> {
         let (r, vram) = (all.routing, self.vram.borrow());
-        let slot = |id: usize| vram.as_ref().and_then(|v| v.get((layer, id)));
+        let slot = |id: usize| vram.as_ref().and_then(|v| v.get((layer, id))).filter(|s| s.card == card);
         let version = vram.as_ref().map_or(0, Vram::version);
         let mut tables = self.tables.borrow_mut();
-        if !tables.get(&layer).is_some_and(|t| t.version == version && t.bias == bias) {
+        if !tables.get(&(card, layer)).is_some_and(|t| t.version == version && t.bias == bias) {
             let mut data = Vec::new();
             let mut blocks = Vec::new();
             let first = all.place(layer, 0);
@@ -270,14 +282,19 @@ impl Resident {
                 addresses.extend(address.unwrap_or_default().map(f32::from_bits));
             }
             data.append(&mut addresses);
-            tables.insert(layer, Table { version, whole, alike, blocks, data: e.upload(&data)?, bias: bias.to_vec() });
+            tables.insert((card, layer), Table { version, whole, alike, blocks, data: e.upload(&data)?, bias: bias.to_vec() });
         }
-        let t = &tables[&layer];
+        let t = &tables[&(card, layer)];
         let plan = t.plan(e, &r, scores)?;
         let n = scores.elements() / r.per_layer;
-        // The device finds the experts of a single row by their addresses.
-        let far = n == 1 && t.alike && !t.blocks.is_empty() && reads_far(e, all.place(layer, 0), &r);
-        if t.whole {
+        // With addresses a single dispatch covers every chosen expert of every row.
+        // Leave batches that can reuse weights on tensor cores to the panel path.
+        let direct = n == 1 || t.whole && (n < GROUPED || !fits(e, all.place(layer, 0), &r));
+        let far = direct && t.alike && !t.blocks.is_empty() && reads_far(e, all.place(layer, 0), &r);
+        // Bank::run scans every row once per block. For large split banks group
+        // prompt rows by expert instead, so only the owning block sees each row.
+        let grouped = n >= GROUPED && t.blocks.len() > 1 || n > 1 && t.blocks.len() > r.used;
+        if t.whole && (far || !grouped) {
             during()?;
             let bank = Bank { e, table: t, plan: &plan, blocks: &self.blocks.borrow(), routing: r };
             let result = if far { bank.chosen(all.place(layer, 0), latent)? } else { bank.run(all.place(layer, 0), latent)? };
@@ -287,7 +304,11 @@ impl Resident {
         }
         // One wait for selected IDs, weights and the rows the CPU may need.
         let pairs = e.columns(&plan, 4, 2, 2)?;
-        let choices = e.0.read_later(&[&pairs.0, &latent.0])?;
+        let choices = if t.whole {
+            e.0.read_later(&[&pairs.0])?
+        } else {
+            e.0.read_later(&[&pairs.0, &latent.0])?
+        };
         // The device goes on with the independent mixer while they travel.
         during()?;
         // Nor does it wait for the host to know which experts it has. It leaves the others out.
@@ -379,7 +400,7 @@ impl Resident {
             } else {
                 drop(blocks);
                 let mut late = vec![];
-                let work = |late: &mut Vec<_>, staged: &mut u64| self.shares(e, all, layer, latent, &here, late, staged);
+                let work = |late: &mut Vec<_>, staged: &mut u64| self.shares(card, e, all, layer, latent, &here, late, staged);
                 let made = if there.is_empty() {
                     work(&mut late, &mut staged)?
                 } else {
@@ -421,9 +442,9 @@ impl Resident {
 
     /// What experts make of the rows of a prompt. Those that find no memory go to `there`.
     #[allow(clippy::too_many_arguments)]
-    fn shares<'j>(&self, e: &Engine, all: &Experts, layer: usize, latent: &Vector, here: &[Job<'j>], there: &mut Vec<Job<'j>>, staged: &mut u64) -> Result<Vector> {
+    fn shares<'j>(&self, card: usize, e: &Engine, all: &Experts, layer: usize, latent: &Vector, here: &[Job<'j>], there: &mut Vec<Job<'j>>, staged: &mut u64) -> Result<Vector> {
         let (r, vram, blocks) = (all.routing, self.vram.borrow(), self.blocks.borrow());
-        let slot = |id: usize| vram.as_ref().and_then(|v| v.get((layer, id)));
+        let slot = |id: usize| vram.as_ref().and_then(|v| v.get((layer, id))).filter(|s| s.card == card);
         let n = latent.elements() / r.latent;
         let (many, rest): (Vec<_>, Vec<_>) = here.iter().copied().partition(|j| {
             (n >= GROUPED || j.1.len() >= PANELS_FROM as usize) && fits(e, all.place(layer, j.0), &r)
@@ -523,6 +544,9 @@ impl Resident {
     }
 }
 impl ExpertStore for Resident {
+    fn trial(&self, card: usize, limit: usize) -> Box<dyn ExpertStore> {
+        Box::new(Self::new(limit, Team::from(self.team.engine(card).clone())))
+    }
     fn measure(&self, all: &mut Experts, limit: usize, streamed: bool) -> Result<Vec<usize>> {
         if !streamed && self.limit != 0 {
             self.time(all)?;
@@ -633,13 +657,14 @@ impl ExpertStore for Resident {
     fn jobs(&self) -> (u64, u64) {
         self.jobs.get()
     }
-    fn run(&self, all: &mut Experts, layer: usize, bias: &[f32], scores: &[f32], latent: &[f32]) -> Result<Vec<f32>> {
+    fn submit(&self, all: &mut Experts, layer: usize, bias: &[f32], scores: &[f32], latent: &[f32]) -> Result<crate::experts::stores::Answer> {
         let e = self.team.engine(0);
         let before = crate::gpu::Device::component(&*e.0, "experts");
-        let y = self.local(e, all, layer, bias, &e.upload(scores)?, &e.upload(latent)?, &mut || Ok(()))?;
-        let y = e.download(&y);
+        let y = self.local(0, e, all, layer, bias, &e.upload(scores)?, &e.upload(latent)?, &mut || Ok(()))?;
+        let pending = e.0.read_later(&[&y.0]);
         crate::gpu::Device::component(&*e.0, before);
-        y
+        let pending = pending?;
+        Ok(Box::new(move || pending.wait()))
     }
 }
 /// What experts, each at a byte of a buffer, make of their own rows. The same step of all of them goes side by side.
@@ -771,16 +796,20 @@ impl Bank<'_> {
 }
 
 
-/// What the experts of a single row that are on the device make of it, for places that `reads_far` allows. `blocks`: all that the
+/// What the resident experts make of the input rows, for places that `reads_far` allows. `blocks`: all that the
 /// table names.
 fn chosen(e: &Engine, table: &Table, plan: &Vector, blocks: &[&Buffer], r: &Routing, p: &Place, x: &Vector) -> Result<Vector> {
     let reach = e.0.reach(blocks.iter().copied())?;
+    let slots = plan.elements() / 4;
+    if slots != x.elements() / r.latent * r.used {
+        return Err(bad("expert plan and input batch differ"));
+    }
     let ((first, down), offsets) = (p.form.kinds(), p.layout().0);
     let mul = |kind, run: usize, x: &Buffer, dims: [usize; 2], down, dot, epilogue, arg| {
-        let y = e.output(r.used * dims[1])?;
+        let y = e.output(slots.checked_mul(dims[1]).ok_or_else(|| bad("expert product too large"))?)?;
         let buffers = [&*y.0, &*table.data.0, x, &*plan.0];
         let [cols, rows] = [small(dims[0])?, small(dims[1])?];
-        let step = shader::chosen_plan(kind, [cols, rows], down, dot, epilogue, buffers, small(offsets[run] / 4)?, [small(r.per_layer)?, small(r.used)?], arg)?;
+        let step = shader::chosen_plan(kind, [cols, rows], down, dot, epilogue, buffers, small(offsets[run] / 4)?, [small(r.per_layer)?, small(r.used)?, small(slots)?], arg)?;
         e.0.run_reaching(step, Some(&reach))?;
         Ok::<_, std::io::Error>(y)
     };
@@ -997,6 +1026,22 @@ mod tests {
                     }
                 }
                 assert!(wants[0] != wants[1]);
+
+                // A second token has different input and choice order. Check both the
+                // rounded up projection and the per-choice down projection across rows.
+                let second = e.upload(&input.iter().rev().copied().collect::<Vec<_>>()).unwrap();
+                let mut next = e.download(&plan).unwrap();
+                next.rotate_left(4);
+                let next = e.upload(&next).unwrap();
+                let held: Vec<&Buffer> = blocks.iter().map(|b| &b.0).collect();
+                let single = chosen(&e, &table, &next, &held, &r, &p, &second).unwrap();
+                let inputs = e.join(&[x, second]).unwrap();
+                let plans = e.join(&[plan, next]).unwrap();
+                let before = e.stats();
+                let pair = chosen(&e, &table, &plans, &held, &r, &p, &inputs).unwrap();
+                let after = e.stats();
+                assert_eq!((after.downloaded, after.uploaded), (before.downloaded, before.uploaded));
+                assert_eq!(e.download(&pair).unwrap(), [e.download(&made[2]).unwrap(), e.download(&single).unwrap()].concat());
             }
         }
     }

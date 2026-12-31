@@ -35,6 +35,16 @@ one() { # name, source, options
         echo "error: $source.rs has $calls barriers, but $bars once compiled" >&2
         return 1
     fi
+    case "$name" in
+        *_pascal)
+            if grep -q 'mma\.sync' "$name.ptx"; then
+                rm "$name.ptx"
+                echo "error: $name.ptx contains mma.sync unsupported on sm_61" >&2
+                return 1
+            fi
+            sed -i 's/\.target sm_[0-9a-z]*/.target sm_61/; s/\.version [0-9.]*/.version 6.5/' "$name.ptx"
+            ;;
+    esac
     echo "$compiler" >compiler
 }
 jobs=
@@ -51,6 +61,15 @@ start panels panels
 start image image
 start latent latent
 start small small
+# Pascal (sm_61) without tensor cores: warp-shuffle and dp4a fallbacks.
+start vector_pascal vector --cfg pascal
+start tiles_few_pascal tiles --cfg few --cfg pascal
+start tiles_many_pascal tiles --cfg pascal
+start trellis_few_pascal trellis --cfg few --cfg pascal
+start trellis_many_pascal trellis --cfg pascal
+start panels_pascal panels --cfg pascal
+start image_pascal image --cfg pascal
+start small_pascal small --cfg pascal
 # Once more with products of 16 columns, which `src/gpu/driver.rs` takes for data centre cards.
 export CUDA_OXIDE_DEVICE_ARCH=sm_80
 start vector_deep vector --cfg deep

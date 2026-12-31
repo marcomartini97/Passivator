@@ -105,9 +105,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_delta_few(
     while t < at + rows {
         let gates = ab.add(t * nh * (1 + ns));
         let a = *gates.add(h) + bias;
-        // log(1 + e^a) without overflow.
-        let soft = if a > 20. { a } else { lg2_approx_f32(1. + exp(a)) * core::f32::consts::LN_2 };
-        let mut keep = exp(-rate * soft);
+        let mut keep = math::decay(a, rate);
         let mut j = 0;
         while j < ns {
             let p = k.add((t * nk * ns + g * ns + j) * KEYS);
@@ -226,9 +224,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_delta_blocks(
             *rates.add(id) = if id % per < ns {
                 sigmoid(pace)
             } else {
-                let a = pace + bias;
-                // log(1 + e^a) without overflow.
-                exp(-rate * if a > 20. { a } else { lg2_approx_f32(1. + exp(a)) * core::f32::consts::LN_2 })
+                math::decay(pace + bias, rate)
             };
         }
         barrier();

@@ -90,7 +90,6 @@ struct Card<'a> {
 struct Ahead {
     /// By layer, the tables of slots that are up to date. None inside: this path cannot run the layer.
     slots: Vec<Option<Option<Slots>>>,
-    bias: Vec<Option<Vector>>,
     misses: Vec<usize>,
 }
 impl vram::Device for Card<'_> {
@@ -213,7 +212,9 @@ impl Profile {
 
 /// What each GPU has for the experts on it.
 struct Seat {
+    card: usize,
     e: Engine,
+    bias: RefCell<Vec<Option<Vector>>>,
     staging: RefCell<Option<Staging>>,
     /// Slots of a block of `staging`.
     staged: Cell<usize>,
@@ -235,9 +236,11 @@ struct Seat {
     zeros: RefCell<Option<Vector>>,
 }
 impl Seat {
-    fn new(e: &Engine) -> Self {
+    fn new(card: usize, e: &Engine) -> Self {
         Self {
+            card,
             e: e.clone(),
+            bias: RefCell::default(),
             staging: RefCell::default(),
             staged: Cell::new(STAGED),
             whole: Cell::default(),
@@ -325,7 +328,7 @@ impl Cuda {
     /// The same on several GPUs.
     pub fn on(e: Team, limit: usize) -> Self {
         Self {
-            seats: (0..e.count()).map(|i| Seat::new(e.engine(i))).collect(),
+            seats: (0..e.count()).map(|i| Seat::new(i, e.engine(i))).collect(),
             homes: RefCell::default(),
             beside: e.beside(limit),
             e,
@@ -448,15 +451,15 @@ impl Cuda {
             }
         }
     }
-    /// The router's bias of a layer, which stays in VRAM. None if it has none.
-    fn bias(&self, e: &Engine, layers: usize, layer: usize, bias: &[f32]) -> Result<Option<Vector>> {
+    /// The router's bias of a layer, which stays in VRAM on `seat`. None if it has none.
+    fn bias(&self, seat: &Seat, layers: usize, layer: usize, bias: &[f32]) -> Result<Option<Vector>> {
         if bias.is_empty() {
             return Ok(None);
         }
-        let known = &mut self.ahead.borrow_mut().bias;
+        let mut known = seat.bias.borrow_mut();
         known.resize_with(layers, || None);
         if known[layer].is_none() {
-            known[layer] = Some(e.keep(bias)?);
+            known[layer] = Some(seat.e.keep(bias)?);
         }
         Ok(known[layer].clone())
     }
@@ -525,9 +528,12 @@ impl Cuda {
     /// GPU lookup for a few rows. A layer with recent misses can return a staging
     /// plan while resident kernels and independent work are already queued.
     fn relayed(&self, seat: &Seat, all: &Experts, layer: usize, bias: &[f32], scores: &Vector, latent: &Vector, during: &mut dyn FnMut() -> Result<()>) -> Result<Option<Vector>> {
+        if seat.e.0.pre_turing() || self.homes.borrow().get(layer).copied().unwrap_or(0) != seat.card {
+            return Ok(None);
+        }
         let (r, rows) = (&all.routing, latent.elements() / all.routing.latent);
         let (vram, blocks, late) = (self.vram.borrow(), self.blocks.borrow(), seat.late.borrow());
-        let gains = self.bias(&seat.e, all.layers(), layer, bias)?;
+        let gains = self.bias(seat, all.layers(), layer, bias)?;
         let ahead = &mut *self.ahead.borrow_mut();
         let Some(vram) = vram.as_ref().filter(|_| rows <= relay::ROWS && (bias.is_empty() || !r.softmax)) else {
             return Ok(None);
@@ -997,16 +1003,28 @@ impl Compute for Cuda {
     }
 
     fn experts(&self, all: &mut Experts, layer: usize, bias: &[f32], scores: &Vector, latent: &Vector, during: &mut dyn FnMut() -> Result<()>) -> Result<Vector> {
-        if let Some(other) = self.beside.of(layer) {
+        let rows = latent.elements() / all.routing.latent;
+        if let Some(other) = self.beside.of(layer, rows) {
+            if let Some(n) = self.beside.prefix(layer, rows) {
+                return crate::gpu::team::split_prompt(self.engine(), &self.beside, other, all, layer, bias, scores, latent, n,
+                    |all, s, x| self.experts_on(&self.seats[0], all, layer, bias, s, x, during));
+            }
             // The mixer and the shared expert run here meanwhile.
             let (scores, latent) = (self.e.read_later(scores)?, self.e.read_later(latent)?);
             during()?;
             return self.e.upload(&other.run(all, layer, bias, &scores.wait()?, &latent.wait()?)?);
         }
         let home = self.homes.borrow().get(layer).copied().unwrap_or(0);
+        if home == 0 || home == AWAY || self.beside.peer_local(home, rows) {
+            return self.experts_on(&self.seats[0], all, layer, bias, scores, latent, during);
+        }
         let seat = &self.seats[home];
-        if home == 0 {
-            return self.experts_on(seat, all, layer, bias, scores, latent, during);
+        if let Some(n) = self.beside.peer_prefix(home, rows) {
+            return self.e.visit_split(
+                home, all, scores, latent, n,
+                |all, s, x| self.experts_on(seat, all, layer, bias, &s, &x, &mut || Ok(())),
+                |all, s, x| self.experts_on(&self.seats[0], all, layer, bias, &s, &x, during),
+            );
         }
         self.e.visit(home, [scores, latent], latent.elements(), |[scores, latent]| {
             self.experts_on(seat, all, layer, bias, &scores, &latent, during)
@@ -1032,6 +1050,9 @@ impl Compute for Cuda {
 }
 
 impl ExpertStore for Cuda {
+    fn trial(&self, card: usize, limit: usize) -> Box<dyn ExpertStore> {
+        Box::new(Self::new(self.e.engine(card), limit))
+    }
     fn measure(&self, all: &mut Experts, limit: usize, streamed: bool) -> Result<Vec<usize>> {
         let largest = all.ids().map(|(_, p)| p.layout().1).max().unwrap_or(0);
         self.streamed.set(streamed && all.routing.used <= STAGED);
@@ -1173,12 +1194,13 @@ impl ExpertStore for Cuda {
         let (cpu, all) = self.allocation.get();
         (cpu as u64, all as u64)
     }
-    fn run(&self, all: &mut Experts, layer: usize, bias: &[f32], scores: &[f32], latent: &[f32]) -> Result<Vec<f32>> {
+    fn submit(&self, all: &mut Experts, layer: usize, bias: &[f32], scores: &[f32], latent: &[f32]) -> Result<crate::experts::stores::Answer> {
         let before = self.e.component("experts");
         let y = self.experts_on(&self.seats[0], all, layer, bias, &self.e.upload(scores)?, &self.e.upload(latent)?, &mut || Ok(()))?;
-        let y = self.e.download(&y);
+        let pending = self.e.read_later(&y);
         self.e.component(before);
-        y
+        let pending = pending?;
+        Ok(Box::new(move || pending.wait()))
     }
 }
 
@@ -1192,7 +1214,7 @@ impl Cuda {
         let e = &seat.e;
         let rows = latent.elements() / all.routing.latent;
         // The GPU chooses if it can. Then few bytes travel, and the host has little to do while the GPU waits for it.
-        let gains = self.bias(e, all.layers(), layer, bias)?;
+        let gains = self.bias(seat, all.layers(), layer, bias)?;
         let best = e.best(scores, gains.as_ref(), &all.routing)?;
         let scores = if best.is_none() { Some(e.read_later(scores)?) } else { None };
         // Of many rows the CPU gets only those that its experts read.
@@ -1216,9 +1238,10 @@ impl Cuda {
         let (mut hits, mut misses) = (Vec::new(), Vec::new());
         let mut resident = Vec::new();
         {
+            let own_slots = self.homes.borrow().get(layer).copied().unwrap_or(0) == seat.card;
             let (vram, blocks, late) = (self.vram.borrow(), self.blocks.borrow(), seat.late.borrow());
             for (index, (&id, rows)) in picks.iter().enumerate() {
-                let slot = vram.as_ref().and_then(|v| v.get((layer, id))).filter(|_| !late.ids.contains(&(layer, id)));
+                let slot = own_slots.then(|| vram.as_ref().and_then(|v| v.get((layer, id)))).flatten().filter(|_| !late.ids.contains(&(layer, id)));
                 match slot.and_then(|s| Some((s, blocks[s.block].as_ref()?))) {
                     Some((s, b)) => {
                         let job = (all.place(layer, id), b.clone(), s.at, rows.as_slice());
@@ -1336,6 +1359,9 @@ impl Gpu for Cuda {
     fn open_specs(specs: &[crate::gpu::DeviceSpec], split: &crate::engine::gpu::Split) -> Result<Team> {
         Team::open_specs(crate::gpu::BackendKind::Cuda, specs, split)
     }
+    fn tune_matrices(team: &mut Team) -> Result<()> {
+        team.tune_matrices()
+    }
     fn free(team: &Team) -> Result<Vec<u64>> {
         team.unused()
     }
@@ -1353,6 +1379,14 @@ impl Gpu for Cuda {
     }
     fn cpu_frac(&self) -> Option<f64> {
         Cuda::cpu_frac(self)
+    }
+    fn calibration(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(line) = self.e.calibration() {
+            lines.push(line);
+        }
+        lines.extend(self.beside.calibration());
+        lines
     }
     fn finish(&self) -> Result<()> {
         self.e.finish()
@@ -1411,6 +1445,9 @@ mod tests {
         /// Drive a single layer with synthetic relative costs, independently of
         /// the speed of the test machine. All experts must be outside VRAM.
         pub(crate) fn check_decode_split(&self, all: &mut Experts) {
+            if self.seats[0].e.0.pre_turing() {
+                return;
+            }
             let r = all.routing;
             assert_eq!(r.used, 3);
             assert_eq!(self.resident().0, 0);

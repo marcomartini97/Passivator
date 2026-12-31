@@ -114,19 +114,16 @@ pub(crate) fn sigmoid(x: f32) -> f32 {
 /// max(0, c * tanh(x / c)) squared.
 #[inline(always)]
 pub(crate) fn capped_square(x: f32, c: f32) -> f32 {
-    if x <= 0. {
-        return 0.;
-    }
-    let v = x / c;
-    let t = if v < 0.1 {
-        let s = v * v;
-        v * (1. - s * (1. / 3. - s * (2. / 15.)))
-    } else if v > 10. {
-        1.
-    } else {
-        1. - 2. / (exp(2. * v) + 1.)
-    };
-    (c * t) * (c * t)
+    math::capped_square(x, c, |v| {
+        if v < 0.1 {
+            let s = v * v;
+            v * (1. - s * (1. / 3. - s * (2. / 15.)))
+        } else if v > 10. {
+            1.
+        } else {
+            1. - 2. / (exp(2. * v) + 1.)
+        }
+    })
 }
 
 /// 32 bits at an address that is a multiple of two.

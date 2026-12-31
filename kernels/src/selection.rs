@@ -103,3 +103,33 @@ pub(crate) fn combine<D: Device>(
         store(i, total);
     });
 }
+
+/// Advance the token histogram and apply the bias and repetition penalties.
+#[inline(always)]
+pub(crate) fn adjust<D: Rank>(
+    d: D, n: D::I, last: D::I, frequency: D::F, presence: D::F,
+    state: impl Fn(D::I) -> D::F, count: impl Fn(D::I, D::F), add: impl Fn(D::I, D::F),
+) {
+    portable::pointwise(d, n, |i| {
+        let zero = d.number(0.);
+        let seen = state(n + i) + d.pick(d.eq(i, last), d.number(1.), zero);
+        count(n + i, seen);
+        add(i, state(i) - frequency * seen - d.pick(d.gt(seen, zero), presence, zero));
+    });
+}
+
+/// Gather a weighted column from the selected rows. A missing expert has
+/// ID u32::MAX and must never be used to address the values buffer.
+#[inline(always)]
+pub(crate) fn gather<D: Device>(
+    d: D, row: D::I, used: D::I, base: D::F, source: impl Fn(D::I) -> D::I,
+    weight: impl Fn(D::I) -> D::F, value: impl Fn(D::I, D::I) -> D::F,
+) -> D::F {
+    let first = row * used;
+    let [total] = d.fold(first, first + used, 1, [base], |slot, [sum]| {
+        let id = source(slot);
+        let term = d.read_or_zero(id, d.index(u32::MAX as usize), || weight(slot) * value(slot, id));
+        [sum + term]
+    });
+    total
+}

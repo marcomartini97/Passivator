@@ -6,7 +6,7 @@
 #![feature(f16)]
 #![allow(unsafe_op_in_unsafe_fn, clippy::too_many_arguments)]
 use common::*;
-use crate::common::device::{float::*, local_id, group_id, subgroup, wmma::mma_m16n8k8_f32_f16};
+use crate::common::device::{float::*, local_id, group_id, subgroup, mma_f16};
 mod common;
 
 /// Two half floats.
@@ -105,7 +105,7 @@ unsafe fn attend<const G: usize>(q: *const u32, k: *const u32, v: *const u32, ou
         unrolled!(i < G, {
             let mut key = [0u32; 8];
             unrolled!(j < 8, { key[j] = *k.add(((t + j) * G + i) * 32); });
-            unrolled!(j < 8, { s[j] = mma_m16n8k8_f32_f16(s[j], query[i], key[j]); });
+            unrolled!(j < 8, { s[j] = mma_f16(s[j], query[i], key[j]); });
         });
         if (t + 8) * 8 > n {
             unrolled!(j < 8, { unrolled!(c < 4, { if (t + j) * 8 + 2 * l + c % 2 >= n { s[j][c] = f32::NEG_INFINITY; } }); });
@@ -155,16 +155,6 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_image_attend_wide
     attend::<16>(q, k, v, out, heads, size, patches, panels)
 }
 
-/// The error function (Abramowitz and Stegun, 7.1.26), to 1.5e-7.
-#[inline(always)]
-fn erf(x: f32) -> f32 {
-    let z = if x < 0. { -x } else { x };
-    let t = 1. / (1. + 0.327_591_1 * z);
-    let p = t * (0.254_829_6 + t * (-0.284_496_74 + t * (1.421_413_7 + t * (-1.453_152 + t * 1.061_405_4))));
-    let y = 1. - p * exp(-z * z);
-    if x < 0. { -y } else { y }
-}
-
 /// `how(x + bias) + base`, `wide` values a row, of which only the first `size` are not zero. `how`: 0 nothing, 1 GELU by way
 /// of tanh, 2 GELU, 3 SiLU of the first half of `x` times the second one, times `scale`. A block does a row.
 #[unsafe(no_mangle)]
@@ -189,15 +179,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_image_unit(
             if !bias.is_null() {
                 y += *bias.add(i);
             }
-            if how == 1 {
-                let z = 0.797_884_6 * (y + 0.044_715 * y * y * y);
-                // 1 + tanh z, over two.
-                y /= 1. + exp(-2. * z);
-            } else if how == 2 {
-                y *= 0.5 * (1. + erf(y * core::f32::consts::FRAC_1_SQRT_2));
-            } else if how == 3 {
-                y *= sigmoid(y) * *x.add(size as usize + i) * scale;
-            }
+            y = math::bend(y, how, || *x.add(size as usize + i), scale);
         }
         if !base.is_null() {
             y += *base.add(at);

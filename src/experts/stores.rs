@@ -3,13 +3,90 @@
 //! store travel through host memory, once there and once back for each of its layers.
 use super::{Id, routed::Experts};
 use crate::engine::gpu::homes;
-use std::{cell::RefCell, io::Result, rc::Rc};
+use std::{cell::{Cell, RefCell}, io::Result, rc::Rc};
 
 /// In place of a GPU: the layer belongs to another store.
 pub(crate) const AWAY: usize = usize::MAX;
 
+/// Submitted device work. The caller can queue the other half before waiting.
+pub type Answer = Box<dyn FnOnce() -> Result<Vec<f32>>>;
+
+// A prompt large enough to expose reuse of a matrix across tokens.
+const PROMPT: usize = 512;
+
+/// Time a resident layer including host transfers. The trial has its own slots, counters
+/// and routing tables. Discard the first pass of each size to exclude kernel setup.
+fn time_layer(store: &dyn ExpertStore, all: &mut Experts, layer: usize, limit: usize) -> Result<Option<[f64; 2]>> {
+    let r = all.routing;
+    let mut at = vec![AWAY; all.layers()];
+    at[layer] = 0;
+    store.open(all, limit, at)?;
+    store.fill(all)?;
+    if !(0..r.per_layer).all(|e| store.has((layer, e))) {
+        return Ok(None);
+    }
+    let mut times = [0.; 2];
+    // Run the prompt batch first so GPUs boost out of idle clocks before timing one token.
+    for (slot, rows) in [(1, PROMPT), (0, 1)] {
+        let input = vec![0.5; rows * r.latent];
+        let scores: Vec<_> = (0..rows * r.per_layer).map(|i| {
+            let rank = (i % r.per_layer + (i / r.per_layer) * r.used) % r.per_layer;
+            rank as f32 / r.per_layer as f32
+        }).collect();
+        let mut samples = [0.; 3];
+        for i in 0..=samples.len() {
+            let start = std::time::Instant::now();
+            store.run(all, layer, &[], &scores, &input)?;
+            let seconds = start.elapsed().as_secs_f64();
+            store.observe(all, rows)?;
+            if i > 0 { samples[i - 1] = seconds; }
+        }
+        samples.sort_by(f64::total_cmp);
+        times[slot] = samples[1];
+    }
+    Ok(Some(times))
+}
+
+/// Time one token's selected experts from RAM. Use different experts every
+/// pass so an unusually hot CPU cache cannot decide placement.
+fn host_token(all: &Experts, layer: usize) -> Result<f64> {
+    let r = all.routing;
+    let input = vec![0.5; r.latent];
+    let mut samples = [0.; 5];
+    for (i, time) in samples.iter_mut().enumerate() {
+        let jobs: Vec<super::routed::Job> = (0..r.used)
+            .map(|j| ((i * r.used + j) % r.per_layer, &[(0, 1.)][..])).collect();
+        *time = all.run(layer, &jobs, &input)?.1;
+    }
+    samples.sort_by(f64::total_cmp);
+    Ok(samples[2])
+}
+
+/// The lead can serve misses without a round trip to a second device. On slower
+/// peers fit complete layers and scale their share by relative throughput.
+fn balance(at: &mut [usize], layers: &[usize], room: &[usize], times: &[[f64; 2]]) {
+    for card in 1..room.len() {
+        let relative = (times[0][0] / times[card][0] * times[0][1] / times[card][1]).sqrt();
+        if relative >= 1.0 { continue; }
+        let mut left = (room[card] as f64 * relative) as usize;
+        let mut first = true;
+        for (home, &bytes) in at.iter_mut().zip(layers) {
+            if *home != card || bytes == 0 { continue; }
+            // Keep one full layer on a requested peer even when its proportional share is smaller.
+            if bytes <= left || first && bytes <= room[card] {
+                left = left.saturating_sub(bytes);
+                first = false;
+            } else {
+                *home = 0;
+            }
+        }
+    }
+}
+
 /// The experts that GPUs of one backend have.
 pub trait ExpertStore {
+    /// A separate cache on the same engine, dropped after timing one layer.
+    fn trial(&self, card: usize, limit: usize) -> Box<dyn ExpertStore>;
     /// Measures what copies and the CPU take, and allocates what passes need. The bytes for experts on each GPU.
     fn measure(&self, all: &mut Experts, limit: usize, streamed: bool) -> Result<Vec<usize>>;
     /// Bytes of the experts of each layer that its kernels can run.
@@ -36,34 +113,93 @@ pub trait ExpertStore {
     /// Experts outside VRAM that the CPU ran, and all of them.
     fn jobs(&self) -> (u64, u64);
     /// `Compute::experts` of a layer that it has, for rows in host memory.
-    fn run(&self, all: &mut Experts, layer: usize, bias: &[f32], scores: &[f32], latent: &[f32]) -> Result<Vec<f32>>;
+    fn submit(&self, all: &mut Experts, layer: usize, bias: &[f32], scores: &[f32], latent: &[f32]) -> Result<Answer>;
+    fn run(&self, all: &mut Experts, layer: usize, bias: &[f32], scores: &[f32], latent: &[f32]) -> Result<Vec<f32>> {
+        self.submit(all, layer, bias, scores, latent)?()
+    }
 }
 
 /// The stores of other backends beside the first GPU's own.
 #[derive(Default)]
 pub(crate) struct Beside {
     stores: Vec<Rc<dyn ExpertStore>>,
+    /// Number of same-backend GPUs (including the lead).
+    gpus: Cell<usize>,
     /// The store of each layer: 0 for the own one, then those above.
     homes: RefCell<Vec<usize>>,
+    /// Prompt split shares for every non-lead GPU: same-backend peers first, then other backends.
+    shares: RefCell<Vec<f64>>,
+    /// Up to this many rows can finish locally before one peer token, indexed like `shares`.
+    local: RefCell<Vec<usize>>,
+    /// Warm-up and expert splitting calibration lines recorded during `open`.
+    calibration: RefCell<Vec<String>>,
 }
 impl Beside {
     pub fn new(stores: Vec<Rc<dyn ExpertStore>>) -> Self {
-        Self { stores, homes: RefCell::default() }
+        Self { stores, gpus: Cell::new(1), ..Self::default() }
     }
     /// Those that have layers.
     fn busy(&self) -> Vec<&dyn ExpertStore> {
         let homes = self.homes.borrow();
         self.stores.iter().enumerate().filter(|(i, _)| homes.contains(&(i + 1))).map(|(_, s)| &**s).collect()
     }
+    fn remote_index(&self, store: usize) -> usize {
+        self.gpus.get().saturating_sub(1) + store
+    }
+    fn prefix_at(&self, idx: usize, rows: usize) -> Option<usize> {
+        let share = *self.shares.borrow().get(idx)?;
+        if rows < 32 { return None; }
+        Some(((rows as f64 * share).round() as usize).clamp(1, rows - 1))
+    }
+    fn learn_at(&self, idx: usize, remote: usize, local: usize, local_secs: f64, total_secs: f64) {
+        if remote == 0 || local == 0 || local_secs <= 0. || total_secs <= 0. { return; }
+        let mut shares = self.shares.borrow_mut();
+        let Some(share) = shares.get_mut(idx) else { return };
+        if total_secs > local_secs * 1.05 {
+            let r_local = local_secs / local as f64;
+            let r_remote = total_secs / remote as f64;
+            let target = (r_local / (r_local + r_remote)).clamp(0.005, 0.995);
+            *share = 0.3 * *share + 0.7 * target;
+        } else if total_secs <= local_secs * 1.02 {
+            *share = (*share * 1.15).min(0.95);
+        }
+    }
     /// The store of another backend that has a layer.
-    pub fn of(&self, layer: usize) -> Option<&dyn ExpertStore> {
+    pub fn of(&self, layer: usize, rows: usize) -> Option<&dyn ExpertStore> {
         let home = self.homes.borrow().get(layer).copied().unwrap_or(0);
-        home.checked_sub(1).map(|i| &*self.stores[i])
+        let i = home.checked_sub(1)?;
+        let idx = self.remote_index(i);
+        (rows > self.local.borrow().get(idx).copied().unwrap_or(0)).then(|| &*self.stores[i])
+    }
+    /// Whether a same-backend peer `home > 0` should be bypassed on short passes.
+    pub(crate) fn peer_local(&self, home: usize, rows: usize) -> bool {
+        let Some(idx) = home.checked_sub(1) else { return true };
+        rows <= self.local.borrow().get(idx).copied().unwrap_or(0)
+    }
+    /// Equal finish time for a same-backend peer `home > 0` on a prompt pass.
+    pub(crate) fn peer_prefix(&self, home: usize, rows: usize) -> Option<usize> {
+        self.prefix_at(home.checked_sub(1)?, rows)
+    }
+    /// Equal finish time when each device takes its measured time per row.
+    /// Keep short passes intact to avoid another launch and host transfer.
+    pub(crate) fn prefix(&self, layer: usize, rows: usize) -> Option<usize> {
+        let i = self.homes.borrow().get(layer).copied()?.checked_sub(1)?;
+        self.prefix_at(self.remote_index(i), rows)
+    }
+    /// Update the remote prompt share from observed local and total times so both
+    /// devices converge to finishing together on real prompts.
+    pub(crate) fn learn(&self, layer: usize, remote: usize, local: usize, local_secs: f64, total_secs: f64) {
+        let Some(i) = self.homes.borrow().get(layer).copied().and_then(|h| h.checked_sub(1)) else { return };
+        self.learn_at(self.remote_index(i), remote, local, local_secs, total_secs);
     }
     pub fn open(&self, own: &dyn ExpertStore, all: &mut Experts, limit: usize, streamed: bool) -> Result<()> {
         self.homes.borrow_mut().clear();
+        self.shares.borrow_mut().clear();
+        self.local.borrow_mut().clear();
+        self.calibration.borrow_mut().clear();
         let mut room = own.measure(all, limit, streamed)?;
         let gpus = room.len();
+        self.gpus.set(gpus);
         let mut reads = vec![own.reads(all)];
         // Without a need for them the others only cost time.
         let fits = all.bytes(|_| true) == reads[0] && reads[0].iter().sum::<usize>() <= room[0];
@@ -80,7 +216,54 @@ impl Beside {
             all.warm(|_| false);
         }
         let layers: Vec<usize> = (0..all.layers()).map(|l| reads.iter().map(|r| r[l]).max().unwrap_or(0)).collect();
-        let at = homes(&layers, &room, |gpu, l| reads[(gpu + 1).saturating_sub(gpus)][l] > 0);
+        let mut at = homes(&layers, &room, |gpu, l| reads[(gpu + 1).saturating_sub(gpus)][l] > 0);
+        // Keep the capacity split if it avoids spilling, or the backends support different formats.
+        let total = layers.iter().sum::<usize>();
+        if !streamed && room.len() > 1 && total > room.iter().sum::<usize>()
+            && reads.iter().all(|r| r == &layers) && layers == all.bytes(|_| true)
+            && let Some(layer) = layers.iter().position(|&n| n > 0 && room.iter().all(|&free| free >= n))
+        {
+            let mut times = Vec::new();
+            all.usage.set_quiet(true);
+            for (i, &free) in room.iter().enumerate() {
+                let trial = if i < gpus { own.trial(i, free) } else { self.stores[i - gpus].trial(0, free) };
+                match time_layer(&*trial, all, layer, free) {
+                    Ok(Some(t)) => times.push(t),
+                    Ok(None) => break,
+                    Err(e) => {
+                        eprintln!("GPU {i} expert warm-up failed, using memory placement: {e}");
+                        break;
+                    }
+                }
+            }
+            all.usage.set_quiet(false);
+            if times.len() == room.len() {
+                balance(&mut at, &layers, &room, &times);
+                *self.shares.borrow_mut() = times[1..].iter().map(|t| times[0][1] / (times[0][1] + t[1])).collect();
+                // Only bypass a slower peer when its weights are also in RAM.
+                // Budget for the lead's routing and a full set of misses on every row.
+                if early && times.len() > 1 {
+                    let host = host_token(all, layer)?;
+                    *self.local.borrow_mut() = times[1..].iter().map(|t| {
+                        (((t[0] - times[0][0]) / host) as usize).min(super::ROWS)
+                    }).collect();
+                    let shares: Vec<String> = self.shares.borrow().iter().map(|s| format!("{:.1}%", s * 100.)).collect();
+                    let line = format!(
+                        "Expert warm-up: {:.0} us/token in RAM, local row limits {:?}, prompt peer shares [{}]",
+                        host * 1e6, self.local.borrow(), shares.join(", ")
+                    );
+                    eprintln!("{line}");
+                    self.calibration.borrow_mut().push(line);
+                }
+                for (i, [one, many]) in times.iter().enumerate() {
+                    let count = at.iter().filter(|&&h| h == i).count();
+                    let unit = if count == 1 { "layer" } else { "layers" };
+                    let line = format!("GPU {i} expert warm-up: {:.0} us/token, {:.2} ms/{PROMPT} rows, {count} {unit}", one * 1e6, many * 1e3);
+                    eprintln!("{line}");
+                    self.calibration.borrow_mut().push(line);
+                }
+            }
+        }
         *self.homes.borrow_mut() = at.iter().map(|&h| (h + 1).saturating_sub(gpus)).collect();
         own.open(all, limit, at.iter().map(|&h| if h < gpus { h } else { AWAY }).collect())?;
         for (i, s) in self.stores.iter().enumerate().take(room.len() - gpus) {
@@ -127,5 +310,51 @@ impl Beside {
     pub fn cpu_frac(&self, own: &dyn ExpertStore) -> Option<f64> {
         let (cpu, all) = self.stores.iter().map(|s| s.jobs()).fold(own.jobs(), |a, b| (a.0 + b.0, a.1 + b.1));
         (all != 0).then(|| cpu as f64 / all as f64)
+    }
+    /// Warm-up and expert splitting calibration lines recorded during `open`.
+    pub fn calibration(&self) -> Vec<String> {
+        self.calibration.borrow().clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slower_peers_keep_whole_layers_within_budget() {
+        let mut at = [1, 1, 2, 1, 0, 1, 2, 1];
+        balance(&mut at, &[10; 8], &[10, 40, 20], &[[1., 1.], [2., 2.], [0.5, 0.5]]);
+        assert_eq!(at, [1, 1, 2, 0, 0, 0, 2, 0]);
+        balance(&mut at, &[10; 8], &[10, 40, 20], &[[1., 1.], [10., 10.], [1., 1.]]);
+        assert_eq!(at, [1, 0, 2, 0, 0, 0, 2, 0]);
+    }
+
+    #[test]
+    fn prompt_split_keeps_short_passes_together() {
+        let plan = Beside::default();
+        plan.homes.replace(vec![0, 1]);
+        assert_eq!(plan.prefix(1, 512), None);
+        plan.shares.replace(vec![0.25]);
+        assert_eq!(plan.prefix(0, 512), None);
+        assert_eq!(plan.prefix(1, 31), None);
+        assert_eq!(plan.prefix(1, 32), Some(8));
+        assert_eq!(plan.prefix(1, 1024), Some(256));
+        plan.shares.replace(vec![0.10]);
+        assert_eq!(plan.prefix(1, 1000), Some(100));
+        // If remote took 4x longer than local on 10% of the rows, share shrinks toward ~0.027.
+        plan.learn(1, 100, 900, 0.02, 0.08);
+        let shrunk = plan.shares.borrow()[0];
+        assert!(shrunk < 0.06 && shrunk > 0.02);
+        // If remote finished before local, share grows gently.
+        plan.learn(1, 20, 980, 0.02, 0.02);
+        assert!(plan.shares.borrow()[0] > shrunk);
+        // Same-backend peers index from 0, cross-backend stores follow after gpus - 1.
+        plan.gpus.set(2);
+        plan.shares.replace(vec![0.4, 0.2]);
+        plan.local.replace(vec![0, 2]);
+        assert!(!plan.peer_local(1, 1));
+        assert_eq!(plan.peer_prefix(1, 100), Some(40));
+        assert_eq!(plan.prefix(1, 100), Some(20));
     }
 }

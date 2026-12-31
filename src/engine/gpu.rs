@@ -23,6 +23,14 @@ impl Default for Split {
         Self { matrices: true, experts: true, shares: vec![] }
     }
 }
+impl Split {
+    /// Optional capacity heuristic for callers that prefer sharing only the experts, if the `dense` bytes beside them leave a third of the `free` ones of the first GPU to
+    /// keys, values and passes. Each product of a shared matrix has to go to the other GPUs and back, which is worth it only for
+    /// the room. `None`: a model without experts.
+    pub fn fitting(dense: Option<u64>, free: u64) -> Self {
+        Self { matrices: dense.is_none_or(|n| n > free / 3 * 2), ..Self::default() }
+    }
+}
 impl std::str::FromStr for Split {
     type Err = std::io::Error;
     fn from_str(s: &str) -> Result<Self> {
@@ -57,6 +65,8 @@ pub trait Gpu: Eyes + 'static {
     fn open(gpus: &[i32], shares: &[f64]) -> Result<Self::Team>;
     /// Opens a team that may span multiple backends (e.g. `0:cuda,0:vulkan`).
     fn open_specs(specs: &[DeviceSpec], split: &Split) -> Result<Self::Team>;
+    /// Calibrate unweighted matrix shares when the lead has room for dense weights.
+    fn tune_matrices(_team: &mut Self::Team) -> Result<()> { Ok(()) }
     /// Free bytes of each of them.
     fn free(team: &Self::Team) -> Result<Vec<u64>>;
     /// `limit`: the most bytes of experts on each of them.
@@ -75,6 +85,10 @@ pub trait Gpu: Eyes + 'static {
     /// The part of the other experts that the CPU ran, if somebody counts them.
     fn cpu_frac(&self) -> Option<f64> {
         None
+    }
+    /// Warm-up and multi-GPU splitting calibration lines for server startup output.
+    fn calibration(&self) -> Vec<String> {
+        Vec::new()
     }
     /// Waits for all work so far.
     fn finish(&self) -> Result<()>;
@@ -139,4 +153,16 @@ pub(crate) fn homes(layers: &[usize], room: &[usize], able: impl Fn(usize, usize
         taken[best] += n;
         best
     }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Split;
+
+    #[test]
+    fn matrices_are_shared_only_for_their_room() {
+        let shares = |dense, free| Split::fitting(dense, free).matrices;
+        assert!(!shares(Some(4), 6) && shares(Some(5), 6) && shares(None, 6) && shares(Some(1), 0));
+        assert!(Split::fitting(Some(4), 6).experts);
+    }
 }

@@ -632,6 +632,44 @@ mod vulkan {
     #[cfg(backend = "cuda")]
     use crate::gpu::compute::Cuda;
     #[cfg(backend = "cuda")]
+    #[test]
+    #[ignore = "requires NVIDIA GPU and Vulkan"]
+    fn split_prompt_preserves_rows_and_weights() {
+        fn run<C: crate::engine::gpu::Gpu>(gpus: &str) {
+            let p = pack();
+            let c = mixed::<C>(gpus, "experts", 16 * expert_bytes(), |t| t);
+            let m = Nemo::open(&p.path, c, 64 << 20, false, Default::default()).unwrap();
+            let o = &m.compute;
+            let mut all = m.experts.borrow_mut();
+            let mut random = Random(859);
+            assert_eq!(all.usage.history(), vec![0.; all.layers() * EXPERTS]);
+            let used = o.used();
+            assert!(used.iter().all(|card| card[1] > 0));
+            // Equal budgets place layer 1 on the peer. Include an uneven split and a short pass after it.
+            for n in [257, 513, 1, 257] {
+                let x: Vec<_> = (0..LATENT * n).map(|_| random.unit()).collect();
+                let scores: Vec<_> = (0..EXPERTS * n).map(|_| random.unit()).collect();
+                let want = Cpu.experts(&mut all, 1, &[], &scores, &x, &mut || Ok(())).unwrap();
+                o.make_room(&mut all, n).unwrap();
+                let mut calls = 0;
+                let got = o.experts(&mut all, 1, &[], &o.row(&scores).unwrap(), &o.row(&x).unwrap(), &mut || {
+                    calls += 1;
+                    Ok(())
+                }).unwrap();
+                let got = o.host(&got).unwrap();
+                assert_eq!(calls, 1);
+                assert_eq!(got.len(), want.len());
+                for (a, b) in got.iter().zip(want) {
+                    assert!((a - b).abs() < 0.001 * (1. + b.abs()), "{a} vs {b}");
+                }
+                o.place(&mut all, n).unwrap();
+                assert_eq!(o.used().iter().map(|u| u[1]).collect::<Vec<_>>(), used.iter().map(|u| u[1]).collect::<Vec<_>>());
+            }
+        }
+        run::<Cuda>("cuda:0=3500,vulkan:0=3500");
+        run::<Vulkan>("vulkan:0=3500,cuda:0=3500");
+    }
+    #[cfg(backend = "cuda")]
     fn mixed<C: crate::engine::gpu::Gpu>(gpus: &str, split: &str, limit: usize, small: impl Fn(C::Team) -> C::Team) -> C {
         let specs: Vec<_> = gpus.split(',').map(|s| s.parse().unwrap()).collect();
         C::on(small(C::open_specs(&specs, &split.parse().unwrap()).unwrap()), limit)

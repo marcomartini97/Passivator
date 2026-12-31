@@ -41,7 +41,7 @@ A model is a GGUF file, a Basalt pack or a folder with safetensors. All commands
                                 0:cuda=6000 uses at most 6000 MiB of its VRAM, without what the driver itself takes. Two backends on
                                 one card need that, such as 0:cuda=5000,0:vulkan=2300
   --split <what[:a,b,...]>      what those GPUs share: the rows of large matrices (matrices), the layers of experts (experts) or both
-                                (all, the default). experts writes faster, but the first GPU then needs room for all matrices.
+                                (all, the default). experts can be faster, but the first GPU then needs room for all matrices.
                                 Numbers say how much of the matrices each gets, such as all:3,1
   --tokens <new tokens>         (default 128)      --pp <prompt tokens,...>, --reps <n>, --prompt-file <text>, --prompt-ids <file of id,id,...>, --warm <seconds to fill RAM first> (bench)
   --mmproj <file.gguf>          the image projector of the model, for images as input
@@ -80,7 +80,7 @@ impl Flags {
     }
 }
 
-fn gpus<C: Gpu>(f: &Flags) -> Result<C::Team> {
+fn gpus<C: Gpu>(path: &str, f: &Flags) -> Result<C::Team> {
     if C::HOST {
         return C::open(&[], &[]);
     }
@@ -88,7 +88,19 @@ fn gpus<C: Gpu>(f: &Flags) -> Result<C::Team> {
     if specs.len() == 1 && f.0.contains_key("split") {
         return Err(bad("--split needs several GPUs in --gpus, such as 0:cuda,1:cuda"));
     }
-    C::open_specs(&specs, &f.0.get("split").map_or(Ok(Split::default()), |s| s.parse())?)
+    let split = f.0.get("split").map_or(Ok(Split::default()), |s| s.parse())?;
+    let mut team = C::open_specs(&specs, &split)?;
+    // When memory is tight, keep the full capacity split. Explicit proportions
+    // and models that share the team with a draft network also keep their split.
+    if split.matrices && split.experts && split.shares.is_empty() && specs.len() > 1
+        && !f.0.contains_key("draft-model") && path.ends_with(".gguf")
+        && let Some(dense) = shards::Shards::open(path)?.dense()
+        && dense <= C::free(&team)?[0] / 3 * 2
+        && let Err(e) = C::tune_matrices(&mut team)
+    {
+        eprintln!("Matrix warm-up failed, using equal shares: {e}");
+    }
+    Ok(team)
 }
 /// The RAM for experts. Other programs keep an eighth of what is free, and on the CPU the dense weights and the texts need some too.
 fn ram<C: Gpu>(f: &Flags) -> Result<usize> {
@@ -375,7 +387,7 @@ fn on<C: Gpu>(command: &str, path: &str, rest: &[&str], kind: Kind, mut f: Flags
         }
         f.0.entry("drafts".into()).or_insert_with(|| block.map_or(2, |n| n.min(flash::USUAL)).to_string());
     }
-    let team = gpus::<C>(&f)?;
+    let team = gpus::<C>(path, &f)?;
     let (aids, mut f) = (aids::<C>(&f, &team, &tokenizer)?, f);
     if aids.helper.is_some() {
         // The model's own network would only take memory.
@@ -532,6 +544,9 @@ fn with<C: Gpu, M: Decoder<C>>(command: &str, path: &str, rest: &[&str], m: &Loa
             let texts = texts(m, f, 1, 4)?;
             let shelf = f.shelf(texts.first().map_or(0, Text::most_saved))?;
             eprintln!("up to {} MiB of RAM for chats that leave the VRAM", shelf.ram >> 20);
+            for line in m.model.compute().calibration() {
+                eprintln!("{line}");
+            }
             m.model.compute().timelines(about.profile.is_some())?;
             api::serve(texts, tokenizer, chat, rest.get(1).unwrap_or(&"passivator").to_string(), at, eyes, f.key()?, shelf, about)?;
         }

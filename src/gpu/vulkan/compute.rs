@@ -92,7 +92,14 @@ impl Engine {
         if rows == 0 || width == 0 || !n.is_multiple_of(rows * width) || still + dims as usize > width || angles.elements() != rows * dims as usize {
             return Err(bad("vectors do not fit their positions"));
         }
-        self.each(Shader::Turn { near }, n, [x, angles, x], &[small(width)?, small(n / rows / width)?, small(still)?, dims])
+        if !dims.is_multiple_of(2) {
+            return Err(bad("rotary dimensions must form pairs"));
+        }
+        small(n)?;
+        let out = self.output(n)?;
+        let params = [small(width)?, small(n / rows / width)?, small(still)?, dims];
+        self.run(Shader::Turn { near }, &out.0, [&x.0, &angles.0, &x.0], small(n / width)?, &params)?;
+        Ok(out)
     }
     /// The basis of rows in a TurboQuant format, or back from it.
     pub(super) fn spread(&self, x: &Vector, width: usize, back: bool) -> Result<Vector> {
@@ -151,6 +158,16 @@ impl Vulkan {
     pub(super) fn angles(&self, rope: Rope, positions: Vec<[u32; 3]>) -> Result<Vector> {
         self.angles.get(&self.e, rope, positions)
     }
+    fn write_streams(&self, s: &mut Streams, weights: &Vector, update: &Vector, width: Option<usize>) -> Result<()> {
+        // Each invocation writes one column of every stream.
+        small(s.x.elements())?;
+        let out = self.e.output(s.x.elements())?;
+        let shader = if width.is_some() { Shader::Strengthen } else { Shader::Write };
+        let params = [small(s.n)?, small(width.unwrap_or(0))?];
+        self.e.each_into(shader, &out.0, update.elements(), [&s.x.0, &weights.0, &update.0], &params)?;
+        s.x = out;
+        Ok(())
+    }
     /// `[a][b][width]` as `[b][a][width]`
     fn swap(&self, x: &Vector, a: usize, width: usize) -> Result<Vector> {
         let n = x.elements();
@@ -173,6 +190,9 @@ impl Gpu for Vulkan {
     fn open_specs(specs: &[crate::gpu::DeviceSpec], split: &crate::engine::gpu::Split) -> Result<Team> {
         Team::open_specs(crate::gpu::BackendKind::Vulkan, specs, split)
     }
+    fn tune_matrices(team: &mut Team) -> Result<()> {
+        team.tune_matrices()
+    }
     fn free(team: &Team) -> Result<Vec<u64>> {
         (0..team.count()).map(|i| team.free(i, false).map(|n| n as u64)).collect()
     }
@@ -193,6 +213,14 @@ impl Gpu for Vulkan {
     }
     fn cpu_frac(&self) -> Option<f64> {
         self.resident.beside.cpu_frac(&self.resident)
+    }
+    fn calibration(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(line) = self.team.calibration() {
+            lines.push(line);
+        }
+        lines.extend(self.resident.beside.calibration());
+        lines
     }
     fn finish(&self) -> Result<()> {
         self.team.finish()
@@ -381,8 +409,7 @@ impl Compute for Vulkan {
         if g.elements() != 2 * s.n || s.x.elements() != s.n * update.elements() {
             return Err(bad("update does not fit the streams"));
         }
-        s.x = self.e.each(Shader::Write, s.x.elements(), [&s.x, g, update], &[small(update.elements())?, small(s.n)?])?;
-        Ok(())
+        self.write_streams(s, g, update, None)
     }
     fn norm_streams(&self, s: &Streams, gain: &Vector, eps: f32) -> Result<Vector> {
         let width = gain.elements() / s.n;
@@ -426,9 +453,7 @@ impl Compute for Vulkan {
         if rows == 0 || s.x.elements() != s.n * update.elements() || !update.elements().is_multiple_of(rows) {
             return Err(bad("update does not fit the streams"));
         }
-        let params = [small(update.elements() / rows)?, small(rows)?, small(s.n)?];
-        s.x = self.e.each(Shader::Strengthen, s.x.elements(), [&s.x, strengths, update], &params)?;
-        Ok(())
+        self.write_streams(s, strengths, update, Some(update.elements() / rows))
     }
     fn write_all(&self, s: &mut Streams, update: &Vector, width: usize) -> Result<()> {
         s.x = self.e.add(&s.x, &self.from_rows(update, s.n, width)?.x)?;

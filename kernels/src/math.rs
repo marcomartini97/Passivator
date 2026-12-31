@@ -100,3 +100,49 @@ pub(crate) fn gumbel<F: Real>(bits: F) -> F {
     let wait = u.greater(bits.number(0.0625), -(one - u).log2() * ln2, near);
     -wait.log2() * ln2
 }
+
+/// Abramowitz and Stegun 7.1.26, maximum absolute error about 1.5e-7.
+#[inline(always)]
+fn erf<F: Real>(x: F) -> F {
+    let (zero, one) = (x.number(0.), x.number(1.));
+    let z = zero.greater(x, -x, x);
+    let t = one / (one + x.number(0.327_591_1) * z);
+    let p = x.number(1.061_405_4) * t - x.number(1.453_152);
+    let p = (p * t + x.number(1.421_413_7)) * t - x.number(0.284_496_74);
+    let p = (p * t + x.number(0.254_829_6)) * t;
+    let y = one - p * exp(-z * z);
+    zero.greater(x, -y, y)
+}
+
+/// Image projection activation. Only the gated variant reads the second half.
+#[inline(always)]
+pub(crate) fn bend<F: Real>(x: F, how: u32, up: impl FnOnce() -> F, scale: F) -> F {
+    let one = x.number(1.);
+    match how {
+        1 => {
+            let z = x.number(0.797_884_6) * (x + x.number(0.044_715) * x * x * x);
+            x / (one + exp(x.number(-2.) * z))
+        }
+        2 => x * x.number(0.5) * (one + erf(x * x.number(core::f32::consts::FRAC_1_SQRT_2))),
+        3 => x * sigmoid(x) * up() * scale,
+        _ => x,
+    }
+}
+
+/// Exponential decay using a softplus whose exponential cannot overflow.
+#[inline(always)]
+pub(crate) fn decay<F: Real>(pace: F, rate: F) -> F {
+    let zero = pace.number(0.);
+    let magnitude = zero.greater(pace, -pace, pace);
+    let soft = pace.greater(zero, pace, zero)
+        + (pace.number(1.) + exp(-magnitude)).log2() * pace.number(core::f32::consts::LN_2);
+    exp(-rate * soft)
+}
+
+/// Squared ReLU with a smooth cap. Only nonnegative values reach tanh.
+#[inline(always)]
+pub(crate) fn capped_square<F: Real>(x: F, cap: F, tanh: impl FnOnce(F) -> F) -> F {
+    let zero = x.number(0.);
+    let value = cap * tanh(x.greater(zero, x, zero) / cap);
+    value * value
+}

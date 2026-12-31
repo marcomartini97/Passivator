@@ -254,6 +254,7 @@ pub struct Device {
     cores: Cell<u32>,
     /// Whether the tensor cores take E4M3.
     fp8: Cell<bool>,
+    pre_turing: Cell<bool>,
     /// Whether work on the GPU may wait for the CPU. With the usual driver of Windows, which holds work back and gives up on what
     /// takes long, that could last forever.
     waits: Cell<bool>,
@@ -820,6 +821,7 @@ impl Device {
             most: Cell::new([0; KERNELS]),
             cores: Cell::new(0),
             fp8: Cell::new(false),
+            pre_turing: Cell::new(false),
             waits: Cell::new(false),
             staging: RefCell::default(),
             small: RefCell::default(),
@@ -834,6 +836,7 @@ impl Device {
         let _active = Current;
         macro_rules! code { ($($name:literal)*) => { [$(concat!(include_str!(concat!("../../../target/oxide/", $name, "/", $name, ".ptx")), "\0")),*] }; }
         let files = code!("device" "relay" "residual" "latent");
+        let pascal = code!("vector_pascal" "tiles_few_pascal" "tiles_many_pascal" "trellis_few_pascal" "trellis_many_pascal" "panels_pascal" "image_pascal" "small_pascal");
         let plain = code!("vector" "tiles_few" "tiles_many" "trellis_few" "trellis_many" "panels" "image" "small");
         let deep = code!("vector_deep" "tiles_few_deep" "tiles_many_deep" "trellis_few_deep" "trellis_many_deep" "panels_deep" "image_deep" "small_deep");
         let small = code!("small_fp8");
@@ -858,13 +861,23 @@ impl Device {
             check(cuDeviceGetAttribute(&mut tcc, 35, ordinal))?;
             d.waits.set(!cfg!(windows) || tcc == 1);
             // Products of 16 rows of bytes are for all cards from 8.0 on, unlike those of 16 columns of half floats.
-            let (mut own, [.., bytes]) = (if deep_products(major, minor) { deep } else { plain }, deep);
+            let pre_turing = (major, minor) < (7, 5);
+            d.pre_turing.set(pre_turing);
+            let (mut own, [.., bytes]) = (
+                if pre_turing { pascal } else if deep_products(major, minor) { deep } else { plain },
+                deep,
+            );
             if major >= 8 {
                 own[7] = if fp8 { small[0] } else { bytes };
             }
             let mut modules = [null_mut(); 12];
-            for (module, code) in modules.iter_mut().zip(files.into_iter().chain(own)) {
-                check(cuModuleLoadData(module, code.as_ptr().cast()))?;
+            for (i, (module, code)) in modules.iter_mut().zip(files.into_iter().chain(own)).enumerate() {
+                if pre_turing && i < files.len() {
+                    let lowered = code.replacen(".version 7.0", ".version 6.5", 1).replacen(".target sm_75", ".target sm_61", 1);
+                    check(cuModuleLoadData(module, lowered.as_ptr().cast()))?;
+                } else {
+                    check(cuModuleLoadData(module, code.as_ptr().cast()))?;
+                }
             }
             for (f, name) in d.functions.iter_mut().zip(NAMES) {
                 // Every kernel is in one of the files.
@@ -961,6 +974,9 @@ impl Device {
     }
     pub(super) fn has_fp8(&self) -> bool {
         self.fp8.get()
+    }
+    pub(super) fn pre_turing(&self) -> bool {
+        self.pre_turing.get()
     }
     /// The most warps of a block of `k`, up to `most`: that many, or the next power of two that fits.
     pub(super) fn fitting(&self, k: Kernel, most: u32) -> u32 {

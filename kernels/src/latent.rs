@@ -111,22 +111,11 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_gated_pool(
     let mut i = 0;
     while i < n / 32 {
         let c = place(i);
-        let mut top = f32::NEG_INFINITY;
-        let mut r = 0;
-        while r < ratio {
-            let g = *gates.add(r * n + c) + *bias.add(r * n + c);
-            top = if g > top { g } else { top };
-            r += 1;
-        }
-        let (mut all, mut y) = (0., 0.);
-        r = 0;
-        while r < ratio {
-            let g = exp(*gates.add(r * n + c) + *bias.add(r * n + c) - top);
-            all += g;
-            y += g * *x.add(r * n + c);
-            r += 1;
-        }
-        let y = y / all;
+        use crate::common::device::{Warp, Offset};
+        let y = portable::pool(
+            Warp, Offset(ratio), true, |Offset(r)| *x.add(r * n + c),
+            |Offset(r)| *gates.add(r * n + c) + *bias.add(r * n + c),
+        );
         squares += y * y;
         *v.get_unchecked_mut(i) = y;
         i += 1;
@@ -165,16 +154,10 @@ unsafe fn loose(chunk: *const u8, i: usize, format: u32) -> f32 {
     }
     let bits = (format >> 8) as usize;
     let p = chunk.add(i / 32 * (4 + 4 * bits));
-    // Codes of any width, as `code` in device.rs reads them.
-    let at = i % 32 * bits;
     let words = (p as *const u32).add(1);
-    let (w, s) = (at / 32, (at % 32) as u32);
-    let mut c = *words.add(w) >> s;
-    if s as usize + bits > 32 {
-        c |= *words.add(w + 1) << (32 - s);
-    }
+    let code = device::kv_code(i % 32, bits as u32, |j| *words.add(j));
     let top = (1i32 << (bits - 1)) - 1;
-    *(p as *const f32) * ((c & ((1u32 << bits) - 1)) as i32 - top) as f32
+    *(p as *const f32) * (code as i32 - top) as f32
 }
 
 /// The latents that each head finds for each row: `[row][head][512]`, the softmax of `q` times the rows of the cache, which also

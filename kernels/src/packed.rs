@@ -173,11 +173,8 @@ impl Packed for Type<23> {
 
 // The types with a table (`src/quant/iq.rs` has their layouts).
 
-/// Seven signs are stored. The eighth makes the number of negative weights even.
-#[inline(always)]
-fn even(s: u32) -> u32 {
-    (s & 127) | (s & 127).count_ones() << 7
-}
+// SAFETY: IQ callers provide a full block of 256 weights. The shared decoder
+// reads shorts only at even offsets and returns indices in the format's grid.
 /// `d * level(code)` for eight codes of `BITS` bits, with signs.
 #[inline(always)]
 fn signed<const BITS: usize>(codes: u32, d: f32, signs: u32, level: impl Fn(u32) -> u32) -> [f32; 8] {
@@ -197,11 +194,8 @@ impl Type<16> {
     /// The table's entry for eight weights, their scale and their signs.
     #[inline(always)]
     unsafe fn entry(row: *const u8, b: usize, w: usize) -> (u32, f32, u32) {
-        let p = row.add(b * 66);
-        let quad = p.add(2 + w / 4 * 8);
-        let bits = word(quad.add(4));
-        let d = half(p) * 0.125 * (2 * (bits >> 28) + 1) as f32;
-        (grids::TWO_256[*quad.add(w % 4) as usize] as u32, d, even(bits >> (7 * (w % 4))))
+        let (code, d, signs) = device::iq_group(16, b, w, |i| *row.add(i), |i| *(row.add(i) as *const u16));
+        (grids::TWO_256[code] as u32, d, signs)
     }
 }
 impl Packed for Type<16> {
@@ -215,10 +209,8 @@ impl Type<17> {
     /// The table's entry for eight weights, their scale and their signs.
     #[inline(always)]
     unsafe fn entry(row: *const u8, b: usize, w: usize) -> (u32, f32, u32) {
-        let p = row.add(b * 74);
-        let c = *(p.add(2 + 2 * w) as *const u16) as u32;
-        let d = half(p) * 0.125 * (2. * nibble(p.add(66), w / 2) + 1.);
-        (grids::TWO_512[(c & 511) as usize] as u32, d, even(c >> 9))
+        let (code, d, signs) = device::iq_group(17, b, w, |i| *row.add(i), |i| *(row.add(i) as *const u16));
+        (grids::TWO_512[code] as u32, d, signs)
     }
 }
 impl Packed for Type<17> {
@@ -250,11 +242,9 @@ impl Type<18> {
     /// The table's entry for eight weights, their scale and their signs.
     #[inline(always)]
     unsafe fn entry(row: *const u8, b: usize, w: usize) -> (u32, f32, u32) {
-        let p = row.add(b * 98);
-        let bits = word(p.add(66 + w / 4 * 4));
-        let (l, h) = (grids::THREE_256[*p.add(2 + 2 * w) as usize], grids::THREE_256[*p.add(3 + 2 * w) as usize]);
-        let d = half(p) * 0.25 * (2 * (bits >> 28) + 1) as f32;
-        (l as u32 | (h as u32) << 12, d, even(bits >> (7 * (w % 4))))
+        let (code, d, signs) = device::iq_group(18, b, w, |i| *row.add(i), |i| *(row.add(i) as *const u16));
+        let (l, h) = (grids::THREE_256[code & 255], grids::THREE_256[code >> 8]);
+        (l as u32 | (h as u32) << 12, d, signs)
     }
 }
 /// Its levels are 4 to 52 in steps of 8, then 62.
@@ -458,9 +448,8 @@ impl Coded for Type<16> {
     }
     #[inline(always)]
     unsafe fn bytes(row: *const u8, b: usize, l: usize, table: *const u8) -> Bytes {
-        let quad = row.add(2 + l / 4 * 8);
-        let (code, bits, d) = (*quad.add(l % 4).add(b * 66), word(quad.add(4).add(b * 66)), half(row.add(b * 66)));
-        with_signs(tight(table.add(8 * code as usize)), even(bits >> (7 * (l % 4))), d * 0.125 * (2 * (bits >> 28) + 1) as f32)
+        let (code, d, signs) = device::iq_group(16, b, l, |i| *row.add(i), |i| *(row.add(i) as *const u16));
+        with_signs(tight(table.add(8 * code)), signs, d)
     }
 }
 impl Coded for Type<17> {
@@ -471,9 +460,8 @@ impl Coded for Type<17> {
     }
     #[inline(always)]
     unsafe fn bytes(row: *const u8, b: usize, l: usize, table: *const u8) -> Bytes {
-        let c = *(row.add(2 + 2 * l).add(b * 74) as *const u16) as u32;
-        let s = *row.add(66 + l / 4).add(b * 74) as u32 >> (l / 2 % 2 * 4) & 15;
-        with_signs(tight(table.add(8 * (c & 511) as usize)), even(c >> 9), half(row.add(b * 74)) * 0.125 * (2 * s + 1) as f32)
+        let (code, d, signs) = device::iq_group(17, b, l, |i| *row.add(i), |i| *(row.add(i) as *const u16));
+        with_signs(tight(table.add(8 * code)), signs, d)
     }
 }
 impl Coded for Type<22> {
@@ -499,10 +487,9 @@ impl Coded for Type<18> {
     #[inline(always)]
     unsafe fn bytes(row: *const u8, b: usize, l: usize, table: *const u8) -> Bytes {
         let table = table as *const u32;
-        let bits = word(row.add(66 + l / 4 * 4).add(b * 98));
-        let two = *(row.add(2 + 2 * l).add(b * 98) as *const u16) as usize;
-        let four = [*table.add(two & 255), *table.add(two >> 8)];
-        with_signs(four, even(bits >> (7 * (l % 4))), half(row.add(b * 98)) * 0.25 * (2 * (bits >> 28) + 1) as f32)
+        let (code, d, signs) = device::iq_group(18, b, l, |i| *row.add(i), |i| *(row.add(i) as *const u16));
+        let four = [*table.add(code & 255), *table.add(code >> 8)];
+        with_signs(four, signs, d)
     }
 }
 impl Coded for Type<21> {

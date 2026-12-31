@@ -51,6 +51,7 @@ pub struct Team<D: Device = DefaultDevice> {
     /// With a share for each.
     split: Split,
     least: usize,
+    calibration: Option<String>,
 }
 impl<D: Device> Clone for Team<D> {
     fn clone(&self) -> Self {
@@ -62,12 +63,13 @@ impl<D: Device> Clone for Team<D> {
             remotes: self.remotes.clone(),
             split: self.split.clone(),
             least: self.least,
+            calibration: self.calibration.clone(),
         }
     }
 }
 impl<D: Device> From<Engine<D>> for Team<D> {
     fn from(first: Engine<D>) -> Self {
-        Self { first, ordinal: 0, limited: false, others: vec![], remotes: vec![], split: Split { shares: vec![1.0], ..Split::default() }, least: LEAST }
+        Self { first, ordinal: 0, limited: false, others: vec![], remotes: vec![], split: Split { shares: vec![1.0], ..Split::default() }, least: LEAST, calibration: None }
     }
 }
 impl<D: Device> Deref for Team<D> {
@@ -135,7 +137,128 @@ impl<D: Device> Team<D> {
             remotes,
             split: Split { shares: ordered_shares, ..split.clone() },
             least: LEAST,
+            calibration: None,
         })
+    }
+    /// Measure each GPU's sustained matrix rate (both single-row decode and batched
+    /// prefill) and peer round-trip floor across same-backend peers and cross-backend
+    /// remotes. Only split matrices whose local product covers the peer round trip.
+    pub(crate) fn tune_matrices(&mut self) -> io::Result<()> {
+        if self.others.is_empty() && self.remotes.is_empty() { return Ok(()); }
+        const COLS: usize = 4096;
+        const ROWS: usize = 8192;
+        const BATCH: usize = 128;
+        const STRIDE: usize = COLS / 32 * 34;
+        let matrix = |rows| Raw {
+            kind: 8, dims: vec![COLS as u64, rows as u64], data: vec![1; rows * STRIDE],
+        };
+        let input = vec![0.5; COLS];
+        let batch_input = vec![0.5; COLS * BATCH];
+        let time = |run: &mut dyn FnMut() -> io::Result<()>| -> io::Result<f64> {
+            // Wake the GPU out of idle power states before taking samples.
+            let wake = std::time::Instant::now();
+            run()?;
+            while wake.elapsed() < std::time::Duration::from_millis(40) {
+                run()?;
+            }
+            let mut samples = [0.; 7];
+            for t in &mut samples {
+                let start = std::time::Instant::now();
+                run()?;
+                *t = start.elapsed().as_secs_f64().max(1e-9);
+            }
+            samples.sort_by(f64::total_cmp);
+            Ok(samples[3])
+        };
+        let mut shares = Vec::with_capacity(self.count() + self.remotes.len());
+        let first_x = self.first.upload(&input)?;
+        let first_bx = self.first.upload(&batch_input)?;
+        let (first_1, first_batch) = {
+            let raw = matrix(ROWS);
+            let w = D::matrix(&self.first, raw.kind, raw.dims, raw.data)?;
+            let s1 = time(&mut || {
+                let _y = product(&self.first, &w, &first_x, 1)?;
+                self.first.synchronize()
+            })?;
+            let sb = time(&mut || {
+                let _y = product(&self.first, &w, &first_bx, BATCH as u32)?;
+                self.first.synchronize()
+            })?;
+            (s1, sb)
+        };
+        let lead_rate = 1. / first_1;
+        shares.push(lead_rate);
+        let mut floor = 0f64;
+        for m in &self.others {
+            let probe = |rows, x: &Vector<D>, batch: u32| {
+                let raw = matrix(rows);
+                let w = D::matrix(&m.engine, raw.kind, raw.dims, raw.data)?;
+                let out = self.first.output(rows * batch as usize)?;
+                time(&mut || {
+                    self.first.0.mark(&m.ready)?;
+                    m.run("", x, batch, &[&w], std::slice::from_ref(&out))?;
+                    self.first.0.after(&m.over)?;
+                    self.first.synchronize()
+                })
+            };
+            let large = probe(ROWS, &first_x, 1)?;
+            let small = probe(64, &first_x, 1)?;
+            let batch_large = probe(ROWS, &first_bx, BATCH as u32)?;
+            let rate_1 = 1. / (large - small).max(large * 0.25);
+            let rate_b = lead_rate * (first_batch / batch_large);
+            let eff = rate_1.min(rate_b);
+            let asym = (rate_1 / eff).max(1.);
+            floor = floor.max(small * asym);
+            shares.push(eff);
+        }
+        for peer in &self.remotes {
+            let probe = |rows, x: &[f32]| {
+                let w = peer.load_matrix(matrix(rows))?;
+                time(&mut || w.forward_host(x).map(drop))
+            };
+            let large = probe(ROWS, &input)?;
+            let small = probe(64, &input)?;
+            let batch_large = probe(ROWS, &batch_input)?;
+            let rate_1 = 1. / (large - small).max(large * 0.25);
+            let rate_b = lead_rate * (first_batch / batch_large);
+            let eff = rate_1.min(rate_b);
+            let asym = (rate_1 / eff).max(1.);
+            floor = floor.max(small * asym);
+            shares.push(eff);
+        }
+        let least = ((ROWS * STRIDE) as f64 * floor * lead_rate) as usize;
+        self.least = least.max(LEAST);
+        for rate in &mut shares {
+            *rate *= (ROWS * STRIDE) as f64 / 1e9;
+        }
+        let sum: f64 = shares.iter().sum();
+        let pcts: Vec<String> = shares.iter().map(|r| format!("{:.1}%", if sum > 0. { r / sum * 100. } else { 0. })).collect();
+        let line = format!("Matrix warm-up: {shares:.1?} GB/s, shares [{}], splitting from {} MiB", pcts.join(", "), self.least >> 20);
+        eprintln!("{line}");
+        self.calibration = Some(line);
+        self.split.shares = shares;
+        Ok(())
+    }
+    /// Calibration summary for server startup output.
+    pub(crate) fn calibration(&self) -> Option<String> {
+        if self.others.is_empty() && self.remotes.is_empty() {
+            return None;
+        }
+        if let Some(line) = &self.calibration {
+            return Some(line.clone());
+        }
+        let mode = match (self.split.matrices, self.split.experts) {
+            (true, true) => "all",
+            (true, false) => "matrices",
+            (false, true) => "experts",
+            (false, false) => "none",
+        };
+        if !self.split.matrices {
+            return Some(format!("Matrix split: {mode} (dense matrices on lead GPU)"));
+        }
+        let sum: f64 = self.split.shares.iter().sum();
+        let pcts: Vec<String> = self.split.shares.iter().map(|r| format!("{:.1}%", if sum > 0. { r / sum * 100. } else { 0. })).collect();
+        Some(format!("Matrix split: {mode}, shares [{}], splitting from {} MiB", pcts.join(", "), self.least >> 20))
     }
     /// Splits matrices of `bytes` and more.
     pub fn least(self, bytes: usize) -> Self {
@@ -232,6 +355,43 @@ impl<D: Device> Team<D> {
         };
         go().inspect_err(|_| drop(m.engine.synchronize()))?;
         Ok(out)
+    }
+    /// Splits a prompt across same-backend peer `i` (prefix `n` rows via peer-copy)
+    /// and the lead GPU (remaining suffix rows) so both execute in parallel.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn visit_split(
+        &self,
+        i: usize,
+        all: &mut crate::experts::routed::Experts,
+        scores: &Vector<D>,
+        latent: &Vector<D>,
+        n: usize,
+        peer: impl FnOnce(&mut crate::experts::routed::Experts, Vector<D>, Vector<D>) -> io::Result<Vector<D>>,
+        local: impl FnOnce(&mut crate::experts::routed::Experts, Vector<D>, Vector<D>) -> io::Result<Vector<D>>,
+    ) -> io::Result<Vector<D>> {
+        let m = &self.others[i - 1];
+        let (a, b) = (n * all.routing.per_layer, n * all.routing.latent);
+        let (s_head, x_head) = (self.first.part(scores, 0, a)?, self.first.part(latent, 0, b)?);
+        let (s_tail, x_tail) = (
+            self.first.part(scores, a, scores.elements() - a)?,
+            self.first.part(latent, b, latent.elements() - b)?,
+        );
+        let out = self.first.output(b)?;
+        self.first.0.mark(&m.ready)?;
+        let go = || {
+            let d = &m.engine.0;
+            d.component(self.first.0.part());
+            d.after(&m.ready)?;
+            let (s, x) = (m.near(&s_head)?, m.near(&x_head)?);
+            let y = peer(all, s, x)?;
+            d.copy_between(&out.0, &y.0)?;
+            d.mark(&m.over)
+        };
+        go().inspect_err(|_| drop(m.engine.synchronize()))?;
+        let suffix = local(all, s_tail, x_tail);
+        self.first.0.after(&m.over)?;
+        let suffix = suffix?;
+        self.first.join(&[out, suffix])
     }
     /// Free bytes of each GPU (same-backend first, then remote shards).
     pub fn unused(&self) -> io::Result<Vec<u64>> {
@@ -410,6 +570,34 @@ pub(crate) fn alike<D: Device>(all: &[&Linear<D>]) -> bool {
     all.iter().all(|m| m.plain_kind() && m.input_width() == all[0].input_width())
 }
 
+/// Send the prefix to the layer's resident GPU and run the suffix through the
+/// lead's normal miss path while the remote commands are in flight.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn split_prompt<D: Device>(
+    e: &Engine<D>, beside: &crate::experts::stores::Beside, other: &dyn crate::experts::stores::ExpertStore,
+    all: &mut crate::experts::routed::Experts, layer: usize, bias: &[f32],
+    scores: &Vector<D>, latent: &Vector<D>, n: usize,
+    local: impl FnOnce(&mut crate::experts::routed::Experts, &Vector<D>, &Vector<D>) -> io::Result<Vector<D>>,
+) -> io::Result<Vector<D>> {
+    let rows = latent.elements() / all.routing.latent;
+    let (a, b) = (n * all.routing.per_layer, n * all.routing.latent);
+    let inputs = e.download(&e.join(&[e.part(scores, 0, a)?, e.part(latent, 0, b)?])?)?;
+    let (s, x) = inputs.split_at(a);
+    let tail = |v: &Vector<D>, at| e.part(v, at, v.elements() - at);
+    let (scores, latent) = (tail(scores, a)?, tail(latent, b)?);
+    let start = std::time::Instant::now();
+    let pending = other.submit(all, layer, bias, s, x)?;
+    let suffix = local(all, &scores, &latent);
+    let local_secs = start.elapsed().as_secs_f64();
+    // Retire the transfer even if the lead needs a smaller chunk and will retry.
+    let prefix = pending();
+    let total_secs = start.elapsed().as_secs_f64();
+    let suffix = suffix?;
+    let prefix = prefix?;
+    beside.learn(layer, n, rows - n, local_secs, total_secs);
+    e.join(&[e.upload(&prefix)?, suffix])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -539,6 +727,16 @@ mod tests {
     fn halves_with_the_same_kernels_join_on_cuda() {
         halves_join::<crate::gpu::cuda::Device>(BackendKind::Cuda, "cuda:0,cuda:0", &[1., 1.]);
         halves_join::<crate::gpu::cuda::Device>(BackendKind::Cuda, "0,0,0", &[1., 0., 3.]);
+    }
+    #[cfg(backend = "cuda")]
+    #[test]
+    #[ignore = "requires NVIDIA GPU"]
+    fn tune_matrices_sets_positive_shares_on_cuda() {
+        let specs: Vec<DeviceSpec> = "cuda:0,cuda:0".split(',').map(|s| s.parse().unwrap()).collect();
+        let mut team = Team::<crate::gpu::cuda::Device>::open_specs(BackendKind::Cuda, &specs, &Split::default()).unwrap();
+        team.tune_matrices().unwrap();
+        assert_eq!(team.split.shares.len(), 2);
+        assert!(team.split.shares.iter().all(|&r| r > 0. && r.is_finite()));
     }
     #[cfg(backend = "vulkan")]
     #[test]

@@ -137,7 +137,7 @@ unsafe fn whole(c: [i32; 4], a: [u32; 2], b: u32) -> [i32; 4] {
     return wmma::mma_m16n8k16_s32_s8(c, a, b);
     #[cfg(not(deep))]
     {
-        let (upper, lower) = (wmma::mma_m8n8k16_s32_s8([c[0], c[1]], a[0], b), wmma::mma_m8n8k16_s32_s8([c[2], c[3]], a[1], b));
+        let (upper, lower) = (crate::common::device::mma_s8([c[0], c[1]], a[0], b), crate::common::device::mma_s8([c[2], c[3]], a[1], b));
         [upper[0], upper[1], lower[0], lower[1]]
     }
 }
@@ -155,7 +155,7 @@ unsafe fn small(a: [u32; 4], b: [u32; 2]) -> [f32; 4] {
         };
         let mut sums = [0f32; 4];
         unrolled!(k < 2, {
-            unrolled!(i < 2, { sums = wmma::mma_m16n8k8_f32_f16(sums, [two(a[2 * k], i), two(a[2 * k + 1], i)], two(b[k], i)); });
+            unrolled!(i < 2, { sums = crate::common::device::mma_f16(sums, [two(a[2 * k], i), two(a[2 * k + 1], i)], two(b[k], i)); });
         });
         unrolled!(i < 4, { sums[i] *= 65536.; });
         sums
@@ -200,7 +200,18 @@ unsafe fn tile<const KIND: u32>(w: *const u8, x: *const u8, [steps, tall, high]:
             // One or two scales for each of the two outputs of a lane.
             let mut size = [[0f32; 2]; 2];
             unrolled!(k < 2, {
-                size[k] = if KIND == HALVES { [f16::from_bits(by[k] as u16) as f32, f16::from_bits((by[k] >> 16) as u16) as f32] } else { [f32::from_bits(by[k]), 0.] };
+                #[cfg(pascal)]
+                {
+                    size[k] = if KIND == HALVES {
+                        [crate::common::device::f16_to_f32(by[k] & 0xffff), crate::common::device::f16_to_f32(by[k] >> 16)]
+                    } else {
+                        [f32::from_bits(by[k]), 0.]
+                    };
+                }
+                #[cfg(not(pascal))]
+                {
+                    size[k] = if KIND == HALVES { [f16::from_bits(by[k] as u16) as f32, f16::from_bits((by[k] >> 16) as u16) as f32] } else { [f32::from_bits(by[k]), 0.] };
+                }
             });
             across[j] = scales(j, on);
             if j % 2 == 1 {

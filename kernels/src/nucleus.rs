@@ -39,8 +39,6 @@ pub(crate) trait Search: Rank {
     fn peak(self, value: Self::F) -> Self::F;
     /// Count preceding this lane and total count in the group.
     fn prefix(self, value: Self::F) -> (Self::F, Self::F);
-    /// A spare lane must not touch an address that another lane may overwrite.
-    fn read_or_zero(self, i: Self::I, end: Self::I, read: impl FnOnce() -> Self::F) -> Self::F;
 }
 
 #[inline(always)]

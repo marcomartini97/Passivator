@@ -140,6 +140,13 @@ impl Shards {
     pub fn tensors(&self) -> impl Iterator<Item = &Tensor> {
         self.at.values().map(|(_, t)| t)
     }
+    /// Bytes of all but the experts and the tables of tokens, which stay in RAM or are small. None without experts.
+    pub fn dense(&self) -> Option<u64> {
+        let experts = |t: &&Tensor| t.name.contains("_exps.");
+        self.tensors().any(|t| experts(&t)).then(|| {
+            self.tensors().filter(|t| !experts(t) && !t.name.contains("token_embd")).map(|t| t.bytes).sum()
+        })
+    }
     pub fn place_of(&self, name: &str) -> Result<(Matrix, &Tensor)> {
         if modules::find(self, name).is_some() {
             return Err(bad(format!("{name} is spread over several tensors, so it cannot be read in parts")));
@@ -300,6 +307,20 @@ mod tests {
         std::fs::remove_file(name(2)).unwrap();
         assert!(Shards::open(name(1)).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dense_bytes_are_those_beside_experts() {
+        let path = std::env::temp_dir().join(format!("passivator-dense-{}.gguf", std::process::id()));
+        let of = |name: &str| (name.to_string(), Raw::of_floats(&[1.0; 6], vec![3, 2]));
+        for (names, dense) in [
+            (&["token_embd.weight", "output.weight"][..], None),
+            (&["token_embd.weight", "output.weight", "blk.0.ffn_up_exps.weight", "blk.0.ffn_up.weight"], Some(48)),
+        ] {
+            write(&path, "x", &[], &[], &[], &names.iter().map(|n| of(n)).collect::<Vec<_>>());
+            assert_eq!(Shards::open(&path).unwrap().dense(), dense);
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

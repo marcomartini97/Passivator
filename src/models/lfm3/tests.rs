@@ -307,13 +307,21 @@ struct Tight<C: Compute> {
     model: Rc<Lfm3<C>>,
     most: usize,
     failed: std::cell::Cell<usize>,
+    /// Whether experts have all the memory, until they are asked for `room`.
+    full: std::cell::Cell<bool>,
 }
 impl<C: Compute> Decoder<C> for Tight<C> {
     fn compute(&self) -> &C { self.model.compute() }
     fn vocab(&self) -> usize { self.model.vocab() }
     fn is_stop(&self, id: u32) -> bool { self.model.is_stop(id) }
     fn sequence_bytes(&self, capacity: u32) -> usize { self.model.sequence_bytes(capacity) }
-    fn sequence(&self, capacity: u32) -> std::io::Result<Sequence<C>> { self.model.sequence(capacity) }
+    fn sequence(&self, capacity: u32) -> std::io::Result<Sequence<C>> {
+        if self.full.get() { Err(std::io::ErrorKind::OutOfMemory.into()) } else { self.model.sequence(capacity) }
+    }
+    fn room(&self, _: usize) -> std::io::Result<()> {
+        self.full.set(false);
+        Ok(())
+    }
     fn embed(&self, ids: &[u32]) -> std::io::Result<Vec<f32>> { self.model.embed(ids) }
     fn scores(&self, x: &C::Row, row: usize, n: usize) -> std::io::Result<C::Row> { self.model.scores(x, row, n) }
     fn pass(&self, on: &mut Batch<C>, spans: &[Span], x: &[f32], experts: Option<&mut Experts>) -> std::io::Result<C::Row> {
@@ -325,9 +333,15 @@ impl<C: Compute> Decoder<C> for Tight<C> {
         Err(std::io::ErrorKind::OutOfMemory.into())
     }
 }
+fn experts_give_way_to_the_first_text<C: Compute>(o: C, _: f64) {
+    let f = folder();
+    let full = Tight { model: open(&f, o, "f16"), most: usize::MAX, failed: Default::default(), full: true.into() };
+    let options = Options { context: 300, chunk: 32, drafts: 0, copies: 0 };
+    assert_eq!(Text::group(Rc::new(full), options, 2, usize::MAX).unwrap().len(), 2);
+}
 fn too_little_memory_splits_a_pass<C: Compute>(o: C, limit: f64) {
     let f = folder();
-    let tight = Tight { model: open(&f, o, "f16"), most: 40, failed: Default::default() };
+    let tight = Tight { model: open(&f, o, "f16"), most: 40, failed: Default::default(), full: Default::default() };
     let ids = |n: u32, by: u32| (0..n).map(|i| (i * by + 3) % 32).collect::<Vec<_>>();
     let (start, long, other) = (ids(5, 3), ids(101, 7), ids(35, 5));
     fn run<C: Compute>(m: &impl Decoder<C>, [start, long, other]: [&[u32]; 3]) -> Vec<f32> {

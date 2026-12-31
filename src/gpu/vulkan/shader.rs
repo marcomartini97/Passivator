@@ -16,18 +16,11 @@ pub(super) enum Epilogue {
     Scale,
 }
 
-/// `max(0, cap * tanh(y / cap))^2`
-pub(super) fn capped<'a>(m: &'a Module, y: Float<'a>, cap: Float<'a>) -> Float<'a> {
-    let (zero, v) = (m.f(0.), cap * (y / cap).tanh());
-    let v = v.gt(zero).pick(v, zero);
-    v * v
-}
-
 pub(super) fn apply_epilogue<'a>(m: &'a Module, epilogue: Epilogue, dst: Index<'a>, y: Float<'a>) {
     match epilogue {
         Epilogue::Plain => m.store(dst, y),
         Epilogue::Capped => {
-            m.store(dst, capped(m, y, m.param(5).as_float()));
+            m.store(dst, math::capped_square(y, m.param(5).as_float(), Float::tanh));
         }
         Epilogue::Scale => m.store(dst, m.param(5).as_float() * y),
     }
@@ -201,7 +194,32 @@ fn grid_bytes(kind: u32) -> u32 {
     crate::quant::iq::Kind::from_gguf(kind).map_or(0, |k| k.bytes() as u32)
 }
 
-/// Storage buffers use words. A packed half may occupy either half of a word.
+/// The grids precede the weight buffer. IQ3 stores one word per index,
+/// IQ2 stores two. Scalar, vector and integer dot products share this layout.
+fn iq_words<'a>(kind: u32, base: Index<'a>, block: Index<'a>, group: Index<'a>) -> (Float<'a>, [Index<'a>; 2], Index<'a>) {
+    use super::blocks::Load;
+    let m = base.module();
+    let u = |n| m.u(n);
+    let load = Bound(base);
+    let (codes, scale, signs) = blocks::iq_group(
+        kind, block, group, |i| load.byte(i), |i| load.short(i), |i| load.from(i).low_half(), Index::parity,
+    );
+    let words = if kind == 18 {
+        [m.word(1, codes & u(255)), m.word(1, codes >> u(8))]
+    } else {
+        let start = u(if kind == 16 { 256 } else { 768 }) + codes * u(2);
+        [m.word(1, start), m.word(1, start + u(1))]
+    };
+    (scale, words, signs)
+}
+
+fn iq_value<'a>(scale: Float<'a>, word: Index<'a>, signs: Index<'a>, i: Index<'a>) -> Float<'a> {
+    let u = |n| i.module().u(n);
+    let size = (word >> (i % u(4) * u(8))) & u(255);
+    let value = scale * size.float();
+    ((signs >> i) & u(1)).eq(u(0)).pick(value, -value)
+}
+
 /// The transfer path pads the last word, including for a single 34-byte Q8_0 block.
 fn weight<'a>(m: &'a Module, kind: u32, i: Index<'a>) -> Float<'a> {
     packed(m, kind, m.u(0), i)
@@ -219,48 +237,16 @@ pub(super) fn packed<'a>(m: &'a Module, kind: u32, base: Index<'a>, i: Index<'a>
         30 => (at(i * u(2)) << u(16)).as_float(),
         2 | 3 | 6..=8 => blocks::small(kind, i, byte, half),
         10..=14 => blocks::k_quant(kind, i, byte, half),
-        // IQ expert blocks start with tables of four and eight magnitudes per entry.
-        16 | 17 => {
-            let block = i / u(256) * u(if kind == 16 { 66 } else { 74 });
-            let j = i % u(256);
-            let group = block + u(2) + j / u(32) * u(8);
-            let pair = j / u(8) % u(4);
-            let (code, seven, scale) = if kind == 16 {
-                let signs = byte(group + u(4)) | (byte(group + u(5)) << u(8))
-                    | (byte(group + u(6)) << u(16)) | (byte(group + u(7)) << u(24));
-                (byte(group + pair), (signs >> (pair * u(7))) & u(127), signs >> u(28))
-            } else {
-                let at = group + pair * u(2);
-                let both = byte(at) | (byte(at + u(1)) << u(8));
-                let scales = byte(block + u(66) + j / u(32));
-                (u(256) + (both & u(511)), both >> u(9), (scales >> (j / u(16) % u(2) * u(4))) & u(15))
-            };
-            let sizes = m.word(1, u(256) + code * u(2) + j / u(4) % u(2));
-            let size = (sizes >> (j % u(4) * u(8))) & u(255);
-            let sign = ((seven | (seven.parity() << u(7))) >> (j % u(8))) & u(1);
-            let value = half(block) * m.f(0.125) * (scale * u(2) + u(1)).float() * size.float();
-            sign.eq(u(0)).pick(value, -value)
+        16..=18 => {
+            let block = i / u(256) * u(blocks::iq_bytes(kind) as u32);
+            let (scale, [lo, hi], signs) = iq_words(kind, base, block, i / u(8) % u(32));
+            let j = i % u(8);
+            iq_value(scale, j.lt(u(4)).index(lo, hi), signs, j)
         }
         39 => {
             let block = i / u(32) * u(17);
-            let packed = byte(block + u(1) + i % u(16));
-            let code = (packed >> (i / u(16) % u(2) * u(4))) & u(15);
-            let size = (u(0xc8643210) >> ((code & u(7)) * u(4))) & u(15);
-            let value = (byte(block) << u(23)).as_float() * m.f(0.5) * size.float();
-            code.lt(u(8)).pick(value, -value)
-        }
-        18 => {
-            let block = i / u(256) * u(98);
-            let j = i % u(256);
-            let code = byte(block + u(2) + j / u(4));
-            let size = (m.word(1, code) >> (j % u(4) * u(8))) & u(255);
-            let at = block + u(66) + j / u(32) * u(4);
-            let bits = byte(at) | (byte(at + u(1)) << u(8)) | (byte(at + u(2)) << u(16)) | (byte(at + u(3)) << u(24));
-            let seven = (bits >> (j / u(8) % u(4) * u(7))) & u(127);
-            let sign = ((seven | (seven.parity() << u(7))) >> (j % u(8))) & u(1);
-            let scale = ((bits >> u(28)) * u(2) + u(1)).float() * m.f(0.25);
-            let value = half(block) * scale * size.float();
-            sign.eq(u(0)).pick(value, -value)
+            let scale = (byte(block) << u(23)).as_float() * m.f(0.5);
+            blocks::mxfp4(byte(block + u(1) + i % u(16)), i / u(16) % u(2) * u(4), scale)
         }
         _ if blocks::in_grid(kind) => blocks::grid_weight(kind, grid_bytes(kind) as usize, i, Bound(base)),
         _ => unreachable!("checked by readable"),
@@ -277,7 +263,6 @@ impl Kernel {
             return m.finish();
         }
         let (lane, row, n) = (m.lane(), m.group(), m.param(1));
-        let zero = m.f(0.);
         match self {
             Self::More(_) => unreachable!("compiled above"),
             Self::Select { finish, noise } => selection::select(
@@ -299,13 +284,10 @@ impl Kernel {
                     |i| m.load(1, i), |i, v| m.store_at(1, i, v),
                 );
             }
-            Self::Adjust => portable::pointwise(&m, n, |i| {
-                let count = m.load(1, n + i) + i.eq(m.param(2)).pick(m.f(1.), zero);
-                m.store_at(1, n + i, count);
-                let frequency = m.param(3).as_float();
-                let presence = count.gt(zero).pick(m.param(4).as_float(), zero);
-                m.store(i, m.load(0, i) + (m.load(1, i) - frequency * count - presence));
-            }),
+            Self::Adjust => selection::adjust(
+                &m, n, m.param(2), m.param(3).as_float(), m.param(4).as_float(),
+                |i| m.load(1, i), |i, v| m.store_at(1, i, v), |i, v| m.store(i, m.load(0, i) + v),
+            ),
             Self::Expert { kind, down } => {
                 let rows = m.param(2);
                 let slot = row / rows;
@@ -337,56 +319,22 @@ impl Kernel {
             ),
             Self::RmsNorm | Self::LayerNorm => {
                 let start = row * n;
-                if shuffle {
+                let reduce = |v| {
+                    let partial = m.sum(v);
+                    if !shuffle { return partial; }
                     let u = |v| m.u(v);
-                    let sum128 = |v: Float<'_>| {
-                        let wsum = m.sum(v);
-                        m.when_less(lane % u(LANES), u(1), || m.share(lane / u(LANES), wsum));
-                        m.barrier();
-                        let total = m.shared(u(0)) + m.shared(u(1)) + m.shared(u(2)) + m.shared(u(3));
-                        m.barrier();
-                        total
-                    };
-                    let mean = (self == Self::LayerNorm).then(|| {
-                        let [part] = m.fold(lane, n, 128, [zero], |i, [s]| [s + m.load(1, start + i)]);
-                        sum128(part) / n.float()
-                    });
-                    let [squares] = m.fold(lane, n, 128, [zero], |i, [sum]| {
-                        let x = m.load(1, start + i);
-                        let v = mean.map_or(x, |avg| x - avg);
-                        [sum + v * v]
-                    });
-                    let scale = math::rms_scale(sum128(squares), n.float(), m.param(2).as_float());
-                    m.fold(lane, n, 128, [], |i, []| {
-                        let (x, gain) = (m.load(1, start + i), m.load(2, i));
-                        let v = match mean {
-                            Some(avg) => math::layer_norm(x, avg, scale, gain, m.load(3, i)),
-                            None => math::normalize(x, scale, gain),
-                        };
-                        m.store(start + i, v);
-                        []
-                    });
-                    return m.finish_group(128, 4);
-                }
-                let mean = (self == Self::LayerNorm).then(|| {
-                    let [part] = m.fold(lane, n, LANES, [zero], |i, [s]| [s + m.load(1, start + i)]);
-                    m.sum(part) / n.float()
-                });
-                let [squares] = m.fold(lane, n, LANES, [zero], |i, [sum]| {
-                    let x = m.load(1, start + i);
-                    let v = mean.map_or(x, |avg| x - avg);
-                    [sum + v * v]
-                });
-                let scale = math::rms_scale(m.sum(squares), n.float(), m.param(2).as_float());
-                m.fold(lane, n, LANES, [], |i, []| {
-                    let (x, gain) = (m.load(1, start + i), m.load(2, i));
-                    let v = match mean {
-                        Some(avg) => math::layer_norm(x, avg, scale, gain, m.load(3, i)),
-                        None => math::normalize(x, scale, gain),
-                    };
-                    m.store(start + i, v);
-                    []
-                });
+                    m.when_less(lane % u(LANES), u(1), || m.share(lane / u(LANES), partial));
+                    m.barrier();
+                    let total = m.shared(u(0)) + m.shared(u(1)) + m.shared(u(2)) + m.shared(u(3));
+                    m.barrier();
+                    total
+                };
+                portable::norm::<_, 1>(
+                    &m, n, if shuffle { 128 } else { portable::LANES }, m.param(2).as_float(), reduce,
+                    |i| m.load(1, start + i), |i| m.load(2, i),
+                    self == Self::LayerNorm, |i| m.load(3, i), |i, v| m.store(start + i, v),
+                );
+                if shuffle { return m.finish_group(128, 4); }
             }
             Self::BlockProduct { kind, tokens, epilogue } => {
                 match tokens {
@@ -540,16 +488,7 @@ pub(super) fn rounds(kind: u32, cols: u32) -> bool {
 pub(super) fn packed8<'a>(m: &'a Module, kind: u32, base: Index<'a>, at: Index<'a>) -> [Float<'a>; 8] {
     let u = |n| m.u(n);
     let byte = |b: Index<'a>| (m.word(1, base + b / u(4)) >> ((b % u(4)) * u(8))) & u(255);
-    // For even byte offsets (0 or 2 mod 4), a 16-bit value never crosses a word boundary.
-    let u16_even = |b: Index<'a>| (m.word(1, base + b / u(4)) >> ((b % u(4)) * u(8))) & u(0xFFFF);
     let half_even = |b: Index<'a>| (m.word(1, base + b / u(4)) >> ((b % u(4)) * u(8))).low_half();
-    // Four bytes at an even offset span at most two words.
-    let u32_even = |b: Index<'a>| {
-        let w = base + b / u(4);
-        let lo = m.word(1, w);
-        let hi = m.word(1, w + u(1));
-        (b % u(4)).eq(u(0)).index(lo, (lo >> u(16)) | (hi << u(16)))
-    };
     // Eight bytes at an even offset span at most three words.
     let u64_even = |b: Index<'a>| {
         let w = base + b / u(4);
@@ -660,59 +599,10 @@ pub(super) fn packed8<'a>(m: &'a Module, kind: u32, base: Index<'a>, at: Index<'
                 sc * ((low | (high << u(4))).float() - m.f(32.))
             })
         }
-        16 => {
-            let (b, j0) = (at / u(256), at % u(256));
-            let block = b * u(66);
-            let group = block + u(2) + (j0 / u(32)) * u(8);
-            let pair = (j0 / u(8)) % u(4);
-            let signs = u32_even(group + u(4));
-            let code = byte(group + pair);
-            let seven = (signs >> (pair * u(7))) & u(127);
-            let sign_mask = seven | (seven.parity() << u(7));
-            let scale = half_even(block) * m.f(0.125) * ((signs >> u(28)) * u(2) + u(1)).float();
-            let s0 = m.word(1, u(256) + code * u(2));
-            let s1 = m.word(1, u(256) + code * u(2) + u(1));
-            std::array::from_fn(|i| {
-                let size = ((if i < 4 { s0 } else { s1 }) >> u((i % 4) as u32 * 8)) & u(255);
-                let val = scale * size.float();
-                ((sign_mask >> u(i as u32)) & u(1)).eq(u(0)).pick(val, -val)
-            })
-        }
-        17 => {
-            let (b, j0) = (at / u(256), at % u(256));
-            let block = b * u(74);
-            let group = block + u(2) + (j0 / u(32)) * u(8);
-            let pair = (j0 / u(8)) % u(4);
-            let both = u16_even(group + pair * u(2));
-            let code = u(256) + (both & u(511));
-            let seven = both >> u(9);
-            let sign_mask = seven | (seven.parity() << u(7));
-            let scales = byte(block + u(66) + j0 / u(32));
-            let sc = (scales >> ((j0 / u(16)) % u(2) * u(4))) & u(15);
-            let scale = half_even(block) * m.f(0.125) * (sc * u(2) + u(1)).float();
-            let s0 = m.word(1, u(256) + code * u(2));
-            let s1 = m.word(1, u(256) + code * u(2) + u(1));
-            std::array::from_fn(|i| {
-                let size = ((if i < 4 { s0 } else { s1 }) >> u((i % 4) as u32 * 8)) & u(255);
-                let val = scale * size.float();
-                ((sign_mask >> u(i as u32)) & u(1)).eq(u(0)).pick(val, -val)
-            })
-        }
-        18 => {
-            let (b, j0) = (at / u(256), at % u(256));
-            let block = b * u(98);
-            let bits = u32_even(block + u(66) + (j0 / u(32)) * u(4));
-            let seven = (bits >> ((j0 / u(8)) % u(4) * u(7))) & u(127);
-            let sign_mask = seven | (seven.parity() << u(7));
-            let scale = half_even(block) * ((bits >> u(28)) * u(2) + u(1)).float() * m.f(0.25);
-            let codes = u16_even(block + u(2) + j0 / u(4));
-            let s0 = m.word(1, codes & u(255));
-            let s1 = m.word(1, codes >> u(8));
-            std::array::from_fn(|i| {
-                let size = ((if i < 4 { s0 } else { s1 }) >> u((i % 4) as u32 * 8)) & u(255);
-                let val = scale * size.float();
-                ((sign_mask >> u(i as u32)) & u(1)).eq(u(0)).pick(val, -val)
-            })
+        16..=18 => {
+            let block = at / u(256) * u(blocks::iq_bytes(kind) as u32);
+            let (scale, words, signs) = iq_words(kind, base, block, at / u(8) % u(32));
+            std::array::from_fn(|i| iq_value(scale, words[i / 4], signs, u(i as u32)))
         }
         _ if blocks::in_grid(kind) => {
             let block = at / u(256) * u(grid_bytes(kind));
@@ -730,12 +620,7 @@ pub(super) fn packed8<'a>(m: &'a Module, kind: u32, base: Index<'a>, at: Index<'
             let scale = (byte(block) << u(23)).as_float() * m.f(0.5);
             let nib = (j0 / u(16)) * u(4);
             let base_off = block + u(1) + (j0 % u(16));
-            std::array::from_fn(|i| {
-                let code = (byte(base_off + u(i as u32)) >> nib) & u(15);
-                let size = (u(0xc8643210) >> ((code & u(7)) * u(4))) & u(15);
-                let value = scale * size.float();
-                code.lt(u(8)).pick(value, -value)
-            })
+            std::array::from_fn(|i| blocks::mxfp4(byte(base_off + u(i as u32)), nib, scale))
         }
         _ => std::array::from_fn(|i| packed(m, kind, base, at + u(i as u32))),
     }
@@ -779,18 +664,20 @@ fn part<'a>(m: &'a Module, each: u32, chosen: Option<bool>, work: impl FnOnce(Pa
         let (low, high) = (m.word(1, at), m.word(1, at + u(1)));
         m.reach(low, high);
         let base = m.word(3, choice + u(1)) + base;
-        work(Part { group: group % groups, base, x: if down { slot * n } else { u(0) }, out: slot * rows });
+        // Up projections share one input per token. Down projections read one per choice.
+        let input = if down { slot } else { slot / m.param(6) };
+        work(Part { group: group % groups, base, x: input * n, out: slot * rows });
     });
 }
 
 /// One step of all experts that a token chose. Buffers: output, table with addresses, input (rounded for `dot`), plan. The matrix
 /// starts `run` words after its expert. None if a kernel would have to read single rows.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn chosen_plan<'a>(kind: u32, [cols, rows]: [u32; 2], down: bool, dot: bool, epilogue: Epilogue, buffers: [&'a Buffer; BINDINGS], run: u32, [layer, used]: [u32; 2], arg: f32) -> io::Result<Plan<'a>> {
+pub(super) fn chosen_plan<'a>(kind: u32, [cols, rows]: [u32; 2], down: bool, dot: bool, epilogue: Epilogue, buffers: [&'a Buffer; BINDINGS], run: u32, [layer, used, slots]: [u32; 3], arg: f32) -> io::Result<Plan<'a>> {
     let each = if dot { 8 } else if grid(kind) { 2 } else { 4 };
-    let groups = rows.div_ceil(each).checked_mul(used).ok_or_else(|| io::Error::other("product too large"))?;
+    let groups = rows.div_ceil(each).checked_mul(slots).ok_or_else(|| io::Error::other("product too large"))?;
     let mut params = [0; PARAMS];
-    params[1..6].copy_from_slice(&[cols, rows, run, layer, arg.to_bits()]);
+    params[1..7].copy_from_slice(&[cols, rows, run, layer, arg.to_bits(), used]);
     Ok(Plan { kernel: Kernel::Chosen { kind, down, dot, epilogue }, buffers, groups, params })
 }
 
@@ -1201,7 +1088,7 @@ fn panel_product<'a, const WIDE: usize>(m: &'a Module, to: To) {
                     let (t, r) = (at / u(HIGH / 2), at % u(HIGH / 2) * u(2 * HIGH));
                     let pair = [m.shared(r + t), m.shared(r + u(HIGH) + t)];
                     let [a, b] = match to {
-                        To::Capped => pair.map(|y| capped(m, y, arg.as_float())),
+                        To::Capped => pair.map(|y| math::capped_square(y, arg.as_float(), Float::tanh)),
                         To::Gated => {
                             let gate = m.word(3, m.param(8) + piece + at).unpack_halves();
                             [math::swiglu(gate.0, pair[0], arg.as_float()), math::swiglu(gate.1, pair[1], arg.as_float())]
@@ -1251,7 +1138,6 @@ fn dot_part<'a, const R: usize>(m: &'a Module, kind: u32, epilogue: Epilogue, p:
     let row0 = (group * u(4) + warp) * u(R as u32);
     m.when_less(row0, rows, || {
         let byte = |b: Index<'a>| (m.word(1, base + b / u(4)) >> ((b % u(4)) * u(8))) & u(255);
-        let u16_even = |b: Index<'a>| (m.word(1, base + b / u(4)) >> ((b % u(4)) * u(8))) & u(0xFFFF);
         let half_even = |b: Index<'a>| (m.word(1, base + b / u(4)) >> ((b % u(4)) * u(8))).low_half();
         let u32_even = |b: Index<'a>| {
             let w = base + b / u(4);
@@ -1284,7 +1170,7 @@ fn dot_part<'a, const R: usize>(m: &'a Module, kind: u32, epilogue: Epilogue, p:
             let row_bytes = (n / u(32)) * u(bsize);
             let row_bases: [_; R] = std::array::from_fn(|r| (row0 + u(r as u32)) * row_bytes);
             m.fold(u(0), n, 128, [zero; R], |k, mut sums| {
-                let x_blk = (k / u(32) + blk) * u(9);
+                let x_blk = ((p.x + k) / u(32) + blk) * u(9);
                 let x4 = m.word(2, x_blk + sub);
                 let x_scale = m.load(2, x_blk + u(8));
                 let xsum4 = m.sdot(u(0x0101_0101), x4);
@@ -1321,7 +1207,7 @@ fn dot_part<'a, const R: usize>(m: &'a Module, kind: u32, epilogue: Epilogue, p:
             let is_last = sub.eq(u(7));
             // Unroll 2x along k (256 weights = 68 words per iter) to double memory-level parallelism.
             m.fold(u(0), n, 256, [zero; R], |k, mut sums| {
-                let x_blk0 = (k / u(32) + blk) * u(9);
+                let x_blk0 = ((p.x + k) / u(32) + blk) * u(9);
                 let x_blk1 = x_blk0 + u(4 * 9);
                 let x4_0 = m.word(2, x_blk0 + sub);
                 let xs_0 = m.load(2, x_blk0 + u(8));
@@ -1366,7 +1252,7 @@ fn dot_part<'a, const R: usize>(m: &'a Module, kind: u32, epilogue: Epilogue, p:
             let sc_word_off = group_s / u(4);
             let sc_shift = (group_s % u(4)) * u(8);
             m.fold(u(0), n, 256, [zero; R], |k, mut sums| {
-                let x_blk = (k / u(32) + plane) * u(9);
+                let x_blk = ((p.x + k) / u(32) + plane) * u(9);
                 let x0 = m.word(2, x_blk + x_sub);
                 let x1 = m.word(2, x_blk + x_sub + u(1));
                 let x_scale = m.load(2, x_blk + u(8));
@@ -1403,7 +1289,7 @@ fn dot_part<'a, const R: usize>(m: &'a Module, kind: u32, epilogue: Epilogue, p:
             let sc_hi_off = u(104) + group_s % u(4);
             let sc_hi_sh = (group_s / u(4)) * u(2);
             m.fold(u(0), n, 256, [zero; R], |k, mut sums| {
-                let x_blk = (k / u(32) + plane) * u(9);
+                let x_blk = ((p.x + k) / u(32) + plane) * u(9);
                 let x0 = m.word(2, x_blk + x_sub);
                 let x1 = m.word(2, x_blk + x_sub + u(1));
                 let x_scale = m.load(2, x_blk + u(8));
@@ -1439,7 +1325,7 @@ fn dot_part<'a, const R: usize>(m: &'a Module, kind: u32, epilogue: Epilogue, p:
             let sc_sh = (plane & u(3)) * u(8);
             let low4 = plane.lt(u(4));
             m.fold(u(0), n, 256, [zero; R], |k, mut sums| {
-                let x_blk = (k / u(32) + plane) * u(9);
+                let x_blk = ((p.x + k) / u(32) + plane) * u(9);
                 let x0 = m.word(2, x_blk + x_sub);
                 let x1 = m.word(2, x_blk + x_sub + u(1));
                 let x_scale = m.load(2, x_blk + u(8));
@@ -1489,7 +1375,7 @@ fn dot_part<'a, const R: usize>(m: &'a Module, kind: u32, epilogue: Epilogue, p:
                 (q6 & u(0x1F1F_1F1F)) | (neg * u(0xE0))
             };
             m.fold(u(0), n, 256, [zero; R], |k, mut sums| {
-                let x_blk = (k / u(32) + lane / u(4)) * u(9);
+                let x_blk = ((p.x + k) / u(32) + lane / u(4)) * u(9);
                 let x0 = m.word(2, x_blk + x_sub);
                 let x1 = m.word(2, x_blk + x_sub + u(1));
                 let x_scale = m.load(2, x_blk + u(8));
@@ -1509,7 +1395,7 @@ fn dot_part<'a, const R: usize>(m: &'a Module, kind: u32, epilogue: Epilogue, p:
             let bytes = u(grid_bytes(kind));
             let row_blocks = n / u(256);
             m.fold(u(0), n, 256, [zero; R], |k, mut sums| {
-                let x_blk = (k / u(32) + lane / u(4)) * u(9);
+                let x_blk = ((p.x + k) / u(32) + lane / u(4)) * u(9);
                 let x_at = x_blk + (lane % u(4)) * u(2);
                 let (x0, x1) = (m.word(2, x_at), m.word(2, x_at + u(1)));
                 let x_scale = m.load(2, x_blk + u(8));
@@ -1527,11 +1413,10 @@ fn dot_part<'a, const R: usize>(m: &'a Module, kind: u32, epilogue: Epilogue, p:
             })
         } else {
             // IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18)
-            let bsize = match kind { 16 => 66, 17 => 74, _ => 98 };
+            let bsize = blocks::iq_bytes(kind) as u32;
             let row_bytes = (n / u(256)) * u(bsize);
             let row_bases: [_; R] = std::array::from_fn(|r| (row0 + u(r as u32)) * row_bytes);
             let x_sub = (lane % u(4)) * u(2);
-            let pair = lane % u(4);
             let sub32 = lane / u(4);
             let apply_sign4 = |s: Index<'a>, mask4: Index<'a>| {
                 let raw_m = ((mask4 * u(0x0020_4081)) & u(0x0101_0101)) * u(0xFF);
@@ -1544,43 +1429,14 @@ fn dot_part<'a, const R: usize>(m: &'a Module, kind: u32, epilogue: Epilogue, p:
                 }
             };
             m.fold(u(0), n, 256, [zero; R], |k, mut sums| {
-                let x_blk = (k / u(32) + sub32) * u(9);
+                let x_blk = ((p.x + k) / u(32) + sub32) * u(9);
                 let x0 = m.word(2, x_blk + x_sub);
                 let x1 = m.word(2, x_blk + x_sub + u(1));
                 let x_scale = m.load(2, x_blk + u(8));
                 let step_bytes = (k / u(256)) * u(bsize);
                 for r in 0..R {
                     let block = row_bases[r] + step_bytes;
-                    let (scale, s0, s1, sign_mask) = match kind {
-                        16 => {
-                            let grp = block + u(2) + sub32 * u(8);
-                            let signs = u32_even(grp + u(4));
-                            let code = byte(grp + pair);
-                            let seven = (signs >> (pair * u(7))) & u(127);
-                            let sign_mask = seven | (seven.parity() << u(7));
-                            let scale = half_even(block) * m.f(0.125) * ((signs >> u(28)) * u(2) + u(1)).float();
-                            (scale, m.word(1, u(256) + code * u(2)), m.word(1, u(256) + code * u(2) + u(1)), sign_mask)
-                        }
-                        17 => {
-                            let grp = block + u(2) + sub32 * u(8);
-                            let both = u16_even(grp + pair * u(2));
-                            let code = u(256) + (both & u(511));
-                            let seven = both >> u(9);
-                            let sign_mask = seven | (seven.parity() << u(7));
-                            let scales = byte(block + u(66) + sub32);
-                            let sc = (scales >> ((lane / u(2)) % u(2) * u(4))) & u(15);
-                            let scale = half_even(block) * m.f(0.125) * (sc * u(2) + u(1)).float();
-                            (scale, m.word(1, u(256) + code * u(2)), m.word(1, u(256) + code * u(2) + u(1)), sign_mask)
-                        }
-                        _ => {
-                            let bits = u32_even(block + u(66) + sub32 * u(4));
-                            let seven = (bits >> (pair * u(7))) & u(127);
-                            let sign_mask = seven | (seven.parity() << u(7));
-                            let scale = half_even(block) * ((bits >> u(28)) * u(2) + u(1)).float() * m.f(0.25);
-                            let codes = u16_even(block + u(2) + lane * u(2));
-                            (scale, m.word(1, codes & u(255)), m.word(1, codes >> u(8)), sign_mask)
-                        }
-                    };
+                    let (scale, [s0, s1], sign_mask) = iq_words(kind, base, block, lane);
                     let w0 = apply_sign4(s0, sign_mask & u(15));
                     let w1 = apply_sign4(s1, sign_mask >> u(4));
                     let dot = (m.sdot_i32(w0, x0) + m.sdot_i32(w1, x1)).signed_float();

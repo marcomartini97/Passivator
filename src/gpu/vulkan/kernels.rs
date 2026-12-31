@@ -127,12 +127,7 @@ pub(super) fn words(format: Format, width: usize) -> usize {
 
 /// Code `j` of so many bits from word `at` on. It may go on in the next word.
 fn code<'a>(m: &'a Module, binding: usize, at: I<'a>, j: I<'a>, bits: u32) -> I<'a> {
-    let u = |n| m.u(n);
-    let bit = j * u(bits);
-    let (word, shift) = (at + bit / u(32), bit % u(32));
-    let low = m.word(binding, word) >> shift;
-    let all = if 32 % bits == 0 { low } else { low | ((m.word(binding, word + u(1)) << (u(31) - shift)) << u(1)) };
-    all & u((1 << bits) - 1)
+    super::blocks::kv_code(j, bits, |word| m.word(binding, at + word))
 }
 /// The level of a code of TurboQuant.
 fn level<'a>(m: &'a Module, code: I<'a>, bits: u32) -> F<'a> {
@@ -221,18 +216,20 @@ impl Shader {
         match self {
             // x, factors. [n, streams]
             Self::Read => portable::pointwise(m, n, |i| {
-                let [y] = m.fold(u(0), p(2), 1, [zero], |s, [y]| [y + m.load(2, s) * m.load(1, s * n + i)]);
-                m.store(i, y);
+                m.store(i, portable::read_streams(m, p(2), n, i, |j| m.load(1, j), |s| m.load(2, s)));
             }),
-            // x, gains then what is kept, update. [n, a stream, streams]
-            Self::Write => portable::pointwise(m, n, |i| {
-                let s = i / p(2);
-                m.store(i, m.load(2, p(3) + s) * m.load(1, i) + m.load(2, s) * m.load(3, i % p(2)));
+            // x, weights, update. One invocation per update value. [n, streams, optional row width]
+            Self::Write | Self::Strengthen => portable::pointwise(m, n, |i| {
+                let row = (self == Self::Strengthen).then(|| i / p(3));
+                portable::write_streams(
+                    m, p(2), n, i, row, m.load(3, i),
+                    |j| m.load(1, j), |s| m.load(2, s), |j, v| m.store(j, v),
+                );
             }),
             // x. [n, a, b, width]
             Self::Swap => portable::pointwise(m, n, |i| {
                 let (row, column) = (i / p(4), i % p(4));
-                m.store(i, m.load(1, ((row % p(2)) * p(3) + row / p(2)) * p(4) + column));
+                m.store(i, m.load(1, portable::swapped(m, row, column, p(2), p(3), p(4))));
             }),
             // x. [n, width, width of a source row, first value there, the same two of the output]
             Self::Columns => portable::pointwise(m, n, |i| {
@@ -255,16 +252,11 @@ impl Shader {
             // x, gains. [width, eps, rows of gains, values of a row, factor without gains]. The values after the width stay.
             Self::Norm { gain } => {
                 let start = group * p(4);
-                let [squares] = m.fold(lane, n, LANES, [zero], |i, [s]| {
-                    let x = m.load(1, start + i);
-                    [s + x * x]
-                });
-                let scale = math::rms_scale(m.sum(squares), n.float(), real(2));
-                m.fold(lane, n, LANES, [], |i, []| {
-                    let by = if gain { m.load(2, (group % p(3)) * n + i) } else { real(5) };
-                    m.store(start + i, math::normalize(m.load(1, start + i), scale, by));
-                    []
-                });
+                portable::norm::<_, 1>(
+                    m, n, portable::LANES, real(2), |v| m.sum(v), |i| m.load(1, start + i),
+                    |i| if gain { m.load(2, (group % p(3)) * n + i) } else { real(5) },
+                    false, |_| zero, |i, v| m.store(start + i, v),
+                );
                 m.fold(n + lane, p(4), LANES, [], |i, []| {
                     m.store(start + i, m.load(1, start + i));
                     []
@@ -272,59 +264,32 @@ impl Shader {
             }
             // x, gates. [n, streams, width]
             Self::Mean => portable::pointwise(m, n, |i| {
-                let (row, column) = (i / p(3), i % p(3));
-                let [y] = m.fold(u(0), p(2), 1, [zero], |s, [y]| {
-                    let at = (row * p(2) + s) * p(3) + column;
-                    [y + math::sigmoid(m.load(2, at)) * m.load(1, at)]
-                });
-                m.store(i, y / p(2).float());
+                let start = i + (i / p(3)) * ((p(2) - u(1)) * p(3));
+                let y = portable::gated_mean(m, p(2), p(3), start, |at| (m.load(1, at), m.load(2, at)));
+                m.store(i, y);
             }),
             // x, factors. [n, streams, width, factors of a row]
             Self::Weigh => portable::pointwise(m, n, |i| {
                 let (row, column) = (i / p(3), i % p(3));
-                let [y] = m.fold(u(0), p(2), 1, [zero], |s, [y]| {
-                    [y + m.load(2, row * p(4) + s) * m.load(1, (row * p(2) + s) * p(3) + column)]
-                });
+                let start = row * p(2) * p(3) + column;
+                let y = portable::read_streams(m, p(2), p(3), start, |j| m.load(1, j), |s| m.load(2, row * p(4) + s));
                 m.store(i, y);
             }),
-            // x, strengths, update. [n, width, rows, streams]
-            Self::Strengthen => portable::pointwise(m, n, |i| {
-                let at = i / p(2);
-                let strength = m.load(2, (at % p(3)) * p(4) + at / p(3));
-                m.store(i, m.load(1, i) + strength * m.load(3, i % (p(2) * p(3))));
-            }),
             // q, k, value. [width, streams]
-            Self::Matched => {
-                let start = group * n;
-                let dot = portable::dot(m, n, |i| m.load(1, start + i), |i| m.load(2, start + i)) * n.float().rsqrt();
-                let size = dot.abs();
-                let root = size.gt(m.f(1e-6)).pick(size, m.f(1e-6)).sqrt();
-                let g = math::sigmoid(zero.gt(dot).pick(-root, root));
-                m.fold(lane, n, LANES, [], |i, []| {
-                    m.store(start + i, g * m.load(3, group / p(2) * n + i));
-                    []
-                });
-            }
+            Self::Matched => portable::matched(
+                m, n, p(2), |i| m.load(1, i), |i| m.load(2, i), |i| m.load(3, i),
+                |i, v| m.store(i, v), Float::sqrt,
+            ),
             // products, scales, base. [n, factors of a row, magnitude, floor]
             Self::Factors => portable::pointwise(m, n, |i| {
                 let f = i % p(2);
                 let y = math::sigmoid(m.load(1, i) * m.load(2, f / u(4)) + m.load(3, f));
                 m.store(i, y * f.lt(u(4)).pick(m.f(1.), real(3)) + real(4));
             }),
-            // x, cosines and sines by row. [n, width, vectors of a row, first value that turns, values that turn]
-            Self::Turn { near } => portable::pointwise(m, n, |i| {
-                let (vector, column) = (i / p(2), i % p(2));
-                let j = column - p(4);
-                let x = m.load(1, i);
-                // In front of the first one `j` wraps around, which is as large.
-                let half = p(5) / u(2);
-                let (pair, first) = if near { (j / u(2), (j % u(2)).eq(u(0))) } else { (j % half, j.lt(half)) };
-                let apart = if near { u(1) } else { half };
-                let other = m.load(1, j.lt(p(5)).index(first.index(i + apart, i - apart), i));
-                let at = (vector / p(3) * half + pair) * u(2);
-                let (c, s) = (m.load(2, at), m.load(2, at + u(1)));
-                m.store(i, j.lt(p(5)).pick(x * c + other * first.pick(-s, s), x));
-            }),
+            // x, cosines and sines. [width, vectors per row, unchanged prefix, rotated values]
+            Self::Turn { near } => portable::turn(
+                m, n, p(2), p(3), p(4), !near, |i| m.load(1, i), |i| m.load(2, i), |i, v| m.store(i, v),
+            ),
             // matrices, x. [columns, rows of a matrix, heads, values of a vector]
             Self::Heads(kind) => {
                 let (row, vector) = (group % p(2), group / p(2));
@@ -341,9 +306,7 @@ impl Shader {
             }
             // x. [n, cap]
             Self::Capped => portable::pointwise(m, n, |i| {
-                let y = real(2) * (m.load(1, i) / real(2)).tanh();
-                let y = y.gt(zero).pick(y, zero);
-                m.store(i, y * y);
+                m.store(i, math::capped_square(m.load(1, i), real(2), Float::tanh));
             }),
             Self::Exl3(half_bits) => exl3(m, half_bits, p(3)),
             Self::ExpertExl3(bits) => {
@@ -357,7 +320,7 @@ impl Shader {
                 let transform = |base, input| {
                     let own = i % p(2);
                     let half = |i| packed_half(m, base, i);
-                    let sign = |j| flip(m, signs(m, j), m.f(1.));
+                    let sign = |j| flip(m, signs(j), m.f(1.));
                     let [y] = m.fold(u(0), p(2), 1, [zero], |j, [y]| {
                         let x = m.load(1, input + j);
                         let x = match side {
@@ -388,19 +351,20 @@ impl Shader {
             // old rows and those of x, factors by tap. [n, channels, old rows, taps, tokens between them]
             Self::Convolve { silu } => portable::pointwise(m, n, |i| {
                 let (row, channel) = (i / p(2), i % p(2));
-                let [y] = m.fold(u(0), p(4), 1, [zero], |j, [y]| {
-                    let at = p(3) + row - (p(4) - u(1) - j) * p(5);
-                    [y + m.load(1, at * p(2) + channel) * m.load(2, j * p(2) + channel)]
-                });
-                m.store(i, if silu { math::activate(y, false, m.f(1.), m.f(1.)) } else { y });
+                let first = p(3) + row - (p(4) - u(1)) * p(5);
+                let y = portable::convolve(
+                    m, p(4), p(5), silu, |delta| m.load(1, (first + delta) * p(2) + channel),
+                    |j| m.load(2, j * p(2) + channel),
+                );
+                m.store(i, y);
             }),
             // Gives the first vectors of each row of the output their lengths. [width, vectors, queries, values of a row]
             Self::Units => {
                 let (row, vector) = (group / p(2), group % p(2));
                 let start = row * p(4) + vector * n;
-                let square = portable::dot(m, n, |i| m.load(0, start + i), |i| m.load(0, start + i));
+                let unit = portable::inverse_length(m, lane, n, |i| m.load(0, start + i));
                 let to = vector.lt(p(3)).pick(n.float().rsqrt(), m.f(1.));
-                let scale = (square + m.f(1e-24)).rsqrt() * to;
+                let scale = unit * to;
                 m.fold(lane, n, LANES, [], |i, []| {
                     m.store(start + i, m.load(0, start + i) * scale);
                     []
@@ -412,8 +376,7 @@ impl Shader {
                 // The betas have no factors. One of the last head is there to read.
                 let h = j.min(p(3) - u(1));
                 let y = x + m.load(2, p(3) + h);
-                let soft = y.gt(zero).pick(y, zero) + (m.f(1.) + math::exp(-y.abs())).log2() * m.f(std::f32::consts::LN_2);
-                m.store(i, j.lt(p(3)).pick(math::exp(-m.load(2, h) * soft), math::sigmoid(x)));
+                m.store(i, j.lt(p(3)).pick(math::decay(y, m.load(2, h)), math::sigmoid(x)));
             }),
             Self::Delta => delta(m),
             Self::Delta128 { wide: false } => delta128::<1, 4>(m),
@@ -551,28 +514,21 @@ impl Shader {
             // rows, gates, bias. [n, width, rows of a group, first row]
             Self::Pool { gated } => portable::pointwise(m, n, |i| {
                 let (first, column) = (p(4) + i / p(2) * p(3), i % p(2));
-                let init = [m.f(f32::MIN), zero, zero];
-                let [_, all, y] = m.fold(u(0), p(3), 1, init, |r, [top, all, y]| {
-                    let at = (first + r) * p(2) + column;
-                    let x = m.load(1, at);
-                    if !gated {
-                        return [top, all + m.f(1.), y + x];
-                    }
-                    let score = m.load(2, at) + m.load(3, r * p(2) + column);
-                    let (top, all, old, new) = math::online(score, top, all);
-                    [top, all, y * old + x * new]
-                });
-                m.store(i, y / all);
+                let at = |r| (first + r) * p(2) + column;
+                let y = portable::pool(
+                    m, p(3), gated, |r| m.load(1, at(r)),
+                    |r| m.load(2, at(r)) + m.load(3, r * p(2) + column),
+                );
+                m.store(i, y);
             }),
             // q, weights, keys. [n, keys of a row, heads, width, first row]
             Self::Rank { weighed } => portable::pointwise(m, n, |i| {
                 let (row, key) = (p(5) + i / p(2), i % p(2));
-                let [y] = m.fold(u(0), p(3), 1, [zero], |h, [y]| {
-                    let (q, k) = ((row * p(3) + h) * p(4), key * p(4));
-                    let [dot] = m.fold(u(0), p(4), 1, [zero], |c, [d]| [d + m.load(1, q + c) * m.load(3, k + c)]);
-                    let dot = dot.gt(zero).pick(dot, zero);
-                    [y + if weighed { dot * m.load(2, row * p(3) + h) } else { dot }]
-                });
+                let y = portable::rank(
+                    m, p(3), p(4), false, |i| m.load(1, row * p(3) * p(4) + i),
+                    |i| m.load(3, key * p(4) + i),
+                    |h| if weighed { m.load(2, row * p(3) + h) } else { m.f(1.) },
+                );
                 m.store(i, y);
             }),
             Self::Best => best(m),
@@ -638,24 +594,17 @@ impl Shader {
                     }
                 });
             }
-            // Experts that are not on the device have no values yet.
-            Self::Mix => portable::pointwise(m, n, |i| {
-                let [sum] = m.fold(u(0), p(3), 1, [zero], |j, [sum]| {
-                    let slot = i / p(2) * p(3) + j;
-                    let there = m.word(2, slot * u(4)).lt(u(u32::MAX));
-                    [sum + there.pick(m.load(1, slot * p(2) + i % p(2)) * m.load(2, slot * u(4) + u(2)), zero)]
-                });
-                m.store(i, sum);
-            }),
-            // rows, table. [n, width, choices of a token]
-            Self::Shares => portable::pointwise(m, n, |i| {
-                let [sum] = m.fold(u(0), p(3), 1, [zero], |j, [sum]| {
-                    let at = (i / p(2) * p(3) + j) * u(2);
-                    let row = m.word(2, at);
-                    let there = row.lt(u(u32::MAX));
-                    let x = m.load(1, there.index(row, u(0)) * p(2) + i % p(2));
-                    [sum + there.pick(m.load(2, at + u(1)) * x, zero)]
-                });
+            // Mix uses four-word slots with values in slot order. Shares
+            // uses (row, weight) pairs with values in source order.
+            Self::Mix | Self::Shares => portable::pointwise(m, n, |i| {
+                let mix = self == Self::Mix;
+                let stride = u(if mix { 4 } else { 2 });
+                let column = i % p(2);
+                let sum = super::selection::gather(
+                    m, i / p(2), p(3), zero, |s| m.word(2, s * stride),
+                    |s| m.load(2, s * stride + u(if mix { 2 } else { 1 })),
+                    |s, id| m.load(1, (if mix { s } else { id }) * p(2) + column),
+                );
                 m.store(i, sum);
             }),
             Self::Gather => portable::pointwise(m, n, |i| {
@@ -680,31 +629,12 @@ impl Shader {
                 let inside = column.lt(p(3));
                 let at = row * p(3) * u(if how == 3 { 2 } else { 1 }) + column;
                 let x = m.load(1, at) + p(6).eq(u(0)).pick(zero, m.load(2, column.min(p(3) - u(1))));
-                let one = m.f(1.);
-                let y = match how {
-                    0 => x,
-                    1 => {
-                        let z = m.f(0.797_884_6) * (x + m.f(0.044_715) * x * x * x);
-                        x / (one + math::exp(m.f(-2.) * z))
-                    }
-                    2 => x * m.f(0.5) * (one + erf(m, x * m.f(std::f32::consts::FRAC_1_SQRT_2))),
-                    _ => math::activate(x, false, one, one) * m.load(1, at + p(3)) * real(5),
-                };
+                let y = math::bend(x, how, || m.load(1, at + p(3)), real(5));
                 let base = p(7).eq(u(0)).pick(zero, m.load(3, i));
                 m.store(i, inside.pick(y, zero) + base);
             }),
         }
     }
-}
-
-/// The error function (Abramowitz and Stegun, 7.1.26), to 1.5e-7.
-fn erf<'a>(m: &'a Module, x: F<'a>) -> F<'a> {
-    let (z, one) = (x.abs(), m.f(1.));
-    let t = one / (one + m.f(0.327_591_1) * z);
-    let p = [1.061_405_4f32, -1.453_152, 1.421_413_7, -0.284_496_74, 0.254_829_6];
-    let sum = p[1..].iter().fold(m.f(p[0]), |s, &c| s * t + m.f(c)) * t;
-    let y = one - sum * math::exp(-z * z);
-    m.f(0.).gt(x).pick(-y, y)
 }
 
 fn packed_half<'a>(m: &'a Module, base: I<'a>, i: I<'a>) -> F<'a> {
@@ -715,9 +645,8 @@ fn flip<'a>(m: &'a Module, odd: I<'a>, x: F<'a>) -> F<'a> {
     (x.bits() ^ (odd << m.u(31))).as_float()
 }
 /// One where `cpu::kv` changes the sign.
-fn signs<'a>(m: &'a Module, i: I<'a>) -> I<'a> {
-    let x = (i + m.u(1)) * m.u(0x9E37_79B9);
-    (x ^ (x >> m.u(15))).parity()
+fn signs(i: I<'_>) -> I<'_> {
+    super::blocks::sign_bits(i).parity()
 }
 
 /// One output of an EXL3 matrix, without the transforms: matrix, x. [columns, rows, words before the matrix]

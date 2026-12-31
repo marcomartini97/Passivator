@@ -91,8 +91,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Loops of so few parts have threads of their own on Windows, which takes long to wake one. The same few are then still awake
-/// for the next loop, while a call to any of many finds another one asleep.
+/// Keep a small pool for short loops. Reusing the same workers avoids waking the full pool
+/// and moving intermediate results between cores for successive expert products.
 pub const FEW: usize = 8;
 
 fn all() -> usize {
@@ -102,7 +102,7 @@ fn all() -> usize {
 fn workers(count: usize) -> &'static Workers {
     static MANY: (OnceLock<Workers>, std::sync::Once) = (OnceLock::new(), std::sync::Once::new());
     static SOME: (OnceLock<Workers>, std::sync::Once) = (OnceLock::new(), std::sync::Once::new());
-    if cfg!(windows) && count <= FEW && all() > FEW { start(&SOME, FEW) } else { start(&MANY, all()) }
+    if count <= FEW && all() > FEW { start(&SOME, FEW) } else { start(&MANY, all()) }
 }
 fn start((workers, started): &'static (OnceLock<Workers>, std::sync::Once), threads: usize) -> &'static Workers {
     let w = workers.get_or_init(|| Workers {

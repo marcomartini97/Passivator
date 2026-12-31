@@ -122,56 +122,6 @@ impl blocks::Load<Offset<usize>> for Blocks {
         })
     }
 }
-/// Weight `j` of a block of another IQ type, or MXFP4. `src/quant/iq.rs` has the layouts.
-#[inline(always)]
-unsafe fn grid_weight(w: *const u8, block: usize, j: usize, kind: u32) -> f32 {
-    // Groups of 8 weights; `at` is the place in the group.
-    let (group, at) = (j / 8, j % 8);
-    let pick = |entry: u16| (entry >> (2 * at)) & 3;
-    // 8, 25 or 43.
-    let two = |entry: u16| match pick(entry) {
-        0 => 8.,
-        1 => 25.,
-        _ => 43.,
-    };
-    // Seven signs are stored. The eighth makes the number of negative weights even.
-    let seven = |s: u32| if at < 7 { (s >> at) & 1 } else { (s & 127).count_ones() & 1 };
-    let nibble = |p: *const u8, i: usize| ((*p.add(i / 2) >> (4 * (i % 2))) & 15) as f32;
-    let (value, negative) = match kind {
-        16 => {
-            let p = w.add(block * 66);
-            let quad = p.add(2 + j / 32 * 8);
-            let (q, bits) = (group % 4, *(quad.add(4) as *const [u16; 2]));
-            let bits = bits[0] as u32 | (bits[1] as u32) << 16;
-            let entry = grids::TWO_256[*quad.add(q) as usize];
-            (half(p) * 0.125 * (2 * (bits >> 28) + 1) as f32 * two(entry), seven(bits >> (7 * q)))
-        }
-        17 => {
-            let p = w.add(block * 74);
-            let v = *(p.add(2 + 2 * group) as *const u16);
-            let scale = 2. * nibble(p.add(66), j / 16) + 1.;
-            (half(p) * 0.125 * scale * two(grids::TWO_512[(v & 511) as usize]), seven((v >> 9) as u32))
-        }
-        18 => {
-            let p = w.add(block * 98);
-            let bits = *(p.add(66 + j / 32 * 4) as *const [u16; 2]);
-            let bits = bits[0] as u32 | (bits[1] as u32) << 16;
-            let code = (grids::THREE_256[*p.add(2 + j / 4) as usize] >> (3 * (j % 4))) & 7;
-            // 4 to 52 in steps of 8, then 62.
-            let v = if code == 7 { 62. } else { (4 + 8 * code) as f32 };
-            (half(p) * 0.25 * (2 * (bits >> 28) + 1) as f32 * v, seven(bits >> (7 * (group % 4))))
-        }
-        _ => {
-            let p = w.add(block * 136 + j / 32 * 17);
-            let code = (*p.add(1 + j % 16) >> (j % 32 / 16 * 4)) & 15;
-            // 0 to 3 in halves, then 2, 3, 4 and 6: a float of two bits of exponent and two of fraction.
-            let v = if code & 4 == 0 { (code & 3) as f32 * 0.5 } else { (2 + (code & 1)) as f32 * (1 + (code >> 1 & 1)) as f32 };
-            (f32::from_bits((*p as u32) << 23) * v, (code >> 3) as u32)
-        }
-    };
-    if negative == 0 { value } else { -value }
-}
-
 #[inline(always)]
 unsafe fn weight(w: *const u8, i: usize, kind: u32) -> f32 {
     if kind == 0 {
@@ -210,7 +160,26 @@ unsafe fn weight(w: *const u8, i: usize, kind: u32) -> f32 {
         let bytes = match kind { 21 => 110, 22 => 82, 23 => 136, _ => 56 };
         return blocks::grid_weight(kind, bytes, Offset(i), Blocks(w));
     }
-    grid_weight(w, i / 256, i % 256, kind)
+    if kind == 39 {
+        let block = i / 32 * 17;
+        let scale = f32::from_bits((*w.add(block) as u32) << 23) * 0.5;
+        return blocks::mxfp4(byte(Offset(block + 1 + i % 16)), Offset(i / 16 % 2 * 4), scale);
+    }
+    // Remaining supported formats are IQ2_XXS, IQ2_XS and IQ3_XXS.
+    let (code, d, signs) = device::iq_group(
+        kind, i / 256, i / 8 % 32, |at| *w.add(at), |at| *(w.add(at) as *const u16),
+    );
+    let size = if kind == 18 {
+        let entry = grids::THREE_256[(code >> (i / 4 % 2 * 8)) & 255];
+        let c = (entry >> (3 * (i % 4))) & 7;
+        if c == 7 { 62 } else { 4 + 8 * c }
+    } else {
+        let entry = if kind == 16 { grids::TWO_256[code] } else { grids::TWO_512[code] };
+        let c = (entry >> (2 * (i % 8))) & 3;
+        8 + 17 * c + (c >> 1)
+    };
+    let value = d * size as f32;
+    if signs >> (i % 8) & 1 == 0 { value } else { -value }
 }
 
 #[unsafe(no_mangle)]
@@ -243,46 +212,6 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_matvec(
     // input values and one output per workgroup. Only lane zero writes.
     let n = width as usize;
     portable::product(Warp, Offset(n), |Offset(i)| weight(w, row * n + i, kind), |Offset(i)| *x.add(i), |v| *y.add(row) = v);
-}
-
-
-/// A lane's share of the sum of `f` over `n` values. Eight loads are on their way at a time, since a warp that waits for
-/// each one spends nearly all its time on that.
-#[inline(always)]
-unsafe fn share(x: *const f32, n: usize, f: impl Fn(f32) -> f32) -> f32 {
-    let mut i = local_id() as usize;
-    let mut total = 0.;
-    while i + 224 < n {
-        let p = x.add(i);
-        let v = [*p, *p.add(32), *p.add(64), *p.add(96), *p.add(128), *p.add(160), *p.add(192), *p.add(224)];
-        total += f(v[0]) + f(v[1]) + f(v[2]) + f(v[3]) + f(v[4]) + f(v[5]) + f(v[6]) + f(v[7]);
-        i += 256;
-    }
-    while i < n {
-        total += f(*x.add(i));
-        i += 32;
-    }
-    total
-}
-/// A lane's share of `y[i] = f(x[i], a[i], b[i])`, four at a time.
-#[inline(always)]
-unsafe fn each_value(x: *const f32, a: *const f32, b: *const f32, y: *mut f32, n: usize, f: impl Fn(f32, f32, f32) -> f32) {
-    let mut i = local_id() as usize;
-    while i + 96 < n {
-        let at = [i, i + 32, i + 64, i + 96];
-        let v = [*x.add(at[0]), *x.add(at[1]), *x.add(at[2]), *x.add(at[3])];
-        let p = [*a.add(at[0]), *a.add(at[1]), *a.add(at[2]), *a.add(at[3])];
-        let q = [*b.add(at[0]), *b.add(at[1]), *b.add(at[2]), *b.add(at[3])];
-        *y.add(at[0]) = f(v[0], p[0], q[0]);
-        *y.add(at[1]) = f(v[1], p[1], q[1]);
-        *y.add(at[2]) = f(v[2], p[2], q[2]);
-        *y.add(at[3]) = f(v[3], p[3], q[3]);
-        i += 128;
-    }
-    while i < n {
-        *y.add(i) = f(*x.add(i), *a.add(i), *b.add(i));
-        i += 32;
-    }
 }
 
 // One warp per row for rotation, per 32 values for SwiGLU or addition. The parameter is epsilon or an angle multiplier.
@@ -446,15 +375,11 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_adjust(
     freq: f32,
     presence: f32,
 ) {
-    let i = group_id() * 32 + local_id();
-    if i < n {
-        let count = state.add((n + i) as usize);
-        if i == last {
-            *count += 1.;
-        }
-        *scores.add(i as usize) +=
-            *state.add(i as usize) - freq * *count - if *count > 0. { presence } else { 0. };
-    }
+    selection::adjust(
+        Warp, Offset(n as usize), Offset(last as usize), freq, presence,
+        |Offset(i)| *state.add(i), |Offset(i), v| *state.add(i) = v,
+        |Offset(i), v| *scores.add(i) += v,
+    );
 }
 
 #[inline(always)]
@@ -514,10 +439,6 @@ impl nucleus::Search for Warp {
     fn prefix(self, value: f32) -> (f32, f32) {
         let through = prefix(value, local_id());
         (through - value, subgroup::shuffle(through, 31))
-    }
-    #[inline(always)]
-    fn read_or_zero(self, i: Self::I, end: Self::I, read: impl FnOnce() -> f32) -> f32 {
-        if i.0 < end.0 { read() } else { 0. }
     }
 }
 
@@ -586,17 +507,12 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_gather(
         return;
     }
     let at = (row * width + i) as usize;
-    let mut total = *base.add(at);
-    let mut s = 0;
-    while s < used {
-        let p = pairs.add(2 * (row * used + s) as usize);
-        let src = *p;
-        if src != u32::MAX {
-            total += f32::from_bits(*p.add(1)) * *x.add(src as usize * width as usize + i as usize);
-        }
-        s += 1;
-    }
-    *out.add(at) = total;
+    *out.add(at) = selection::gather(
+        Warp, Offset(row as usize), Offset(used as usize), *base.add(at),
+        |Offset(slot)| Offset(*pairs.add(2 * slot) as usize),
+        |Offset(slot)| f32::from_bits(*pairs.add(2 * slot + 1)),
+        |_, Offset(src)| *x.add(src * width as usize + i as usize),
+    );
 }
 
 /// Layer normalization with gain and bias, over rows of `width`.
@@ -612,10 +528,10 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_layer_norm(
     let n = width as usize;
     let start = group_id() as usize * n;
     let (x, out) = (x.add(start), out.add(start));
-    let mean = sum(share(x, n, |v| v)) / width as f32;
-    let squares = sum(share(x, n, |v| (v - mean) * (v - mean)));
-    let scale = math::rms_scale(squares, width as f32, eps);
-    each_value(x, gain, bias, out, n, |v, gain, bias| math::layer_norm(v, mean, scale, gain, bias));
+    portable::norm::<_, 8>(
+        Warp, Offset(n), 32, eps, sum, |Offset(i)| *x.add(i), |Offset(i)| *gain.add(i),
+        true, |Offset(i)| *bias.add(i), |Offset(i), v| *out.add(i) = v,
+    );
 }
 
 static mut WARPS: SharedArray<f32, 8> = SharedArray::UNINIT;
@@ -627,37 +543,23 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_row_norm(
 ) {
     let (n, row, id) = (width as usize, group_id() as usize, local_id() as usize);
     let (x, sums) = (x.add(row * n), (*(&raw mut WARPS)).as_mut_ptr());
-    let mut total = 0.;
-    let mut i = id;
-    while i < n {
-        // Four loads on their way together: waiting for one after the other took most of the time.
-        let mut v = [0f32; 4];
-        unrolled!(j < 4, { if i + 256 * j < n { v[j] = *x.add(i + 256 * j); } });
-        unrolled!(j < 4, { total += v[j] * v[j]; });
-        i += 1024;
-    }
-    total = sum(total);
-    if id % 32 == 0 {
-        *sums.add(id / 32) = total;
-    }
-    barrier();
-    total = 0.;
-    unrolled!(w < 8, { total += *sums.add(w); });
-    let factor = math::rms_scale(total, width as f32, eps);
-    i = id;
-    while i < n {
-        let (mut v, mut g) = ([0f32; 4], [0f32; 4]);
-        unrolled!(j < 4, { if i + 256 * j < n { (v[j], g[j]) = (*x.add(i + 256 * j), *gain.add(i + 256 * j)); } });
-        unrolled!(j < 4, {
-            let at = i + 256 * j;
-            if at < n {
-                v[j] = math::normalize(v[j], factor, g[j]);
-                *out.add(row * n + at) = v[j];
-                round(v[j], row * n + at, rows as usize * n, rounded);
-            }
-        });
-        i += 1024;
-    }
+    let reduce = |v| {
+        let partial = sum(v);
+        if id % 32 == 0 {
+            *sums.add(id / 32) = partial;
+        }
+        barrier();
+        let mut total = 0.;
+        unrolled!(w < 8, { total += *sums.add(w); });
+        total
+    };
+    portable::norm::<_, 4>(
+        Warp, Offset(n), 256, eps, reduce, |Offset(i)| *x.add(i), |Offset(i)| *gain.add(i),
+        false, |_| 0., |Offset(i), v| {
+            *out.add(row * n + i) = v;
+            round(v, row * n + i, rows as usize * n, rounded);
+        },
+    );
 }
 
 /// Capped squared ReLU in place.
@@ -683,16 +585,12 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_streams_read(
     n: u32,
     streams: u32,
 ) {
-    let i = group_id() * 32 + local_id();
-    if i < n {
-        let mut total = 0.;
-        let mut s = 0;
-        while s < streams {
-            total += *weights.add(s as usize) * *x.add((s * n + i) as usize);
-            s += 1;
-        }
-        *out.add(i as usize) = total;
-    }
+    portable::pointwise(Warp, Offset(n as usize), |i| {
+        *out.add(i.0) = portable::read_streams(
+            Warp, Offset(streams as usize), Offset(n as usize), i,
+            |Offset(j)| *x.add(j), |Offset(s)| *weights.add(s),
+        );
+    });
 }
 
 /// x[s] = keep[s] * x[s] + gain[s] * update, with `weights` = [gain | keep].
@@ -704,16 +602,12 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_streams_write(
     n: u32,
     streams: u32,
 ) {
-    let i = group_id() * 32 + local_id();
-    if i < n {
-        let u = *update.add(i as usize);
-        let mut s = 0;
-        while s < streams {
-            let p = x.add((s * n + i) as usize);
-            *p = *weights.add((streams + s) as usize) * *p + *weights.add(s as usize) * u;
-            s += 1;
-        }
-    }
+    portable::pointwise(Warp, Offset(n as usize), |i| {
+        portable::write_streams(
+            Warp, Offset(streams as usize), Offset(n as usize), i, None, *update.add(i.0),
+            |Offset(j)| *x.add(j), |Offset(s)| *weights.add(s), |Offset(j), v| *x.add(j) = v,
+        );
+    });
 }
 
 // ---- Gated DeltaProduct -------------------------------------------------
@@ -749,13 +643,10 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_convolve(
     };
     let mut t = part * each;
     while t < rows.min((part + 1) * each) {
-        let mut y = 0.;
-        let mut j = 0;
-        while j < count {
-            y += *w.add(j as usize) * input(t + j * apart);
-            j += 1;
-        }
-        *out.add((t * width + c) as usize) = if silu != 0 { y / (1. + exp(-y)) } else { y };
+        *out.add((t * width + c) as usize) = portable::convolve(
+            Warp, Offset(count as usize), Offset(apart as usize), silu != 0,
+            |Offset(delta)| input(t + delta as u32), |Offset(j)| *w.add(j),
+        );
         t += 1;
     }
     if part > 0 {
@@ -842,19 +733,13 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_delta_product(
     while t < rows as usize {
         let gates = ab.add(t * nh * (1 + ns));
         let a = *gates.add(h) + *decay.add(nh + h);
-        // log(1 + e^a) without overflow.
-        let soft = if a > 20. {
-            a
-        } else {
-            lg2_approx_f32(1. + exp(a)) * core::f32::consts::LN_2
-        };
-        let mut keep = exp(-*decay.add(h) * soft);
+        let mut keep = math::decay(a, *decay.add(h));
         let mut j = 0;
         while j < ns {
             let key = k.add((t * nk * ns + g * ns + j) * dk);
             let value = v.add((t * nh * ns + h * ns + j) * dv);
             let unit = unit(key, dk, lane);
-            let beta = 1. / (1. + exp(-*gates.add(nh + h * ns + j)));
+            let beta = sigmoid(*gates.add(nh + h * ns + j));
             let mut c = lane;
             while c < dv {
                 let mut dot = 0.;
@@ -908,14 +793,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_delta_product(
 /// One over the length of a vector.
 #[inline(always)]
 unsafe fn unit(x: *const f32, n: usize, lane: usize) -> f32 {
-    let mut s = 0.;
-    let mut i = lane;
-    while i < n {
-        let v = *x.add(i);
-        s += v * v;
-        i += 32;
-    }
-    rsqrt_approx_f32(sum(s) + 1e-24)
+    portable::inverse_length(Warp, Offset(lane), Offset(n), |Offset(i)| *x.add(i))
 }
 
 // ---- Sparse attention ---------------------------------------------------
@@ -939,28 +817,18 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_index_scores(
     let block = group_id();
     let (row, key) = (block / count, block % count);
     let lane = local_id();
-    let mut score = 0.;
-    if (key + 1) * ratio > start + row + 1 {
-        score = f32::NEG_INFINITY;
+    let score = if (key + 1) * ratio > start + row + 1 {
+        f32::NEG_INFINITY
     } else {
+        let q = q.add((row * heads * width) as usize);
         let k = keys.add((key * width) as usize);
-        let mut h = 0;
-        while h < heads {
-            let q = q.add(((row * heads + h) * width) as usize);
-            let mut dot = 0.;
-            let mut i = lane;
-            while i < width {
-                dot += *q.add(i as usize) * *k.add(i as usize);
-                i += 32;
-            }
-            let dot = sum(dot);
-            if dot > 0. {
-                score += dot * if stride == 0 { 1. } else { *weights.add((row * stride + h) as usize) };
-            }
-            h += 1;
-        }
-        score *= rsqrt_approx_f32((heads * width) as f32);
-    }
+        let score = portable::rank(
+            Warp, Offset(heads as usize), Offset(width as usize), true,
+            |Offset(i)| *q.add(i), |Offset(i)| *k.add(i),
+            |Offset(h)| if stride == 0 { 1. } else { *weights.add((row * stride) as usize + h) },
+        );
+        score * rsqrt_approx_f32((heads * width) as f32)
+    };
     if lane == 0 {
         *out.add(block as usize) = score;
     }
@@ -1385,17 +1253,6 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_index_filter(
 // Keys and values are stored as `cpu::kv` describes. A format is its kind (0 F32, 1 F16, 2 uniform, 3 turbo) and eight
 // times higher its bits. All widths are multiples of 32, so that a lane finds its value of each group on its own.
 
-/// A code of `bits` bits, of 32 that fill `bits` words.
-#[inline(always)]
-unsafe fn code(p: *const u32, lane: u32, bits: u32) -> u32 {
-    let at = lane * bits;
-    let (word, shift) = ((at / 32) as usize, at % 32);
-    let mut v = *p.add(word) >> shift;
-    if shift + bits > 32 {
-        v |= *p.add(word + 1) << (32 - shift);
-    }
-    v & ((1 << bits) - 1)
-}
 #[inline(always)]
 unsafe fn put_codes(p: *mut u32, own: u32, lane: u32, bits: u32) {
     if bits == 8 {
@@ -1450,14 +1307,16 @@ unsafe fn stored(row: *const u8, i: usize, format: u32, levels: *const f32) -> f
     if kind == 1 {
         return half(row.add(2 * i));
     }
-    let lane = (i % 32) as u32;
+    let lane = i % 32;
     if kind == 2 {
         let p = row.add(i / 32 * (4 + 4 * bits as usize)) as *const f32;
         let top = (1i32 << (bits - 1)) - 1;
-        return *p * (code(p.add(1) as *const u32, lane, bits) as i32 - top) as f32;
+        let words = p.add(1) as *const u32;
+        let code = device::kv_code(lane, bits, |j| *words.add(j));
+        return *p * (code as i32 - top) as f32;
     }
     let p = (row as *const u32).add(1 + i / 32 * bits as usize);
-    *(row as *const f32) * *levels.add(code(p, lane, bits) as usize)
+    *(row as *const f32) * *levels.add(device::kv_code(lane, bits, |j| *p.add(j)) as usize)
 }
 const TURBO4: u32 = 3 | (4 << 8);
 const Q8: u32 = 2 | (8 << 8);
@@ -1476,15 +1335,11 @@ fn columns<const M: usize>(lane: usize, format: u32, word: impl Fn(usize) -> u32
         });
     } else {
         let bits = (format >> 8) as usize;
-        let (at, shift) = (lane * bits / 32, lane * bits % 32);
         let uniform = format & 255 == 2;
         let stride = bits + uniform as usize;
         let scale = f32::from_bits(word(0));
         unrolled!(i < M, {
-            let offset = 1 + i * stride + at;
-            let mut code = word(offset) >> shift;
-            if shift + bits > 32 { code |= word(offset + 1) << (32 - shift); }
-            code &= (1 << bits) - 1;
+            let code = device::kv_code(lane, bits as u32, |j| word(1 + i * stride + j));
             values[i] = if uniform {
                 let top = (1 << (bits - 1)) - 1;
                 f32::from_bits(word(i * stride)) * (code as i32 - top) as f32
@@ -1510,14 +1365,8 @@ fn turbo4(word: u32, scale: f32, level: f32, lane: u32) -> [f32; 8] {
 }
 #[inline(always)]
 fn sign(i: u32) -> f32 {
-    let x = (i + 1).wrapping_mul(0x9E3779B9);
-    let mut x = x ^ (x >> 15);
-    x ^= x >> 16;
-    x ^= x >> 8;
-    x ^= x >> 4;
-    x ^= x >> 2;
-    x ^= x >> 1;
-    if x & 1 == 0 { 1. } else { -1. }
+    let bits = blocks::sign_bits(Offset(i as usize));
+    if bits.0.count_ones() & 1 == 0 { 1. } else { -1. }
 }
 /// The normalized Hadamard transform of `n` groups of 32 values.
 #[inline(always)]
@@ -1680,15 +1529,9 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_index_pool(
 ) {
     let (key, lane, n) = (group_id() as usize, local_id() as usize, width as usize);
     let x = x.add(key * ratio as usize * n);
-    let mean = |i: usize| {
-        let mut m = 0.;
-        let mut r = 0;
-        while r < ratio as usize {
-            m += *x.add(r * n + i);
-            r += 1;
-        }
-        m / ratio as f32
-    };
+    let mean = |i: usize| portable::pool(
+        Warp, Offset(ratio as usize), false, |Offset(r)| *x.add(r * n + i), |_| 0.,
+    );
     let mut squares = 0.;
     let mut i = lane;
     while i < n {
@@ -1726,14 +1569,10 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_rotate(
     each: u32,
     dims: u32,
 ) {
-    let (block, n) = (group_id(), width as usize);
-    let angles = angles.add((block / each * dims) as usize);
-    let x = x.add(block as usize * n);
-    let mut i = local_id() as usize;
-    while i < n {
-        *out.add(block as usize * n + i) = turned(|i| *x.add(i), i, dims as usize, angles);
-        i += 32;
-    }
+    portable::turn(
+        Warp, Offset(width as usize), Offset(each as usize), Offset(0), Offset(dims as usize), true,
+        |Offset(i)| *x.add(i), |Offset(i)| *angles.add(i), |Offset(i), v| *out.add(i) = v,
+    );
 }
 
 /// Causal attention of several rows, many query heads over fewer key and value heads. With `sparse`, a row reads the
@@ -2531,9 +2370,12 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_streams_rows(
     if i >= width {
         return;
     }
-    let (row, s) = (block / bands / streams, block / bands % streams);
-    let x = x.add((s * rows + row) as usize * width as usize + i as usize);
-    let y = y.add((row * streams + s) as usize * width as usize + i as usize);
+    let vector = (block / bands) as usize;
+    let at = portable::swapped(
+        Warp, Offset(vector), Offset(i as usize), Offset(streams as usize), Offset(rows as usize), Offset(width as usize),
+    );
+    let x = x.add(at.0);
+    let y = y.add(vector * width as usize + i as usize);
     if mode == 0 {
         *y = *x;
     } else if mode == 1 {
@@ -2560,21 +2402,10 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_gated_mean(
         return;
     }
     let row = (block / bands) as usize;
-    let mut total = 0.;
-    let mut s = 0;
-    let at = |s: usize| (row * streams as usize + s) * width as usize + i as usize;
-    // Loads that are on their way together.
-    while s + 4 <= streams as usize {
-        let (mut v, mut g) = ([0.; 4], [0.; 4]);
-        each!(J < 4, { v[J] = *x.add(at(s + J)); g[J] = *gates.add(at(s + J)); });
-        each!(J < 4, { total += sigmoid(g[J]) * v[J]; });
-        s += 4;
-    }
-    while s < streams as usize {
-        total += sigmoid(*gates.add(at(s))) * *x.add(at(s));
-        s += 1;
-    }
-    let (y, at) = (total / streams as f32, row * width as usize + i as usize);
+    let start = row * streams as usize * width as usize + i as usize;
+    let y = portable::gated_mean(Warp, Offset(streams as usize), Offset(width as usize), Offset(start),
+        |Offset(j)| (*x.add(j), *gates.add(j)));
+    let at = row * width as usize + i as usize;
     *out.add(at) = y;
     round(y, at, n as usize, rounded);
 }
@@ -2595,12 +2426,12 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_write_each(
         return;
     }
     let row = block / bands;
-    let u = *update.add(row as usize * width as usize + i as usize);
-    let mut s = 0;
-    while s < streams {
-        *x.add((s * rows + row) as usize * width as usize + i as usize) += *strengths.add((row * streams + s) as usize) * u;
-        s += 1;
-    }
+    let at = row as usize * width as usize + i as usize;
+    portable::write_streams(
+        Warp, Offset(streams as usize), Offset(rows as usize * width as usize), Offset(at),
+        Some(Offset(row as usize)), *update.add(at),
+        |Offset(j)| *x.add(j), |Offset(s)| *strengths.add(s), |Offset(j), v| *x.add(j) = v,
+    );
 }
 /// `value[row] * sigmoid(root(q . k / root(width)))` for each stream, where the root keeps the sign.
 #[unsafe(no_mangle)]
@@ -2612,25 +2443,11 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_matched(
     width: u32,
     streams: u32,
 ) {
-    let (block, n) = (group_id(), width as usize);
-    let at = block as usize * n;
-    let lane = local_id() as usize;
-    let mut dot = 0.;
-    let mut i = lane;
-    while i < n {
-        dot += *q.add(at + i) * *k.add(at + i);
-        i += 32;
-    }
-    let d = sum(dot) * rsqrt_approx_f32(width as f32);
-    let size = if d < 0. { -d } else { d };
-    let root = 1. / rsqrt_approx_f32(if size > 1e-6 { size } else { 1e-6 });
-    let g = sigmoid(if d < 0. { -root } else { root });
-    let value = value.add((block / streams) as usize * n);
-    i = lane;
-    while i < n {
-        *out.add(at + i) = g * *value.add(i);
-        i += 32;
-    }
+    portable::matched(
+        Warp, Offset(width as usize), Offset(streams as usize),
+        |Offset(i)| *q.add(i), |Offset(i)| *k.add(i), |Offset(i)| *value.add(i),
+        |Offset(i), v| *out.add(i) = v, |v| 1. / rsqrt_approx_f32(v),
+    );
 }
 /// 0: `scale * silu(share * a)`. 1: `scale * sigmoid(share * a)`. 2: `a * sigmoid(b)`, a value of `b` for `each` of `a`.
 /// 3: `a * b`.

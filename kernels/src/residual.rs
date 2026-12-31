@@ -13,8 +13,7 @@ mod packed;
 /// `scale * f(share * x)`, with SiLU or the sigmoid.
 #[inline(always)]
 fn activation(x: f32, only_sigmoid: u32, share: f32, scale: f32) -> f32 {
-    let v = share * x;
-    scale * sigmoid(v) * if only_sigmoid == 0 { v } else { 1. }
+    math::activate(x, only_sigmoid != 0, share, scale)
 }
 
 static mut SUMS: SharedArray<f32, 8> = SharedArray::UNINIT;

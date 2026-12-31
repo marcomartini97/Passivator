@@ -89,8 +89,14 @@ target/release/passivator run model.gguf "The capital of Italy is" --gpus 0:cuda
 
 `passivator devices` lists the numbers. The first GPU leads: it runs all that is not shared. The others share the large matrices and the experts, as `--split` says:
 
-- `all`, the default, shares both. It makes room for models that are too large for one card, but writing can be several times slower, as every shared product is waited for. `all:3,1` gives the first GPU three times as much of the matrices.
-- `experts` gives each GPU the experts of some layers. It writes faster, but the first GPU needs room for all the matrices.
+- `all` shares both. It makes room for models that are too large for one card, but reading and writing can be several times slower, as every shared product is waited for. `all:3,1` gives the first GPU three times as much of the matrices.
+- `experts` gives each GPU the experts of some layers. It is faster, but the first GPU needs room for all the matrices.
+
+Without `--split`, multiple GPUs use `all`. Use `--split experts` to keep the dense matrices on the first GPU.
+
+For a GGUF mixture of experts on different backends, `all` measures matrix throughput and transfer latency at startup when the dense weights fit in two thirds of the first GPU's free memory and there is no separate draft model. It divides large matrices in proportion to measured speed and keeps smaller products local when the round trip would take longer. Explicit ratios such as `--split all:1,1` skip this calibration and use the standard 4 MiB threshold.
+
+When experts exceed the combined VRAM budget, startup times a resident expert layer on each GPU for one token and 512 prompt rows. Slower GPUs get fewer layers. With different backends, both GPUs can work on different rows of a long prompt within a shared layer. When the expert weights also fit in RAM, the warm-up checks whether short passes would finish faster using the first GPU and CPU. The startup log reports timings and layer counts. If the GPUs cannot run the same formats or hold a complete trial layer, placement uses memory capacity.
 
 Rows pass between the backends through host memory, once there and once back for each shared matrix or layer of experts. Experts that fit in no VRAM run in RAM or are copied to the GPU of their layer, as on a single card.
 
@@ -203,7 +209,7 @@ Any OpenAI-compatible client works with `http://127.0.0.1:8080/v1` as its addres
 |---|---|
 | `--gpus <0:cuda or 0:vulkan>` | which GPU, as `passivator devices` lists them. `0` alone, the default, means CUDA if there is such a card, otherwise Vulkan. Several, such as `0:cuda,1:vulkan`, share the model, also [across backends](#cuda-and-vulkan-together). `0:cuda=6000` uses at most 6000 MiB of its VRAM |
 | `--cpu` | runs all on the CPU, whatever `--gpus` says. The default if there is no card. It is slower, and `--profile` does not work there |
-| `--split <all, matrices or experts>` | what several GPUs share: rows of large matrices, layers of experts or both (default). `all:3,1` gives the first three times as much of the matrices |
+| `--split <all, matrices or experts>` | what several GPUs share: rows of large matrices, layers of experts or both. The default is `all`. `all:3,1` gives the first three times as much of the matrices |
 | `--ctx <tokens>` | longest text (default 4096) |
 | `--kv <format>` | format of keys and values, such as `f16` (default), `q8` or `q4` |
 | `--parallel <n>` | replies written at the same time (default 4) |

@@ -381,9 +381,9 @@ const TOGETHER: usize = 8;
 /// How many inputs a product has, and the rows and columns of its matrix.
 pub(crate) type Size = (usize, usize, usize);
 
-/// Up to so many weights take the `FEW` threads. Windows takes long to wake more: an expert of a million weights took half as
-/// long again on 32 threads.
-const SMALL: usize = if cfg!(windows) { 1 << 23 } else { 0 };
+/// Small products spend less time waking and coordinating workers in the smaller pool.
+/// Count all inputs so larger batches can still use every thread.
+const SMALL: usize = 1 << 23;
 
 /// Outputs of these sizes, the inputs of each one after the other. `f(i, rows, outs)` fills rows of output `i` for all its inputs.
 /// The threads share the ranges of all of them.

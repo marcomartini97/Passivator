@@ -682,6 +682,9 @@ impl<'a> super::portable::Device for &'a Module {
     fn when_less(self, i: Self::I, n: Self::I, f: impl FnOnce()) {
         Module::when_less(self, i, n, f);
     }
+    fn read_or_zero(self, i: Self::I, end: Self::I, read: impl FnOnce() -> Self::F) -> Self::F {
+        self.guarded(i, end, read)
+    }
     fn fold_by<const N: usize>(
         self, first: Self::I, end: Self::I, step: Self::I, init: [Self::F; N],
         f: impl FnMut(Self::I, [Self::F; N]) -> [Self::F; N],
@@ -739,7 +742,4 @@ impl<'a> super::nucleus::Search for &'a Module {
         self.reduce([value], |[a], [b]| [b.greater(a, b, a)])[0]
     }
     fn prefix(self, value: Self::F) -> (Self::F, Self::F) { Module::prefix(self, value) }
-    fn read_or_zero(self, i: Self::I, end: Self::I, read: impl FnOnce() -> Self::F) -> Self::F {
-        self.guarded(i, end, read)
-    }
 }

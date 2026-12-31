@@ -8,7 +8,7 @@
 #![feature(f16)]
 #![allow(unsafe_op_in_unsafe_fn, clippy::too_many_arguments)]
 use common::*;
-use crate::common::device::{float::*, shared::SharedArray, local_id, group_id, barrier, subgroup, wmma::mma_m16n8k8_f32_f16};
+use crate::common::device::{float::*, shared::SharedArray, local_id, group_id, barrier, subgroup, mma_f16};
 use packed::*;
 use tile::*;
 mod common;
@@ -358,7 +358,7 @@ unsafe fn lists<const C: usize>(x: Lists) {
         let (a, b) = (of(2 * t), of(2 * t + 1));
         unrolled!(c < C / 2, {
             let (a, b) = (eight(a, 8 * c + g, x.formats[1], v_level), eight(b, 8 * c + g, x.formats[1], v_level));
-            unrolled!(p < 8, { acc[c][p] = mma_m16n8k8_f32_f16(acc[c][p], weights, two(a[p], b[p])); });
+            unrolled!(p < 8, { acc[c][p] = mma_f16(acc[c][p], weights, two(a[p], b[p])); });
         });
         at += 8;
     }
@@ -501,7 +501,7 @@ unsafe fn latents<const FORMAT: u32>(
             unrolled!(c < VALUES / 64, {
                 let c0 = warp * (VALUES / 64) + c;
                 let (x, y) = (eight(place(x, c0), g, format, 0.), eight(place(y, c0), g, format, 0.));
-                unrolled!(p < 8, { acc[c][p] = mma_m16n8k8_f32_f16(acc[c][p], weights, two(x[p], y[p])); });
+                unrolled!(p < 8, { acc[c][p] = mma_f16(acc[c][p], weights, two(x[p], y[p])); });
             });
         });
         barrier();

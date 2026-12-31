@@ -777,7 +777,9 @@ impl<C: Compute, M: Decoder<C>> Text<C, M> {
     /// always one whole context.
     pub fn group(model: Rc<M>, options: Options, n: usize, limit: usize) -> Result<Vec<Self>> {
         let o = model.compute();
-        // The parts of the state that do not grow, measured.
+        // The parts of the state that do not grow, measured. Experts have filled the memory by now, and what other programs and the
+        // driver take since then comes out of the reserve, so they give way to this one too.
+        model.room(model.sequence_bytes(FIRST.min(options.context)))?;
         let before = o.taken();
         let seq = model.sequence(FIRST.min(options.context))?;
         let fixed = (o.taken() - before).saturating_sub(model.sequence_bytes(seq.held()));

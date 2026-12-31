@@ -447,6 +447,44 @@ mod tests {
     use super::*;
     use crate::quant::blocks::{floats, layout};
 
+    #[test]
+    #[ignore = "release benchmark of decode misses"]
+    fn benchmark_decode_misses() {
+        let (a, b, n, kind) = (1024, 1024, 8, 18);
+        let (weights, bytes) = layout(kind).unwrap();
+        let len = a * b / weights * bytes;
+        let mut random = crate::engine::testing::Random(17);
+        let data: Vec<_> = (0..2 * n * len).map(|_| (random.bits() >> 8) as u8 % 60).collect();
+        let path = std::env::temp_dir().join(format!("passivator-decode-{}", std::process::id()));
+        std::fs::write(&path, data).unwrap();
+        let places = (0..n).map(|e| Place {
+            form: Form::Plain { up: kind, down: kind },
+            runs: (2 * e..2 * e + 2).map(|i| Matrix { file: 0, offset: (i * len) as u64, len }).collect(),
+        }).collect();
+        let r = Routing { per_layer: n, used: n, latent: a, width: b, scale: 1., softmax: false, cap: 8. };
+        let all = Experts::open("decode", &[path.as_path()], places, r, 1 << 26).unwrap();
+        let _ = std::fs::remove_file(path);
+        let latent: Vec<_> = (0..a).map(|_| random.unit()).collect();
+        for count in [1, 4, 8] {
+            let jobs: Vec<Job> = (0..count).map(|e| (e, &[(0, 0.125)][..])).collect();
+            let run = || all.run(0, &jobs, &latent).unwrap().0;
+            let expected = run();
+            let traffic = all.traffic();
+            let mut times = Vec::new();
+            for _ in 0..11 {
+                let start = std::time::Instant::now();
+                for _ in 0..100 {
+                    assert_eq!(run(), expected);
+                }
+                times.push(start.elapsed() / 100);
+            }
+            assert_eq!(traffic.0, all.traffic().0);
+            times.sort();
+            eprintln!("{count} misses per layer, median {:?}", times[5]);
+        }
+    }
+
+
     /// Experts that come from RAM, alone or many at once, for one row or for many, against the equations.
     /// Types whose products round their inputs to 8 bits have wider limits.
     #[test]

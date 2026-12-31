@@ -205,3 +205,72 @@ pub(crate) fn grid_weight<I: Bits>(kind: u32, bytes: usize, i: I, load: impl Loa
     let code = (word.right(j % c(4) * c(8)) & c(255)).signed_byte();
     scale * match shift { Some(s) => code + s, None => code }
 }
+
+/// Block sizes of IQ2_XXS, IQ2_XS and IQ3_XXS.
+pub(crate) const fn iq_bytes(kind: u32) -> usize {
+    match kind { 16 => 66, 17 => 74, _ => 98 }
+}
+
+/// Eight weights share a scale and seven explicit signs. The eighth sign
+/// gives even parity. IQ3 stores two four-value grid indices in one short.
+#[inline(always)]
+pub(crate) fn iq_group<I: Bits>(
+    kind: u32, block: I, group: I, byte: impl Fn(I) -> I, short: impl Fn(I) -> I,
+    half: impl Fn(I) -> I::F, parity: impl Fn(I) -> I,
+) -> (I, I::F, I) {
+    let c = |n| block.constant(n);
+    let stripe = group / c(4);
+    let data = block + c(2);
+    let (codes, seven, scale) = if kind == 17 {
+        let both = short(data + group * c(2));
+        let shift = group / c(2) % c(2) * c(4);
+        (both & c(511), both.right(c(9)), byte(block + c(66) + stripe).right(shift) & c(15))
+    } else {
+        let (codes, at) = if kind == 16 {
+            let at = data + stripe * c(8);
+            (byte(at + group % c(4)), at + c(4))
+        } else {
+            (short(data + group * c(2)), block + c(66) + stripe * c(4))
+        };
+        let bits = short(at) | short(at + c(2)).left(c(16));
+        (codes, bits.right(group % c(4) * c(7)) & c(127), bits.right(c(28)))
+    };
+    let signs = seven | parity(seven).left(c(7));
+    let d = half(block);
+    let d = d * d.number(if kind == 18 { 0.25 } else { 0.125 });
+    (codes, d * (scale * c(2) + c(1)).unsigned(), signs)
+}
+
+/// MXFP4 E2M1 nibbles, with magnitudes in half units.
+#[inline(always)]
+pub(crate) fn mxfp4<I: Bits>(packed: I, shift: I, scale: I::F) -> I::F {
+    let c = |n| packed.constant(n);
+    let code = packed.right(shift) & c(15);
+    let size = c(0xc8643210).right((code & c(7)) * c(4)) & c(15);
+    let value = scale * size.unsigned();
+    (code & c(8)).unsigned().greater(value.number(0.), -value, value)
+}
+
+/// KV codes are contiguous, low bits first. Read the word containing the
+/// last bit, which can be the first word again, never beyond the row.
+/// Splitting the left shift in two avoids a shift by 32 on aligned codes.
+#[inline(always)]
+pub(crate) fn kv_code<I: Bits>(index: I, bits: u32, word: impl Fn(I) -> I) -> I {
+    let c = |n| index.constant(n);
+    let at = index * c(bits as usize);
+    let shift = at & c(31);
+    let low = word(at / c(32)).right(shift);
+    let mask = c((1 << bits) - 1);
+    if bits.is_power_of_two() {
+        return low & mask;
+    }
+    let high = word((at + c(bits as usize - 1)) / c(32));
+    (low | high.left(shift ^ c(31)).left(c(1))) & mask
+}
+
+/// The 32-bit pattern whose parity determines the TurboQuant basis sign.
+#[inline(always)]
+pub(crate) fn sign_bits<I: Bits>(i: I) -> I {
+    let x = ((i + i.constant(1)) * i.constant(0x9E37_79B9)) & i.constant(0xffff_ffff);
+    x ^ x.right(i.constant(15))
+}
