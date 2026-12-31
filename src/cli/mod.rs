@@ -173,11 +173,13 @@ fn aids<C: Gpu>(f: &Flags, team: &C::Team, tokenizer: &dyn Fn() -> Result<Tokeni
     if !(1..=32).contains(&most) {
         return Err(bad("with a --draft-model, --drafts takes 1 to 32"));
     }
-    // Every number has to mean the same token to both.
-    let (small, large) = (Tokenizer::open(path)?, tokenizer()?);
-    let same = (0..small.len().min(large.len()) as u32).all(|id| small.piece(id).ok() == large.piece(id).ok());
-    if !same || small.len().abs_diff(large.len()) > 1024 {
-        return Err(bad(format!("{path} has another vocabulary, so it cannot make drafts for this model")));
+    // Every number has to mean the same token to both, when the draft model carries a vocabulary of its own.
+    if !Path::new(path).is_dir() || Path::new(path).join("tokenizer.json").exists() {
+        let (small, large) = (Tokenizer::open(path)?, tokenizer()?);
+        let same = (0..small.len().min(large.len()) as u32).all(|id| small.piece(id).ok() == large.piece(id).ok());
+        if !same || small.len().abs_diff(large.len()) > 1024 {
+            return Err(bad(format!("{path} has another vocabulary, so it cannot make drafts for this model")));
+        }
     }
     let mut own = Flags(f.0.iter().filter(|(k, _)| ["kv", "ctx", "chunk"].contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect());
     // If it has experts, most of the memory for them still goes to the larger model.
@@ -245,6 +247,7 @@ fn open<C: Gpu>(path: &str, team: C::Team, f: &Flags) -> Result<Loaded<Qwen4<C>>
         ram: ram::<C>(f)?,
         formats: formats(f)?,
         smaller: true,
+        drafts: f.get("drafts", 0usize)? > 0,
         head: f.0.get("draft-head").map(Into::into),
     };
     let compute = C::on(team, f.mib("experts-mib", u64::MAX)?);
@@ -446,7 +449,9 @@ fn with<C: Gpu, M: Decoder<C>>(command: &str, path: &str, rest: &[&str], m: &Loa
     let limit = f.get("tokens", 128usize)?;
     let (mut f, quotes) = (Flags(f.0.clone()), f.0.contains_key("draft-text"));
     // A bench repeats its prompt, which would make copies look too good.
-    f.0.entry("copy".into()).or_insert_with(|| if command == "bench" && !quotes { "0" } else { "8" }.into());
+    // Explicitly passing `--drafts 0` without `--draft-model` or `--draft-text` disables copy drafts too.
+    let no_drafts = m.aids.helper.is_none() && f.0.get("drafts").is_some_and(|v| v == "0");
+    f.0.entry("copy".into()).or_insert_with(|| if (command == "bench" || no_drafts) && !quotes { "0" } else { "8" }.into());
     let f = &f;
     let drafting = match command {
         "run" | "serve" | "generate" => true,

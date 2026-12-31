@@ -40,7 +40,7 @@ fn bad(why: &str) -> io::Error {
 /// keep some of them out while replies are written.
 const RESERVE: usize = 192 << 20;
 /// The first guess of what a pass needs for each row of a prompt.
-const ROW: usize = 384 << 10;
+const ROW: usize = 256 << 10;
 /// From this many values on, only the rows that the CPU works on travel to it and back. They are known late, when the GPU is
 /// at other work already, while all rows can go before that.
 const SOME: usize = 4 << 20;
@@ -528,7 +528,7 @@ impl Cuda {
     /// GPU lookup for a few rows. A layer with recent misses can return a staging
     /// plan while resident kernels and independent work are already queued.
     fn relayed(&self, seat: &Seat, all: &Experts, layer: usize, bias: &[f32], scores: &Vector, latent: &Vector, during: &mut dyn FnMut() -> Result<()>) -> Result<Option<Vector>> {
-        if seat.e.0.pre_turing() || self.homes.borrow().get(layer).copied().unwrap_or(0) != seat.card {
+        if self.homes.borrow().get(layer).copied().unwrap_or(0) != seat.card {
             return Ok(None);
         }
         let (r, rows) = (&all.routing, latent.elements() / all.routing.latent);
@@ -1021,7 +1021,7 @@ impl Compute for Cuda {
         let seat = &self.seats[home];
         if let Some(n) = self.beside.peer_prefix(home, rows) {
             return self.e.visit_split(
-                home, all, scores, latent, n,
+                home, &self.beside, all, scores, latent, n,
                 |all, s, x| self.experts_on(seat, all, layer, bias, &s, &x, &mut || Ok(())),
                 |all, s, x| self.experts_on(&self.seats[0], all, layer, bias, &s, &x, during),
             );
@@ -1052,6 +1052,77 @@ impl Compute for Cuda {
 impl ExpertStore for Cuda {
     fn trial(&self, card: usize, limit: usize) -> Box<dyn ExpertStore> {
         Box::new(Self::new(self.e.engine(card), limit))
+    }
+    fn time_layer(&self, card: usize, all: &mut Experts, layer: usize, limit: usize) -> Result<Option<[f64; 2]>> {
+        const PROMPT: usize = 512;
+        let r = all.routing;
+        let trial = Self::new(self.e.engine(card), limit);
+        let mut at = vec![AWAY; all.layers()];
+        at[layer] = 0;
+        trial.open(all, limit, at)?;
+        trial.fill(all)?;
+        if !(0..r.per_layer).all(|e| trial.has((layer, e))) {
+            return Ok(None);
+        }
+        let mut times = [0.; 2];
+        // Run the prompt batch first so GPUs boost out of idle clocks before timing one token.
+        for (slot, rows) in [(1, PROMPT), (0, 1)] {
+            let input = vec![0.5f32; rows * r.latent];
+            let scores: Vec<_> = (0..rows * r.per_layer).map(|i| {
+                let rank = (i % r.per_layer + (i / r.per_layer) * r.used) % r.per_layer;
+                rank as f32 / r.per_layer as f32
+            }).collect();
+            let (q0, x0) = (self.e.upload(&scores)?, self.e.upload(&input)?);
+            let mut samples = [0.; 3];
+            for i in 0..=samples.len() {
+                let start = Instant::now();
+                if card == 0 {
+                    let _y = trial.experts_on(&trial.seats[0], all, layer, &[], &q0, &x0, &mut || Ok(()))?;
+                    self.e.synchronize()?;
+                } else {
+                    let _y = self.e.visit(card, [&q0, &x0], x0.elements(), |[qp, xp]| {
+                        trial.experts_on(&trial.seats[0], all, layer, &[], &qp, &xp, &mut || Ok(()))
+                    })?;
+                    self.e.synchronize()?;
+                }
+                let seconds = start.elapsed().as_secs_f64();
+                trial.observe(all, rows)?;
+                if i > 0 { samples[i - 1] = seconds; }
+            }
+            samples.sort_by(f64::total_cmp);
+            times[slot] = samples[1];
+        }
+        Ok(Some(times))
+    }
+    fn time_miss(&self, all: &mut Experts, layer: usize) -> Result<Option<f64>> {
+        const PROMPT: usize = 512;
+        let r = all.routing;
+        let largest = all.ids().map(|(_, p)| p.layout().1).max().unwrap_or(0);
+        if largest == 0 {
+            return Ok(None);
+        }
+        let trial = Self::new(self.e.engine(0), 0);
+        trial.seats[0].pace.set(self.seats[0].pace.get());
+        *trial.seats[0].staging.borrow_mut() = Some(Staging::new(&trial.seats[0].e, largest * FEW)?);
+        trial.seats[0].staged.set(FEW);
+        trial.open(all, 0, vec![0; all.layers()])?;
+        let input = vec![0.5f32; PROMPT * r.latent];
+        let scores: Vec<_> = (0..PROMPT * r.per_layer).map(|i| {
+            let rank = (i % r.per_layer + (i / r.per_layer) * r.used) % r.per_layer;
+            rank as f32 / r.per_layer as f32
+        }).collect();
+        let (q0, x0) = (self.e.upload(&scores)?, self.e.upload(&input)?);
+        let mut best = f64::INFINITY;
+        for iter in 0..2 {
+            let start = Instant::now();
+            let _y = trial.experts_on(&trial.seats[0], all, layer, &[], &q0, &x0, &mut || Ok(()))?;
+            self.e.synchronize()?;
+            let secs = start.elapsed().as_secs_f64();
+            if iter > 0 {
+                best = best.min(secs);
+            }
+        }
+        Ok(best.is_finite().then_some(best))
     }
     fn measure(&self, all: &mut Experts, limit: usize, streamed: bool) -> Result<Vec<usize>> {
         let largest = all.ids().map(|(_, p)| p.layout().1).max().unwrap_or(0);
@@ -1119,7 +1190,10 @@ impl ExpertStore for Cuda {
                 let mut card = Card { late: None, room, e: &self.e, homes: &self.homes.borrow(), blocks: &mut self.blocks.borrow_mut(), all, ahead: &self.ahead };
                 v.make_room(&mut card, &all.usage, i, n)?;
                 if n >= 32 {
-                    v.shrink(&mut card, &all.usage, i, seat.need(n))?;
+                    // Only the lead GPU holds full-model activations and KV scratch; peer GPUs only run
+                    // one expert layer at a time, so don't evict their resident experts for long chunks.
+                    let need = if i == 0 { seat.need(n) } else { RESERVE };
+                    v.shrink(&mut card, &all.usage, i, need)?;
                 }
             }
             if n >= 32 && self.vram.borrow().as_ref().is_none_or(|v| v.bytes_on(i) < RESERVE) {
@@ -1170,22 +1244,20 @@ impl ExpertStore for Cuda {
     }
     fn most(&self) -> usize {
         let vram = self.vram.borrow();
-        let rows = |(i, seat): (usize, &Seat)| {
-            let live = seat.e.stats().live_bytes;
-            // Experts give way to a chunk in `make_room`. Dense weights and caches do not.
-            let experts = vram.as_ref().map_or(0, |v| v.bytes_on(i));
-            if experts > 0 && seat.whole.get() > 0 {
-                let shared = seat.whole.get().saturating_sub(live.saturating_sub(experts));
-                if experts >= RESERVE || shared >= 4 * RESERVE {
-                    return chunk_beside_experts(shared, seat.scratch.get().1);
-                }
+        let Some(seat) = self.seats.first() else { return usize::MAX };
+        let live = seat.e.stats().live_bytes;
+        // Experts on the lead GPU give way to a chunk in `make_room`. Dense weights and caches do not.
+        let experts = vram.as_ref().map_or(0, |v| v.bytes_on(0));
+        if experts > 0 && seat.whole.get() > 0 {
+            let shared = seat.whole.get().saturating_sub(live.saturating_sub(experts));
+            if experts >= RESERVE || shared >= 4 * RESERVE {
+                return chunk_beside_experts(shared, seat.scratch.get().1);
             }
-            let fixed = live;
-            // The buffers of the pass lie in one block, whose gaps take little.
-            let row = seat.scratch.get().1 / 8 * 9;
-            if seat.whole.get() == 0 { usize::MAX } else { (seat.whole.get().saturating_sub(fixed + LEFT + ONCE) / row).max(32) }
-        };
-        self.seats.iter().enumerate().map(rows).min().unwrap_or(usize::MAX)
+        }
+        let fixed = live;
+        // The buffers of the pass lie in one block, whose gaps take little.
+        let row = seat.scratch.get().1 / 8 * 9;
+        if seat.whole.get() == 0 { usize::MAX } else { (seat.whole.get().saturating_sub(fixed + LEFT + ONCE) / row).max(32) }
     }
     fn usage(&self) -> (usize, usize) {
         self.vram.borrow().as_ref().map_or((0, 0), Vram::usage)
@@ -1218,8 +1290,16 @@ impl Cuda {
         let best = e.best(scores, gains.as_ref(), &all.routing)?;
         let scores = if best.is_none() { Some(e.read_later(scores)?) } else { None };
         // Of many rows the CPU gets only those that its experts read.
+        // Skip downloading `latent` altogether when every expert of the layer is resident on this card.
         let streamed = self.streamed.get() && rows == 1;
-        let whole = if !streamed && latent.elements() < SOME { Some(e.read_later(latent)?) } else { None };
+        let all_here = {
+            let own_slots = self.homes.borrow().get(layer).copied().unwrap_or(0) == seat.card;
+            let (vram, late) = (self.vram.borrow(), seat.late.borrow());
+            own_slots && vram.as_ref().is_some_and(|v| {
+                (0..all.routing.per_layer).all(|id| v.get((layer, id)).is_some() && !late.ids.contains(&(layer, id)))
+            })
+        };
+        let whole = if !streamed && !all_here && latent.elements() < SOME { Some(e.read_later(latent)?) } else { None };
         // The mixer and the shared expert run while the scores come back.
         during()?;
         let mut counted = false;
@@ -1445,9 +1525,6 @@ mod tests {
         /// Drive a single layer with synthetic relative costs, independently of
         /// the speed of the test machine. All experts must be outside VRAM.
         pub(crate) fn check_decode_split(&self, all: &mut Experts) {
-            if self.seats[0].e.0.pre_turing() {
-                return;
-            }
             let r = all.routing;
             assert_eq!(r.used, 3);
             assert_eq!(self.resident().0, 0);

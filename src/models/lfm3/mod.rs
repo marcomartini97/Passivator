@@ -96,7 +96,8 @@ pub struct Lfm3<C: Compute> {
 impl<C: Compute> Lfm3<C> {
     /// `formats`: how keys and values are kept.
     pub fn open(path: impl AsRef<Path>, compute: C, formats: (Format, Format)) -> Result<Self> {
-        let s = Shards::open(path)?;
+        let path = path.as_ref();
+        let s = if path.is_dir() { Shards::bare(path)? } else { Shards::open(path)? };
         let c = Config::read(&s, formats)?;
         let row = |name: String, n: usize| compute.row(&s.floats(&name, &[n])?);
         let blocks = c.layers.iter().enumerate().map(|(i, kind)| {

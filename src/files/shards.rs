@@ -113,8 +113,9 @@ impl Shards {
     }
     /// Takes the draft layer of another file, a whole model or only that layer, as its own block `to`.
     pub fn graft(&mut self, path: impl AsRef<Path>, to: usize) -> Result<()> {
-        let other = Self::open(&path)?;
-        let (from, files) = (other.head_for(&self.architecture, path.as_ref())?, self.files.len());
+        let path = path.as_ref();
+        let other = if path.is_dir() { Self::bare(path)? } else { Self::open(path)? };
+        let (from, files) = (other.head_for(&self.architecture, path)?, self.files.len());
         self.at.retain(|n, _| !n.starts_with(&format!("blk.{to}.")));
         for (name, (file, t)) in other.at {
             if let Some(what) = name.strip_prefix(&format!("blk.{from}.")) {

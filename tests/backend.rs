@@ -52,7 +52,7 @@ fn expert_budget_changes_transfers_without_changing_tokens() {
     let team = DefaultCompute::open(&[0], &[]).unwrap();
     for slots in [1u64, 2, 3] {
         let compute = DefaultCompute::on(team.clone(), (slots * expert) as usize);
-        let model = Rc::new(Qwen4::open(&path, compute, Options { ram: 1 << 20, formats: (Format::F16, Format::F16), smaller: true, head: None }).unwrap());
+        let model = Rc::new(Qwen4::open(&path, compute, Options { ram: 1 << 20, formats: (Format::F16, Format::F16), smaller: true, drafts: false, head: None }).unwrap());
         for _ in 0..2 {
             let t = Text::new(model.clone(), text::Options { context: 16, chunk: 16, drafts: 0, copies: 0 }).unwrap();
             let mut out = Vec::new();

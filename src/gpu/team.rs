@@ -226,7 +226,10 @@ impl<D: Device> Team<D> {
             floor = floor.max(small * asym);
             shares.push(eff);
         }
-        let least = ((ROWS * STRIDE) as f64 * floor * lead_rate) as usize;
+        let peer_sum: f64 = shares[1..].iter().sum();
+        let moved = (peer_sum / (lead_rate + peer_sum)).max(0.01);
+        // Splitting breaks even only when the work moved off the lead GPU covers the peer round-trip floor.
+        let least = ((ROWS * STRIDE) as f64 * floor * lead_rate / moved) as usize;
         self.least = least.max(LEAST);
         for rate in &mut shares {
             *rate *= (ROWS * STRIDE) as f64 / 1e9;
@@ -362,6 +365,7 @@ impl<D: Device> Team<D> {
     pub(crate) fn visit_split(
         &self,
         i: usize,
+        beside: &Beside,
         all: &mut crate::experts::routed::Experts,
         scores: &Vector<D>,
         latent: &Vector<D>,
@@ -370,6 +374,7 @@ impl<D: Device> Team<D> {
         local: impl FnOnce(&mut crate::experts::routed::Experts, Vector<D>, Vector<D>) -> io::Result<Vector<D>>,
     ) -> io::Result<Vector<D>> {
         let m = &self.others[i - 1];
+        let rows = latent.elements() / all.routing.latent;
         let (a, b) = (n * all.routing.per_layer, n * all.routing.latent);
         let (s_head, x_head) = (self.first.part(scores, 0, a)?, self.first.part(latent, 0, b)?);
         let (s_tail, x_tail) = (
@@ -377,7 +382,9 @@ impl<D: Device> Team<D> {
             self.first.part(latent, b, latent.elements() - b)?,
         );
         let out = self.first.output(b)?;
+        let sample = beside.wants_peer_sample(i);
         self.first.0.mark(&m.ready)?;
+        let start = std::time::Instant::now();
         let go = || {
             let d = &m.engine.0;
             d.component(self.first.0.part());
@@ -389,7 +396,13 @@ impl<D: Device> Team<D> {
         };
         go().inspect_err(|_| drop(m.engine.synchronize()))?;
         let suffix = local(all, s_tail, x_tail);
+        let local_secs = start.elapsed().as_secs_f64();
         self.first.0.after(&m.over)?;
+        if sample && suffix.is_ok() {
+            m.engine.synchronize()?;
+            let total_secs = start.elapsed().as_secs_f64();
+            beside.learn_peer(i, n, rows - n, local_secs, total_secs);
+        }
         let suffix = suffix?;
         self.first.join(&[out, suffix])
     }

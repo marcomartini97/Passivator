@@ -146,7 +146,7 @@ fn requests<C: crate::engine::gpu::Gpu>(compute: impl FnOnce() -> C + Send + 'st
     let model = thread::spawn(move || {
         let path = std::env::temp_dir().join(format!("passivator-api-check-{}-{}.gguf", C::NAME, std::process::id()));
         std::fs::write(&path, fixture::bytes(tokenizer::alphabet())).unwrap();
-        let model = Rc::new(Qwen4::open(&path, compute(), Options { ram: 1 << 20, formats: (Format::F16, Format::F16), smaller: true, head: None }).unwrap());
+        let model = Rc::new(Qwen4::open(&path, compute(), Options { ram: 1 << 20, formats: (Format::F16, Format::F16), smaller: true, drafts: false, head: None }).unwrap());
         let _ = std::fs::remove_file(&path);
         let t = text::Text::new(model, text::Options { context: 512, chunk: 64, drafts: 0, copies: 0 }).unwrap();
         host::run(vec![t], inbox, &metrics, None, Default::default());

@@ -36,6 +36,8 @@ pub struct Options {
     pub formats: (Format, Format),
     /// Whether matrices stored as plain numbers become Q8_0.
     pub smaller: bool,
+    /// Whether to load the draft layer, if there is one.
+    pub drafts: bool,
     /// A file with a draft layer, instead of the model's own.
     pub head: Option<PathBuf>,
 }
@@ -386,6 +388,10 @@ impl<C: Compute> Qwen4<C> {
                 c.recurrent.push(false);
                 c.drafts = 1;
             }
+        } else if !options.drafts {
+            let layers = c.layers();
+            c.recurrent.truncate(layers);
+            c.drafts = 0;
         }
         let l = Loader { s: &s, o: &compute, c: &c, smaller: options.smaller, negated: negated(&s, &c)? };
         let (at, kind) = s.place("token_embd.weight", &[c.width, c.vocab])?;

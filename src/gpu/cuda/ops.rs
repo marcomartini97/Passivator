@@ -608,7 +608,7 @@ impl Device {
                 if rows <= ONES && from == 0 && tensor_cores(kind, cols) && x.ptr.is_multiple_of(16) {
                     return self.products(&[Job { w: Some(w), which: 0, kind, height, y }], None, x, cols, rows);
                 }
-                if tensor_cores(kind, cols) && x.ptr.is_multiple_of(16) && rows > FEW && height >= 1024 {
+                if !self.pre_turing() && tensor_cores(kind, cols) && x.ptr.is_multiple_of(16) && rows > FEW && height >= 1024 {
                     if matches!(kind, 39 | crate::quant::blocks::FP4) || kind == crate::quant::blocks::FP8 && self.has_fp8() {
                         return self.small(at, kind, [cols, height, rows], x, y);
                     }
@@ -620,8 +620,8 @@ impl Device {
                     let (kernel, tokens) = product(if few { FEW } else { rows });
                     let n = blocks(&[rows.div_ceil(tokens), height.div_ceil(64)])?;
                     let stride = stride(kind, cols)?;
-                    let h = self.halves(x)?;
-                    let (w, x, y) = (at, h.ptr, y.ptr);
+                    let h = if self.pre_turing() { None } else { Some(self.halves(x)?) };
+                    let (w, x, y) = (at, h.as_ref().map_or(x.ptr, |h| h.ptr), y.ptr);
                     return unsafe { self.launch(kernel, n, args![w, NONE, NONE, x, y, cols, height, stride, rows, kind, ZERO]) };
                 }
                 if matches!(kind, super::EIGHT | super::SIX) {
@@ -1435,8 +1435,8 @@ impl Device {
                     let Some((parts, n)) = parts else { continue };
                     self.holds(parts, &[*n, 8])?;
                     let blocks = blocks(&[*n, height.div_ceil(64)])?;
-                    let h = self.halves(x)?;
-                    let (p, x, last, which) = (parts.ptr, h.ptr, 0u32, which as u32);
+                    let h = if self.pre_turing() { None } else { Some(self.halves(x)?) };
+                    let (p, x, last, which) = (parts.ptr, h.as_ref().map_or(x.ptr, |h| h.ptr), 0u32, which as u32);
                     unsafe { self.launch(product(most).0, blocks, args![NONE, p, i, x, o, cols, height, stride, last, kind, which]) }?;
                 }
                 Ok(())

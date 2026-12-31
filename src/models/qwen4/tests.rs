@@ -395,7 +395,7 @@ impl File {
 // ---- the model
 
 fn options() -> Options {
-    Options { ram: 1 << 20, formats: Default::default(), smaller: false, head: None }
+    Options { ram: 1 << 20, formats: Default::default(), smaller: false, drafts: true, head: None }
 }
 fn on<C: Compute>(f: &File, c: C, o: Options) -> Rc<Qwen4<C>> {
     Rc::new(Qwen4::open(&f.path, c, o).unwrap())
@@ -629,6 +629,7 @@ fn a_draft_layer_comes_from_another_file<C: Compute>(c: C, loose: f64) {
     let ids = ids(37, 8);
     let want = reply(&mut text(&on(&bare, Cpu, options()), 64, 0), &ids, 30).0;
     assert_eq!(reply(&mut text(&m, 64, 2), &ids, 30).0, want);
+    assert!(on(&f, Cpu, Options { drafts: false, ..options() }).drafting().is_none());
     assert!(Qwen4::open(&bare.path, Cpu, Options { head: Some(bare.path.clone()), ..options() }).is_err());
 }
 fn guesses_match<C: Compute>(f: &File, m: &Qwen4<C>, loose: f64) {

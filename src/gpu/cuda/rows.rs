@@ -860,9 +860,10 @@ impl Engine {
                 let known = super::readable(kind) && u.at[i].is_multiple_of(4);
                 at[i] = u.block.address(self, u.at[i], sizes[i]).filter(|_| known).ok_or_else(|| io::Error::other("invalid gated unit"))?;
             }
+            let alone = if self.0.pre_turing() { 8 } else { ALONE };
             for run in on.chunks(super::ops::MANY as usize) {
                 let n = run.len() as u32;
-                let (class, each) = if n <= ALONE { (0, 1) } else { (if n <= super::ops::FEW { 1 } else { 2 }, run.len()) };
+                let (class, each) = if n <= alone { (0, 1) } else { (if n <= super::ops::FEW { 1 } else { 2 }, run.len()) };
                 for run in run.chunks(each) {
                     at.iter().for_each(|p| parts[class].extend(p.to_ne_bytes()));
                     parts[class].extend((index.len() as u32).to_ne_bytes());

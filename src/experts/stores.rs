@@ -87,6 +87,17 @@ fn balance(at: &mut [usize], layers: &[usize], room: &[usize], times: &[[f64; 2]
 pub trait ExpertStore {
     /// A separate cache on the same engine, dropped after timing one layer.
     fn trial(&self, card: usize, limit: usize) -> Box<dyn ExpertStore>;
+    /// Time a resident layer on `card`, including transfers from and to the lead GPU.
+    /// Defaults to host-staged transfers via `trial`; same-backend peers may override to time direct peer copies.
+    fn time_layer(&self, card: usize, all: &mut Experts, layer: usize, limit: usize) -> Result<Option<[f64; 2]>> {
+        let trial = self.trial(card, limit);
+        time_layer(&*trial, all, layer, limit)
+    }
+    /// Time a prompt batch (`PROMPT` rows) on the lead GPU with no resident experts for `layer`
+    /// (the actual miss path used when splitting a peer's resident layer).
+    fn time_miss(&self, _all: &mut Experts, _layer: usize) -> Result<Option<f64>> {
+        Ok(None)
+    }
     /// Measures what copies and the CPU take, and allocates what passes need. The bytes for experts on each GPU.
     fn measure(&self, all: &mut Experts, limit: usize, streamed: bool) -> Result<Vec<usize>>;
     /// Bytes of the experts of each layer that its kernels can run.
@@ -129,6 +140,8 @@ pub(crate) struct Beside {
     homes: RefCell<Vec<usize>>,
     /// Prompt split shares for every non-lead GPU: same-backend peers first, then other backends.
     shares: RefCell<Vec<f64>>,
+    /// Samples taken per same-backend peer for adaptive prompt splitting.
+    peer_samples: RefCell<Vec<u32>>,
     /// Up to this many rows can finish locally before one peer token, indexed like `shares`.
     local: RefCell<Vec<usize>>,
     /// Warm-up and expert splitting calibration lines recorded during `open`.
@@ -148,7 +161,9 @@ impl Beside {
     }
     fn prefix_at(&self, idx: usize, rows: usize) -> Option<usize> {
         let share = *self.shares.borrow().get(idx)?;
-        if rows < 32 { return None; }
+        // When the resident peer handles nearly all rows, sending a tiny remainder through the lead's
+        // miss path still triggers almost all experts and costs more than running 100% on the peer.
+        if rows < 32 || share >= 0.90 { return None; }
         Some(((rows as f64 * share).round() as usize).clamp(1, rows - 1))
     }
     fn learn_at(&self, idx: usize, remote: usize, local: usize, local_secs: f64, total_secs: f64) {
@@ -161,7 +176,7 @@ impl Beside {
             let target = (r_local / (r_local + r_remote)).clamp(0.005, 0.995);
             *share = 0.3 * *share + 0.7 * target;
         } else if total_secs <= local_secs * 1.02 {
-            *share = (*share * 1.15).min(0.95);
+            *share = (*share * 1.15).min(1.0);
         }
     }
     /// The store of another backend that has a layer.
@@ -180,6 +195,23 @@ impl Beside {
     pub(crate) fn peer_prefix(&self, home: usize, rows: usize) -> Option<usize> {
         self.prefix_at(home.checked_sub(1)?, rows)
     }
+    /// Whether this prompt split on same-backend peer `home > 0` should measure total time to refine its share.
+    pub(crate) fn wants_peer_sample(&self, home: usize) -> bool {
+        let Some(idx) = home.checked_sub(1) else { return false };
+        let mut counts = self.peer_samples.borrow_mut();
+        if counts.len() <= idx {
+            counts.resize(idx + 1, 0);
+        }
+        let n = counts[idx];
+        counts[idx] = n.wrapping_add(1);
+        n < 8 || n.is_multiple_of(16)
+    }
+    /// Update the same-backend peer prompt share from observed local and total times.
+    pub(crate) fn learn_peer(&self, home: usize, remote: usize, local: usize, local_secs: f64, total_secs: f64) {
+        if let Some(idx) = home.checked_sub(1) {
+            self.learn_at(idx, remote, local, local_secs, total_secs);
+        }
+    }
     /// Equal finish time when each device takes its measured time per row.
     /// Keep short passes intact to avoid another launch and host transfer.
     pub(crate) fn prefix(&self, layer: usize, rows: usize) -> Option<usize> {
@@ -195,6 +227,7 @@ impl Beside {
     pub fn open(&self, own: &dyn ExpertStore, all: &mut Experts, limit: usize, streamed: bool) -> Result<()> {
         self.homes.borrow_mut().clear();
         self.shares.borrow_mut().clear();
+        self.peer_samples.borrow_mut().clear();
         self.local.borrow_mut().clear();
         self.calibration.borrow_mut().clear();
         let mut room = own.measure(all, limit, streamed)?;
@@ -226,8 +259,12 @@ impl Beside {
             let mut times = Vec::new();
             all.usage.set_quiet(true);
             for (i, &free) in room.iter().enumerate() {
-                let trial = if i < gpus { own.trial(i, free) } else { self.stores[i - gpus].trial(0, free) };
-                match time_layer(&*trial, all, layer, free) {
+                let got = if i < gpus {
+                    own.time_layer(i, all, layer, free)
+                } else {
+                    self.stores[i - gpus].time_layer(0, all, layer, free)
+                };
+                match got {
                     Ok(Some(t)) => times.push(t),
                     Ok(None) => break,
                     Err(e) => {
@@ -239,7 +276,16 @@ impl Beside {
             all.usage.set_quiet(false);
             if times.len() == room.len() {
                 balance(&mut at, &layers, &room, &times);
-                *self.shares.borrow_mut() = times[1..].iter().map(|t| times[0][1] / (times[0][1] + t[1])).collect();
+                // Compare each resident peer against the lead GPU's miss path (0 resident experts),
+                // since splitting a peer's layer sends the remainder through the lead's miss path.
+                let lead_miss = own.time_miss(all, layer).ok().flatten();
+                *self.shares.borrow_mut() = times[1..].iter().map(|t| {
+                    match lead_miss {
+                        Some(miss) if t[1] <= miss => 1.0,
+                        Some(miss) => miss / (miss + t[1]),
+                        None => times[0][1] / (times[0][1] + t[1]),
+                    }
+                }).collect();
                 // Only bypass a slower peer when its weights are also in RAM.
                 // Budget for the lead's routing and a full set of misses on every row.
                 if early && times.len() > 1 {
@@ -356,5 +402,12 @@ mod tests {
         assert!(!plan.peer_local(1, 1));
         assert_eq!(plan.peer_prefix(1, 100), Some(40));
         assert_eq!(plan.prefix(1, 100), Some(20));
+        // Adaptive same-backend peer learning and sampling cadence.
+        assert!(!plan.wants_peer_sample(0));
+        for i in 0..17 {
+            assert_eq!(plan.wants_peer_sample(1), i < 8 || i == 16);
+        }
+        plan.learn_peer(1, 40, 60, 0.02, 0.08);
+        assert!(plan.shares.borrow()[0] < 0.30);
     }
 }

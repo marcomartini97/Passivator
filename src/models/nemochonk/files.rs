@@ -307,7 +307,8 @@ impl Files {
     }
 
     /// `ram`: the most bytes of host memory for them. `head`: another file whose draft layer takes the place of the model's own.
-    pub fn experts(&self, c: &Config, ram: usize, head: Option<&Self>) -> Result<Experts> {
+    /// `keep_draft`: whether to keep the model's own embedded draft layer experts when `head` is None.
+    pub fn experts(&self, c: &Config, ram: usize, head: Option<&Self>, keep_draft: bool) -> Result<Experts> {
         let (r, layers) = (&c.routing, c.pattern.matches('E').count());
         let (mut places, mut paths) = (self.layers_of_experts(r)?, self.paths().to_vec());
         if let Some(head) = head {
@@ -317,6 +318,8 @@ impl Files {
                 places.push(p);
             }
             paths.extend_from_slice(head.paths());
+        } else if !keep_draft {
+            places.truncate(layers * r.per_layer);
         }
         Experts::open("nemochonk", &paths.iter().map(PathBuf::as_path).collect::<Vec<_>>(), places, *r, ram)
     }

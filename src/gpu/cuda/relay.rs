@@ -165,8 +165,10 @@ impl Engine {
         };
         during()?;
         let extra = stage()?;
-        for r in 0..rows as usize {
-            self.0.wait_for(&post.0, at + r * spacing(t.cols as usize) + ANSWERED, number)?;
+        if t.partial {
+            for r in 0..rows as usize {
+                self.0.wait_for(&post.0, at + r * spacing(t.cols as usize) + ANSWERED, number)?;
+            }
         }
         let out = self.output(input.elements())?;
         self.0.run(Op::Collect { c: &c, x: &y.0, pairs: &pairs, out: &out.0 })?;

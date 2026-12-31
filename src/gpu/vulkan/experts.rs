@@ -237,7 +237,7 @@ impl Resident {
         }
         if let Some(n) = self.beside.peer_prefix(home, rows) {
             return self.team.visit_split(
-                home, all, scores, latent, n,
+                home, &self.beside, all, scores, latent, n,
                 |all, s, x| self.local(home, self.team.engine(home), all, layer, bias, &s, &x, &mut || Ok(())),
                 |all, s, x| self.local(0, e, all, layer, bias, &s, &x, during),
             );

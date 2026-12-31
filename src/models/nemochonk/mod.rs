@@ -117,7 +117,8 @@ impl<C: Compute> Nemo<C> {
             None => None,
         };
         let mut head = head.filter(|_| flash.is_none()).map(|p| Files::head(p, &c)).transpose()?;
-        let experts = l.experts(&c, ram, head.as_ref())?;
+        let keep_own_experts = drafts && flash.is_none() && head.is_none();
+        let experts = l.experts(&c, ram, head.as_ref(), keep_own_experts)?;
         let embedding = l.embedding(&c)?;
         let mut blocks: Vec<Block<C>> = Vec::new();
         let mut routed = 0;
