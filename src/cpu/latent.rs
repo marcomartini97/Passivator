@@ -108,8 +108,9 @@ impl Cache {
         // Memory grows by itself here, so all that counts is what can go.
         match self.slide.room(self.tokens as u32, span.rows as u32, self.slide.limit)? {
             Room::Enough => {}
-            Room::Shift(drop) | Room::Move { drop, .. } => {
-                self.rows.skip((drop * (self.shape.width() / self.shape.turned)) as usize);
+            Room::Shift { sink, drop } | Room::Move { sink, drop, .. } => {
+                let per = (self.shape.width() / self.shape.turned) as usize;
+                self.rows.skip_after(sink as usize * per, drop as usize * per);
                 self.tokens -= drop as usize;
                 self.slide.dropped(drop);
             }

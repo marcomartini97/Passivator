@@ -11,7 +11,7 @@ impl Flags {
     /// The plain arguments, and the options.
     pub fn split(args: &[String]) -> Result<(Vec<&str>, Self)> {
         const KNOWN: &[&str] =
-            &["kv", "ctx", "chunk", "drafts", "draft-model", "draft-head", "draft-text", "copy", "ram-mib", "experts-mib", "tokens", "pp", "reps", "prompt-file", "prompt-ids", "warm", "profile", "flame", "mmproj", "image", "image-tokens", "parallel", "cpu", "gpus", "split", "api-key-file", "chats-mib", "chats-dir", "chats-disk-mib", "oecp-socket"];
+            &["kv", "kv-window", "kv-sink", "ctx", "chunk", "drafts", "draft-model", "draft-head", "draft-text", "copy", "ram-mib", "experts-mib", "tokens", "pp", "reps", "prompt-file", "prompt-ids", "warm", "profile", "flame", "mmproj", "image", "image-tokens", "parallel", "cpu", "gpus", "split", "api-key-file", "chats-mib", "chats-dir", "chats-disk-mib", "oecp-socket"];
         let (mut plain, mut flags, mut args) = (vec![], HashMap::new(), args.iter());
         while let Some(a) = args.next() {
             let Some(name) = a.strip_prefix("--") else {

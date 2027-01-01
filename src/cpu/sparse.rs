@@ -97,7 +97,7 @@ impl Cache {
             width: s.index_width as usize,
             kv_heads: s.kv_heads as usize,
             held: None,
-            slide: Slide::new(s.window, tokens),
+            slide: Slide::with_sink(s.window, s.sink, tokens),
         })
     }
     /// The text may have `tokens`.
@@ -108,15 +108,15 @@ impl Cache {
     fn tokens(&self) -> usize {
         self.keys.len() / self.kv_heads
     }
-    fn skip(&mut self, tokens: usize) {
-        self.keys.skip(tokens * self.kv_heads);
-        self.values.skip(tokens * self.kv_heads);
+    fn skip(&mut self, sink: usize, tokens: usize) {
+        self.keys.skip_after(sink * self.kv_heads, tokens * self.kv_heads);
+        self.values.skip_after(sink * self.kv_heads, tokens * self.kv_heads);
     }
     /// What a mark needs of a cache that forgets.
     pub fn copy(&self) -> Option<Self> {
         let (rows, slide) = self.slide.copy(self.tokens() as u32)?;
         let mut new = Self { slide, ..self.clone() };
-        new.skip(self.tokens() - rows as usize);
+        new.skip(self.slide.sink() as usize, self.tokens() - rows as usize);
         Some(new)
     }
     pub fn save(&self) -> Kept {
@@ -173,8 +173,8 @@ impl Cache {
         // Memory grows by itself here, so all that counts is what can go.
         match self.slide.room(self.tokens() as u32, rows as u32, self.slide.limit)? {
             Room::Enough => {}
-            Room::Shift(drop) | Room::Move { drop, .. } => {
-                self.skip(drop as usize);
+            Room::Shift { sink, drop } | Room::Move { sink, drop, .. } => {
+                self.skip(sink as usize, drop as usize);
                 self.slide.dropped(drop);
             }
         }

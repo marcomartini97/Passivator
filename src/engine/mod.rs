@@ -12,6 +12,7 @@ pub mod parking;
 pub mod compute;
 pub mod engram;
 pub mod flash;
+pub mod lastkv;
 pub mod latent;
 pub mod rows;
 pub mod sched;

@@ -224,9 +224,29 @@ fn kind(path: &str) -> Result<Option<Kind>> {
 fn formats(f: &Flags) -> Result<(kv::Format, kv::Format)> {
     kv::pair(f.0.get("kv").map_or("f16", String::as_str))
 }
+fn kv_window(f: &Flags) -> Result<Option<(u32, u32)>> {
+    if !f.0.contains_key("kv-window") {
+        return Ok(None);
+    }
+    let window = f.get::<u32>("kv-window", 0)?;
+    if window < 16 {
+        return Err(bad("--kv-window must be at least 16"));
+    }
+    let sink = f.get::<u32>("kv-sink", 4)?;
+    if sink >= window {
+        return Err(bad("--kv-sink must be smaller than --kv-window"));
+    }
+    eprintln!("KV cache window: {window} tokens ({sink} attention sinks)");
+    Ok(Some((window, sink)))
+}
 fn open_lfm3<C: Gpu>(path: &str, team: C::Team, f: &Flags) -> Result<Loaded<Lfm3<C>>> {
     let start = Instant::now();
-    let model = Lfm3::open(path, C::on(team, 0), formats(f)?)?;
+    let mut model = Lfm3::open(path, C::on(team, 0), formats(f)?)?;
+    if let Some((window, sink)) = kv_window(f)? {
+        for (shape, _) in model.config.layers.iter_mut().flatten() {
+            *shape = shape.with_window(window, sink);
+        }
+    }
     model.compute.finish()?;
     opened(start, &model.compute, false);
     let context = model.config.context;
@@ -236,7 +256,10 @@ fn open_nemochonk<C: Gpu>(path: &str, team: C::Team, f: &Flags) -> Result<Loaded
     let start = Instant::now();
     let compute = C::on(team, f.mib("experts-mib", u64::MAX)?);
     let head = f.0.get("draft-head").map(Path::new);
-    let model = Nemo::with_head(path, head, compute, ram::<C>(f)?, f.get("drafts", 0usize)? > 0, formats(f)?)?;
+    let mut model = Nemo::with_head(path, head, compute, ram::<C>(f)?, f.get("drafts", 0usize)? > 0, formats(f)?)?;
+    if let Some((window, sink)) = kv_window(f)? {
+        model.config.attention = model.config.attention.with_window(window, sink);
+    }
     opened(start, &model.compute, true);
     let context = model.config.context;
     Ok(Loaded::new(model, context))
@@ -251,7 +274,10 @@ fn open<C: Gpu>(path: &str, team: C::Team, f: &Flags) -> Result<Loaded<Qwen4<C>>
         head: f.0.get("draft-head").map(Into::into),
     };
     let compute = C::on(team, f.mib("experts-mib", u64::MAX)?);
-    let model = Qwen4::open(path, compute, options)?;
+    let mut model = Qwen4::open(path, compute, options)?;
+    if let Some((window, sink)) = kv_window(f)? {
+        model.config.attention = model.config.attention.with_window(window, sink);
+    }
     opened(start, model.compute(), true);
     let context = model.config.context;
     Ok(Loaded::new(model, context))

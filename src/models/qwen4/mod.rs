@@ -13,6 +13,7 @@ use crate::{
             Attention, AttentionShape, Batch, Compute, Decoder, DeltaWeights, Drafting, GatedResidual, GatedUnit, Index,
             Keeps, OutputGate, Pool, Raw, Recurrent, Rope, STREAMS, Sequence, TAPS, bad,
         },
+        lastkv::LastKvConfig,
         rows::{DeltaShape, Span},
     },
     experts::routed::{Experts, Form, Place, Routing},
@@ -60,6 +61,8 @@ pub struct Config {
     pub routing: Routing,
     pub stop: Vec<u32>,
     pub images: Option<Marks>,
+    /// Optional LastKV chunk-wise shared donor-layer KV configuration from GGUF metadata.
+    pub last_kv: Option<LastKvConfig>,
 }
 /// The pairs that turn with the rows and with the columns of an image. A file without the entry has none.
 fn sides(s: &Shards) -> (u32, u32) {
@@ -96,6 +99,7 @@ impl Config {
                 index_top: small("attention.indexer.top_k")?.div_ceil(ratio.max(1)),
                 index_ratio: ratio,
                 window: u32::MAX,
+                sink: 0,
                 formats,
             },
             rope: Rope { dims: small("rope.dimension_count")?, pairs: small("rope.dimension_count")? / 2, base: s.real("rope.freq_base")?, sides: sides(s) },
@@ -116,6 +120,7 @@ impl Config {
                 Marks { image, around: of("<|vision_start|>").zip(of("<|vision_end|>")), lines: None, grid: true }
             }),
             stop: ["tokenizer.ggml.eos_token_id", "qwen4exp.ple.eos_token_id"].iter().filter_map(|k| ids.get(*k)).copied().collect(),
+            last_kv: LastKvConfig::read(s, recurrent.iter().filter(|&&r| !r).count())?,
             recurrent,
         };
         let a = &c.attention;

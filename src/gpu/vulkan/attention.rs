@@ -48,11 +48,15 @@ impl Rows {
     fn bytes(&self, tokens: u32) -> usize {
         self.stored.stride() * self.each * tokens as usize
     }
-    /// The same rows with other memory for `capacity`, without the first `drop` of `tokens`.
-    fn moved(&self, e: &Engine, drop: u32, tokens: u32, capacity: u32) -> Result<Self> {
+    /// The same rows with other memory for `capacity`, preserving `[0..sink]` and skipping `drop` after `sink`.
+    fn moved(&self, e: &Engine, sink: u32, drop: u32, tokens: u32, capacity: u32) -> Result<Self> {
         let new = Self::new(e, self.stored.format, self.stored.width as usize, self.each, capacity.max(tokens - drop))?;
-        if tokens > drop {
-            e.0.copy_part(&new.stored.data, 0, &self.stored.data, self.bytes(drop), self.bytes(tokens - drop))?;
+        let sink = sink.min(tokens);
+        if sink > 0 {
+            e.0.copy_part(&new.stored.data, 0, &self.stored.data, 0, self.bytes(sink))?;
+        }
+        if tokens > sink + drop {
+            e.0.copy_part(&new.stored.data, self.bytes(sink), &self.stored.data, self.bytes(sink + drop), self.bytes(tokens - sink - drop))?;
         }
         Ok(new)
     }
@@ -61,18 +65,18 @@ impl Rows {
         let capacity = all.iter().map(|r| r.capacity).min().unwrap_or(0);
         let drop = match slide.room(tokens, more, capacity)? {
             Room::Enough => return Ok(0),
-            Room::Shift(drop) => {
+            Room::Shift { sink, drop } => {
                 for r in all {
-                    let (from, size) = (r.bytes(drop), r.bytes(tokens - drop));
+                    let (dst, from, size) = (r.bytes(sink), r.bytes(sink + drop), r.bytes(tokens - sink - drop));
                     if size > 0 {
-                        e.0.copy_part(&r.stored.data, 0, &r.stored.data, from, size)?;
+                        e.0.copy_part(&r.stored.data, dst, &r.stored.data, from, size)?;
                     }
                 }
                 drop
             }
-            Room::Move { drop, capacity } => {
+            Room::Move { sink, drop, capacity } => {
                 for r in all {
-                    **r = r.moved(e, drop, tokens, capacity)?;
+                    **r = r.moved(e, sink, drop, tokens, capacity)?;
                 }
                 drop
             }
@@ -451,7 +455,7 @@ impl Cache {
         if !s.fits() {
             return Err(bad("invalid attention shape"));
         }
-        let slide = Slide::new(s.window, tokens);
+        let slide = Slide::with_sink(s.window, s.sink, tokens);
         let rows = |f| Rows::new(e, f, s.head as usize, s.kv_heads as usize, slide.limit);
         let index = (s.index_width > 0).then(|| Index::new(e, (s.index_ratio, s.index_width, s.index_heads, s.index_top), 0, 1, tokens)).transpose()?;
         Ok(Self { keys: rows(s.formats.0)?, values: rows(s.formats.1)?, tokens: 0, index, held: None, slide })
@@ -461,7 +465,7 @@ impl Cache {
         let limit = self.slide.grow(tokens);
         for r in [&mut self.keys, &mut self.values] {
             if r.capacity < limit {
-                *r = r.moved(e, 0, self.tokens, limit)?;
+                *r = r.moved(e, 0, 0, self.tokens, limit)?;
             }
         }
         self.index.as_mut().map_or(Ok(()), |i| i.grow(e, tokens))
@@ -469,7 +473,8 @@ impl Cache {
     /// What a mark needs of a cache that forgets. Those with an index keep everything.
     pub fn copy(&self, e: &Engine) -> Result<Option<Self>> {
         let Some((rows, slide)) = self.slide.copy(self.tokens) else { return Ok(None) };
-        let last = |r: &Rows| r.moved(e, self.tokens - rows, self.tokens, rows);
+        let sink = self.slide.sink().min(rows);
+        let last = |r: &Rows| r.moved(e, sink, self.tokens - rows, self.tokens, rows);
         Ok(Some(Self { keys: last(&self.keys)?, values: last(&self.values)?, tokens: rows, index: None, held: None, slide }))
     }
     pub fn save(&self, e: &Engine) -> Result<Kept> {
@@ -523,15 +528,16 @@ impl Cache {
         }
         let start = self.tokens;
         self.tokens += span.rows;
+        let window = s.effective_window();
         let look = Look {
-            keys: &self.keys, values: &self.values, heads: s.heads, group: s.heads / s.kv_heads, width: s.head, window: s.window,
+            keys: &self.keys, values: &self.values, heads: s.heads, group: s.heads / s.kv_heads, width: s.head, window,
             query: s.head, scale: (s.head as f32).sqrt().recip(), sinks: None,
         };
         let known = self.held.as_ref().and_then(Option::as_ref);
         let most = |end: u32| match (known, &self.index) {
             (Some(Some(Lists { of: Some((rows, rest)), .. })), _) => rows + end - rest,
             (None, Some(i)) => i.most(end).max(i.most(start + 1)),
-            _ => end.min(s.window),
+            _ => end.min(window),
         };
         let (mut from, mut last) = (0, None);
         while from < span.rows {

@@ -18,9 +18,11 @@ pub fn marked(window: u32) -> u32 {
 #[derive(Clone, Copy, Debug)]
 pub struct Slide {
     window: u32,
+    /// Initial attention-sink tokens pinned at `[0..sink]` that never leave the cache.
+    sink: u32,
     /// Rows that the cache should have memory for.
     pub limit: u32,
-    /// Tokens before the oldest row.
+    /// Tokens dropped after the sink prefix.
     gone: u32,
     /// Tokens at the begin of the last pass, to which `undo` can go back.
     floor: u32,
@@ -29,15 +31,23 @@ pub struct Slide {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Room {
     Enough,
-    /// The rows after the first so many go to the front. They do not overlap.
-    Shift(u32),
-    /// They go to new memory for `capacity` rows.
-    Move { drop: u32, capacity: u32 },
+    /// The rows after `sink + drop` move down to `sink`. They do not overlap.
+    Shift { sink: u32, drop: u32 },
+    /// They go to new memory for `capacity` rows, preserving `[0..sink]` and `[sink + drop..]`.
+    Move { sink: u32, drop: u32, capacity: u32 },
 }
 impl Slide {
     /// `window` is `u32::MAX` for a cache that keeps everything.
     pub fn new(window: u32, tokens: u32) -> Self {
-        Self { window, limit: held(window, tokens), gone: 0, floor: 0 }
+        Self::with_sink(window, 0, tokens)
+    }
+    /// Sliding cache that pins the first `sink` tokens at `[0..sink]` and slides the rest.
+    pub fn with_sink(window: u32, sink: u32, tokens: u32) -> Self {
+        let sink = if window == u32::MAX { 0 } else { sink.min(window.saturating_sub(1)) };
+        Self { window, sink, limit: held(window, tokens), gone: 0, floor: 0 }
+    }
+    pub fn sink(&self) -> u32 {
+        self.sink
     }
     /// The text may have `tokens`. The rows that this needs memory for, if they are more than before.
     pub fn grow(&mut self, tokens: u32) -> u32 {
@@ -57,13 +67,14 @@ impl Slide {
         if self.window == u32::MAX {
             return Err(full());
         }
-        let drop = self.floor.saturating_sub(self.window - 1).saturating_sub(self.gone).min(rows);
-        let (rest, need) = (rows - drop, rows - drop + more);
+        let slidable = rows.saturating_sub(self.sink);
+        let drop = self.floor.saturating_sub(self.window - 1).saturating_sub(self.gone).min(slidable);
+        let (rest, need) = (slidable - drop, rows - drop + more);
         Ok(if need <= capacity && rest <= drop {
-            Room::Shift(drop)
+            Room::Shift { sink: self.sink, drop }
         } else {
             let capacity = if need <= self.limit { self.limit } else { need.checked_next_power_of_two().ok_or_else(full)? };
-            Room::Move { drop, capacity }
+            Room::Move { sink: self.sink, drop, capacity }
         })
     }
     /// The first `n` rows are no longer there.
@@ -100,13 +111,19 @@ fn rows_go_when_nothing_needs_them() {
     s.begin(18);
     assert_eq!(s.room(18, 2, 20).unwrap(), Room::Enough);
     // The pass can be undone, and its first token reads four older ones.
-    assert_eq!(s.room(18, 3, 20).unwrap(), Room::Shift(14));
+    assert_eq!(s.room(18, 3, 20).unwrap(), Room::Shift { sink: 0, drop: 14 });
     s.dropped(14);
-    assert_eq!(s.room(7, 40, 20).unwrap(), Room::Move { drop: 0, capacity: 64 });
+    assert_eq!(s.room(7, 40, 20).unwrap(), Room::Move { sink: 0, drop: 0, capacity: 64 });
     assert_eq!(s.cut(18).unwrap(), 4);
     assert!(s.cut(17).is_err());
     let (last, copy) = s.copy(6).unwrap();
     assert_eq!((last, copy.gone, copy.floor), (4, 16, 20));
+    // Attention sinks stay pinned at `[0..sink]` while middle rows drop.
+    let mut sunk = Slide::with_sink(8, 2, 1000);
+    sunk.begin(22);
+    assert_eq!(sunk.room(22, 2, 23).unwrap(), Room::Shift { sink: 2, drop: 15 });
+    sunk.dropped(15);
+    assert_eq!(sunk.gone(), 15);
     // Everything stays without a window.
     let mut all = Slide::new(u32::MAX, 30);
     all.begin(30);

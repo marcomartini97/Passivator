@@ -162,8 +162,16 @@ impl Rows {
     }
     /// Forgets the first `rows`.
     pub fn skip(&mut self, rows: usize) {
-        self.floats.drain(..(rows * self.width).min(self.floats.len()));
-        self.bytes.drain(..(rows * self.stride()).min(self.bytes.len()));
+        self.skip_after(0, rows);
+    }
+    /// Drops `rows` entries starting after the first `keep` entries (preserving attention sinks).
+    pub fn skip_after(&mut self, keep: usize, rows: usize) {
+        let kf = (keep * self.width).min(self.floats.len());
+        let ef = ((keep + rows) * self.width).min(self.floats.len());
+        self.floats.drain(kf..ef);
+        let kb = (keep * self.stride()).min(self.bytes.len());
+        let eb = ((keep + rows) * self.stride()).min(self.bytes.len());
+        self.bytes.drain(kb..eb);
     }
     pub fn truncate(&mut self, rows: usize) {
         self.floats.truncate(rows * self.width);

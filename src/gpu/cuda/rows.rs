@@ -356,7 +356,7 @@ impl RowCache {
         if tokens == 0 || !s.fits() {
             return Err(io::Error::other("invalid KV cache dimensions"));
         }
-        let slide = Slide::new(s.window, tokens);
+        let slide = Slide::with_sink(s.window, s.sink, tokens);
         Self::with(e, s, slide.limit, slide)
     }
     fn with(e: &Engine, s: &AttentionShape, capacity: u32, slide: Slide) -> io::Result<Self> {
@@ -379,14 +379,14 @@ impl RowCache {
     /// Memory for a text of `tokens`.
     pub fn grow(&mut self, e: &Engine, tokens: u32) -> io::Result<()> {
         let capacity = self.slide.grow(tokens);
-        if capacity <= self.capacity { Ok(()) } else { self.resize(e, 0, capacity) }
+        if capacity <= self.capacity { Ok(()) } else { self.resize(e, 0, 0, capacity) }
     }
     /// The rows from `from` on, so many, become the first of `to`.
-    fn copy_rows(&self, e: &Engine, to: &Self, from: u32, rows: u32) -> io::Result<()> {
+    fn copy_rows(&self, e: &Engine, to: &Self, dst: u32, from: u32, rows: u32) -> io::Result<()> {
         for (to, x) in [(&to.keys, &self.keys), (&to.values, &self.values)] {
             let each = self.shape.kv_heads as usize * x.stride();
             if rows > 0 {
-                e.0.copy_part(&to.data, 0, &x.data, from as usize * each, rows as usize * each)?;
+                e.0.copy_part(&to.data, dst as usize * each, &x.data, from as usize * each, rows as usize * each)?;
             }
         }
         Ok(())
@@ -395,7 +395,11 @@ impl RowCache {
     pub fn copy(&self, e: &Engine) -> io::Result<Option<Self>> {
         let Some((rows, slide)) = self.slide.copy(self.tokens) else { return Ok(None) };
         let mut new = Self::with(e, &self.shape, rows.max(1), slide)?;
-        self.copy_rows(e, &new, self.tokens - rows, rows)?;
+        let sink = self.slide.sink().min(rows);
+        if sink > 0 {
+            self.copy_rows(e, &new, 0, 0, sink)?;
+        }
+        self.copy_rows(e, &new, sink, self.tokens - (rows - sink), rows - sink)?;
         (new.tokens, new.base) = (rows, rows);
         Ok(Some(new))
     }
@@ -433,10 +437,14 @@ impl RowCache {
         self.slide.found(at.gone, at.rows);
         Ok(())
     }
-    /// Moves to new memory, without the first `drop` rows.
-    fn resize(&mut self, e: &Engine, drop: u32, capacity: u32) -> io::Result<()> {
+    /// Moves to new memory, preserving `[0..sink]` and skipping `drop` rows after `sink`.
+    fn resize(&mut self, e: &Engine, sink: u32, drop: u32, capacity: u32) -> io::Result<()> {
         let (s, new) = (self.shape, Self::with(e, &self.shape, capacity, self.slide)?);
-        self.copy_rows(e, &new, drop, self.tokens - drop)?;
+        let sink = sink.min(self.tokens);
+        if sink > 0 {
+            self.copy_rows(e, &new, 0, 0, sink)?;
+        }
+        self.copy_rows(e, &new, sink, sink + drop, self.tokens - sink - drop)?;
         // Only caches that keep everything have an index.
         let index = (self.tokens / s.index_ratio) as usize * 4 * s.index_width as usize;
         if index > 0 {
@@ -454,11 +462,11 @@ impl RowCache {
     fn room(&mut self, e: &Engine, more: u32) -> io::Result<()> {
         match self.slide.room(self.tokens, more, self.capacity)? {
             Room::Enough => {}
-            Room::Shift(drop) => {
-                self.copy_rows(e, self, drop, self.tokens - drop)?;
+            Room::Shift { sink, drop } => {
+                self.copy_rows(e, self, sink, sink + drop, self.tokens - sink - drop)?;
                 self.forget(drop);
             }
-            Room::Move { drop, capacity } => self.resize(e, drop, capacity)?,
+            Room::Move { sink, drop, capacity } => self.resize(e, sink, drop, capacity)?,
         }
         Ok(())
     }
@@ -657,7 +665,7 @@ impl RowCache {
             Some(ops::Keys::List { .. }) => None,
         };
         if let Some(scores) = sheets.filter(|_| span.rows >= SHEET && !again) {
-            if (start + span.rows).min(s.window) > COLUMNS {
+            if (start + span.rows).min(s.effective_window()) > COLUMNS {
                 self.segments(e, span, start, q, scores, out)?;
                 return self.finish(e, span, out, None, holds);
             }
@@ -794,7 +802,7 @@ impl RowCache {
                     let weights = e.output((n * cols) as usize)?;
                     e.0.run(Op::Matmul { w: &keys.0, from: 0, kind: 0, cols: s.head, height: cols, x: &part.0, y: &weights.0, rows: n })?;
                     let at = i * heads + first * sharing;
-                    e.0.run(Op::AttendWeights { s: &weights.0, sparse, heads: sharing, cols, start, first, rows, window: s.window, part: Some((from, &ends.0, at)) })?;
+                    e.0.run(Op::AttendWeights { s: &weights.0, sparse, heads: sharing, cols, start, first, rows, window: s.effective_window(), part: Some((from, &ends.0, at)) })?;
                     e.0.run(Op::Matmul { w: &values.0, from: 0, kind: 0, cols, height: s.head, x: &weights.0, y: &part.0, rows: n })?;
                     e.0.copy_part(&sums.0, 4 * at as usize * s.head as usize, &part.0, 0, size)?;
                     first += rows;
@@ -1178,7 +1186,7 @@ mod tests {
         let formats = crate::cpu::kv::pair(pair).unwrap();
         let s = AttentionShape {
             heads: 16, kv_heads: 1, head: 256, index_width: 128, index_heads: 2,
-            index_top: 129, index_ratio: 1, window: u32::MAX, formats,
+            index_top: 129, index_ratio: 1, window: u32::MAX, sink: 0, formats,
         };
         let n = 34_000;
         let mut seed = 907u32;
@@ -1630,7 +1638,7 @@ mod tests {
             let index = ratio > 0;
             let s = AttentionShape {
                 heads: 8, kv_heads: 2, head: 64, index_heads: 2 * u32::from(index), index_width: 128 * u32::from(index),
-                index_top: if index { 100 } else { u32::MAX }, index_ratio: ratio.max(1), window, formats: format,
+                index_top: if index { 100 } else { u32::MAX }, index_ratio: ratio.max(1), window, sink: 0, formats: format,
             };
             let base = if index { n / ratio * ratio } else { n };
             let kept = Kept {
@@ -1717,7 +1725,7 @@ mod tests {
             // With 16 heads, eight or more of them share a key head.
             let count = if wide == 128 { 16 } else { 4 };
             let s = AttentionShape {
-                heads: count, kv_heads, head, index_heads: 2, index_width: wide, index_top: top, index_ratio: 1, window: u32::MAX, formats,
+                heads: count, kv_heads, head, index_heads: 2, index_width: wide, index_top: top, index_ratio: 1, window: u32::MAX, sink: 0, formats,
             };
             let (mut a, mut b) = (Cpu.cache(&s, 400).unwrap(), gpu.cache(&s, 400).unwrap());
             let mut start = 0;
@@ -1771,7 +1779,7 @@ mod tests {
         // Tokens that the sequences have before: some with sparse attention, some without.
         let before = [3u32, 700, 90, 41, 1, 300, 39, 1100];
         for (kv_heads, head, formats) in [(2, 64, "f32"), (1, 128, "q8"), (4, 128, "q8"), (1, 256, "f32"), (2, 32, "q8"), (1, 128, "f16"), (2, 256, "f16")] {
-            let s = AttentionShape { heads: 16, kv_heads, head, index_heads: 2, index_width: 32, index_top: 40, index_ratio: 1, window: u32::MAX, formats: crate::cpu::kv::pair(formats).unwrap() };
+            let s = AttentionShape { heads: 16, kv_heads, head, index_heads: 2, index_width: 32, index_top: 40, index_ratio: 1, window: u32::MAX, sink: 0, formats: crate::cpu::kv::pair(formats).unwrap() };
             for rows in passes {
                 let mut pass = |n: usize| {
                     let (h, kv) = ((16 * head) as usize, (head * kv_heads) as usize);

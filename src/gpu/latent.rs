@@ -81,23 +81,27 @@ impl<D: Device> LatentCache<D> {
         if capacity <= self.capacity {
             Ok(())
         } else {
-            self.resize(e, 0, capacity)
+            self.resize(e, 0, 0, capacity)
         }
     }
     /// The rows from `from` on, so many, become the first of `to`.
-    fn copy_rows(&self, e: &Engine<D>, to: &Self, from: u32, rows: u32) -> io::Result<()> {
+    fn copy_rows(&self, e: &Engine<D>, to: &Self, dst: u32, from: u32, rows: u32) -> io::Result<()> {
         let each = self.pieces() as usize * self.rows.stride();
         if rows == 0 {
             Ok(())
         } else {
-            e.0.copy_part(&to.rows.data, 0, &self.rows.data, from as usize * each, rows as usize * each)
+            e.0.copy_part(&to.rows.data, dst as usize * each, &self.rows.data, from as usize * each, rows as usize * each)
         }
     }
     /// What a mark needs of a cache that forgets.
     pub fn copy(&self, e: &Engine<D>) -> io::Result<Option<Self>> {
         let Some((rows, slide)) = self.slide.copy(self.tokens) else { return Ok(None) };
         let mut new = Self::with(e, &self.shape, rows.max(1), slide)?;
-        self.copy_rows(e, &new, self.tokens - rows, rows)?;
+        let sink = self.slide.sink().min(rows);
+        if sink > 0 {
+            self.copy_rows(e, &new, 0, 0, sink)?;
+        }
+        self.copy_rows(e, &new, sink, self.tokens - (rows - sink), rows - sink)?;
         new.tokens = rows;
         Ok(Some(new))
     }
@@ -140,10 +144,14 @@ impl<D: Device> LatentCache<D> {
         self.slide.found(at.gone, at.rows);
         Ok(())
     }
-    /// Moves to new memory, without the first `drop` rows.
-    fn resize(&mut self, e: &Engine<D>, drop: u32, capacity: u32) -> io::Result<()> {
+    /// Moves to new memory, preserving `[0..sink]` and skipping `drop` rows after `sink`.
+    fn resize(&mut self, e: &Engine<D>, sink: u32, drop: u32, capacity: u32) -> io::Result<()> {
         let new = Self::with(e, &self.shape, capacity, self.slide)?;
-        self.copy_rows(e, &new, drop, self.tokens - drop)?;
+        let sink = sink.min(self.tokens);
+        if sink > 0 {
+            self.copy_rows(e, &new, 0, 0, sink)?;
+        }
+        self.copy_rows(e, &new, sink, sink + drop, self.tokens - sink - drop)?;
         if let (Some(to), Some(from), Some(i)) = (&new.keys, &self.keys, self.shape.index) {
             let bytes = (self.tokens / i.ratio) as usize * 4 * i.width as usize;
             if bytes > 0 {
@@ -161,11 +169,11 @@ impl<D: Device> LatentCache<D> {
     fn room(&mut self, e: &Engine<D>, more: u32) -> io::Result<()> {
         match self.slide.room(self.tokens, more, self.capacity)? {
             Room::Enough => {}
-            Room::Shift(drop) => {
-                self.copy_rows(e, self, drop, self.tokens - drop)?;
+            Room::Shift { sink, drop } => {
+                self.copy_rows(e, self, sink, sink + drop, self.tokens - sink - drop)?;
                 self.forget(drop);
             }
-            Room::Move { drop, capacity } => self.resize(e, drop, capacity)?,
+            Room::Move { sink, drop, capacity } => self.resize(e, sink, drop, capacity)?,
         }
         Ok(())
     }

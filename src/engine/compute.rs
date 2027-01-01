@@ -375,17 +375,32 @@ pub struct AttentionShape {
     pub index_ratio: u32,
     /// The most tokens that a token reads, itself included. Only for attention without an index.
     pub window: u32,
+    /// Attention-sink tokens pinned at `[0..sink]` when `window < u32::MAX` (0 = plain sliding window).
+    pub sink: u32,
     /// How keys and values are kept.
     pub formats: (Format, Format),
 }
 impl AttentionShape {
     /// Attention without an index.
     pub fn dense(heads: u32, kv_heads: u32, head: u32, window: u32, formats: (Format, Format)) -> Self {
-        Self { heads, kv_heads, head, index_heads: 0, index_width: 0, index_top: u32::MAX, index_ratio: 1, window, formats }
+        Self { heads, kv_heads, head, index_heads: 0, index_width: 0, index_top: u32::MAX, index_ratio: 1, window, sink: 0, formats }
+    }
+    /// Apply an optional attention-sink sliding window (training-free KV cap).
+    pub fn with_window(mut self, window: u32, sink: u32) -> Self {
+        if window < self.window && self.index_width == 0 {
+            self.window = window;
+            self.sink = sink.min(window.saturating_sub(1));
+        }
+        self
     }
     /// The first token that the last of `tokens` reads.
+    /// With attention sinks (`sink > 0`), the cache itself holds `[0..sink]` + the sliding window, so attention reads from `0`.
     pub fn first(&self, tokens: u32) -> u32 {
-        tokens.saturating_sub(self.window)
+        if self.sink > 0 { 0 } else { tokens.saturating_sub(self.window) }
+    }
+    /// Kernel attention window: `u32::MAX` when `sink > 0` so `[0..sink]` sinks are never masked out.
+    pub fn effective_window(&self) -> u32 {
+        if self.sink > 0 { u32::MAX } else { self.window }
     }
     /// Whether the kernels can do it.
     pub fn fits(&self) -> bool {
