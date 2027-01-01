@@ -253,12 +253,18 @@ impl<C: Compute> Draft<C> {
         while self.live && (self.seq.tokens() as usize) < to {
             let at = self.seq.tokens() as usize;
             let (rows, n) = self.bundle(o)?;
-            let use_now = n.min(to - at);
+            // Bound draft-network prefill chunks to 512 rows so a long prompt chunk (1536-4096 rows)
+            // does not spike scratch VRAM and OOM-disable `d.live` at large contexts (e.g. 200k).
+            let use_now = n.min(to - at).min(512);
             let (now, w) = (o.part(&rows, 0, use_now * net.width())?, net.width());
             if use_now < n {
                 self.known.push_front((o.part(&rows, use_now * w, (n - use_now) * w)?, n - use_now));
             }
-            net.read(o, &mut self.seq, &now, &text[at + 1..=at + use_now])?;
+            if let Err(e) = net.read(o, &mut self.seq, &now, &text[at + 1..=at + use_now]) {
+                // Keep unconsumed hidden rows at the front so an OOM recovery retry can resume cleanly.
+                self.known.push_front((now, use_now));
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -286,10 +292,15 @@ impl<C: Compute> Draft<C> {
 impl<C: Compute, M: Decoder<C>> Text<C, M> {
     pub fn new(model: Rc<M>, options: Options) -> Result<Self> {
         let net = model.drafting().filter(|_| options.drafts > 0);
-        let size = model.sequence_bytes(options.context) + net.map_or(0, |net| net.sequence_bytes(options.context));
-        model.room(size)?;
+        model.room(model.sequence_bytes(options.context))?;
         let seq = model.sequence(options.context)?;
-        let draft = net.map(|net| Draft::new(model.compute(), net, &options, options.context)).transpose()?;
+        // Request room for the draft sequence *after* `model.sequence` allocates its fixed recurrent state.
+        let draft = net
+            .map(|net| {
+                model.room(net.sequence_bytes(options.context))?;
+                Draft::new(model.compute(), net, &options, options.context)
+            })
+            .transpose()?;
         Ok(Self::with(model, options, seq, draft, None))
     }
     fn with(model: Rc<M>, options: Options, seq: Sequence<C>, draft: Option<Draft<C>>, share: Option<(Rc<Share>, usize)>) -> Self {
@@ -348,7 +359,7 @@ impl<C: Compute, M: Decoder<C>> Text<C, M> {
             if let (Some(d), Some(net)) = (&mut self.draft, model.drafting()) {
                 if let Err(e) = d.follow(model.compute(), net, self.seq.text()) {
                     if e.kind() == io::ErrorKind::OutOfMemory {
-                        let _ = model.room(192 << 20);
+                        let _ = model.room(256 << 20);
                         if d.follow(model.compute(), net, self.seq.text()).is_err() {
                             d.live = false;
                             d.known.clear();
@@ -702,7 +713,18 @@ impl<C: Compute, M: Decoder<C>> Text<C, M> {
         }
         if let Some(block) = net.block() {
             if tokens - d.seq.tokens() as usize > WAIT {
-                d.commit(o, net, self.seq.text(), tokens - 1)?;
+                if let Err(e) = d.commit(o, net, self.seq.text(), tokens - 1) {
+            if e.kind() == io::ErrorKind::OutOfMemory {
+                let _ = model.room(256 << 20);
+                if d.commit(o, net, self.seq.text(), tokens - 1).is_err() {
+                    d.live = false;
+                    d.known.clear();
+                    return Ok(vec![]);
+                }
+            } else {
+                return Err(e);
+            }
+        }
             }
             let (at, (rows, n)) = (d.seq.tokens() as usize, d.bundle(o)?);
             if at + n != tokens {
@@ -719,7 +741,18 @@ impl<C: Compute, M: Decoder<C>> Text<C, M> {
             let n = d.costs.best(all.iter().map(|g| g.1));
             return Ok(all[..n].iter().map(|g| g.0).collect());
         }
-        d.commit(o, net, self.seq.text(), tokens - 1)?;
+        if let Err(e) = d.commit(o, net, self.seq.text(), tokens - 1) {
+            if e.kind() == io::ErrorKind::OutOfMemory {
+                let _ = model.room(256 << 20);
+                if d.commit(o, net, self.seq.text(), tokens - 1).is_err() {
+                    d.live = false;
+                    d.known.clear();
+                    return Ok(vec![]);
+                }
+            } else {
+                return Err(e);
+            }
+        }
         let (mut hidden, _) = d.known.pop_front().ok_or_else(|| io::Error::other("a hidden row is missing"))?;
         let (mut token, mut out) = (last, vec![]);
         d.seq.tentative = true;

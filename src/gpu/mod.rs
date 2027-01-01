@@ -22,6 +22,7 @@ mod layers;
 mod image;
 mod latent;
 mod state;
+pub mod peer;
 mod team;
 
 #[cfg(backend = "cuda")]
@@ -31,6 +32,7 @@ pub mod vulkan;
 
 pub use cache::RotaryLayout;
 pub use device::{Buffer, Device};
+pub use peer::{PeerLink, PeerMode};
 pub use standard::{
     Layer, Residual, Stats, Transform, attention, attention_on, feed_forward, feed_forward_on,
     multiply, multiply_on, stage, stage_on, transform, transform_on,

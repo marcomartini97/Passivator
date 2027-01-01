@@ -100,6 +100,9 @@ impl super::Device for Device {
     fn open(ordinal: i32) -> io::Result<Rc<Self>> {
         Device::open(ordinal)
     }
+    fn peer_mode(_a: &Rc<Self>, _b: &Rc<Self>) -> super::peer::PeerMode {
+        super::peer::PeerMode::Direct
+    }
     fn readable(kind: u32) -> bool {
         readable(kind)
     }

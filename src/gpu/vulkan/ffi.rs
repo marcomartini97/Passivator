@@ -39,6 +39,15 @@ info!(1000225001, RequiredSubgroupSize { size: u32 });
 info!(1000225002, SubgroupSizeFeatures { control: u32, full_subgroups: u32 });
 info!(1000257000, AddressFeatures { address: u32, replay: u32, devices: u32 });
 info!(1000060000, AllocationFlags { flags: u32, devices: u32 });
+info!(1000060003, DeviceGroupBeginInfo { device_mask: u32 });
+info!(1000070000, PhysicalDeviceGroupProperties { count: u32, devices: [Handle; 32], subset: u32 });
+info!(1000070001, DeviceGroupDeviceCreateInfo { count: u32, devices: *const Handle });
+const _: () = {
+    assert!(std::mem::offset_of!(PhysicalDeviceGroupProperties, devices) == 24);
+    assert!(size_of::<PhysicalDeviceGroupProperties>() == 288);
+    assert!(size_of::<DeviceGroupDeviceCreateInfo>() == 32);
+    assert!(size_of::<DeviceGroupBeginInfo>() == 24);
+};
 info!(1000244001, AddressInfo { buffer: Handle });
 info!(1000280000, DotProductFeatures { enabled: u32 });
 info!(1000506000, CoopMatrixFeatures { coop: u32, robust: u32 });
@@ -123,6 +132,9 @@ unsafe extern "system" {
     pub fn vkCreateInstance(info: &InstanceInfo, allocator: Ptr, instance: &mut Handle) -> i32;
     pub fn vkGetInstanceProcAddr(instance: Handle, name: *const c_char) -> Handle;
     pub fn vkEnumeratePhysicalDevices(instance: Handle, count: &mut u32, devices: *mut Handle) -> i32;
+    pub fn vkEnumeratePhysicalDeviceGroups(instance: Handle, count: &mut u32, groups: *mut PhysicalDeviceGroupProperties) -> i32;
+    pub fn vkGetDeviceGroupPeerMemoryFeatures(device: Handle, heap_index: u32, local_device_index: u32, remote_device_index: u32, features: &mut u32);
+    pub fn vkCmdSetDeviceMask(cmd: Handle, device_mask: u32);
     pub fn vkGetPhysicalDeviceFeatures2(physical: Handle, features: *mut Features2);
     pub fn vkGetPhysicalDeviceProperties2(physical: Handle, props: *mut Properties2);
     pub fn vkGetPhysicalDeviceProperties(physical: Handle, props: &mut Properties);

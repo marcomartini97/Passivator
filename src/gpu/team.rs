@@ -3,8 +3,9 @@
 //! (e.g. CUDA + Vulkan) via [`ShardDevice`](super::registry::ShardDevice).
 use super::{
     DefaultDevice,
-    device::{Buffer, Device},
+    device::Device,
     layers::{Linear, product},
+    peer::PeerLink,
     profile::Spent,
     registry::{BackendKind, DeviceSpec, ShardDevice, ShardWeight, open_shard},
     standard::{Engine, Vector, Weight, rows},
@@ -25,10 +26,8 @@ pub(crate) struct Member<D: Device> {
     engine: Engine<D>,
     ordinal: i32,
     limited: bool,
-    /// On the first GPU: the input is there, and the memory for the results.
-    ready: D::Event,
-    /// On this one: the results have arrived.
-    over: D::Event,
+    /// Common intra-GPU communication link (CUDA peer-copy or Vulkan `VK_KHR_device_group`).
+    link: PeerLink<D>,
 }
 /// The rows of a matrix that another same-backend GPU has.
 pub(crate) struct Share<D: Device> {
@@ -104,31 +103,37 @@ impl<D: Device> Team<D> {
         if !shares.iter().all(|s| s.is_finite() && *s >= 0.0) || shares[0] == 0.0 {
             return Err(bad("shares cannot be negative, and the first GPU needs one"));
         }
-        let open = |spec: DeviceSpec| {
-            let e = Engine::<D>::new(spec.ordinal)?;
-            spec.limit.into_iter().for_each(|n| e.0.limit(n));
-            Ok::<_, io::Error>(e)
-        };
-        let first = open(first_spec)?;
-        let mut others = Vec::new();
-        let mut remotes = Vec::new();
-        let mut ordered_shares = vec![shares[0]];
-        let mut remote_shares = Vec::new();
+        let mut same_specs = vec![(first_spec, shares[0])];
+        let mut remote_specs = Vec::new();
         for (&spec, &share) in rest.iter().zip(&shares[1..]) {
             if let Some(other) = spec.backend.filter(|&b| b != primary) {
-                let shard = open_shard(other, spec.ordinal)?;
-                spec.limit.into_iter().for_each(|n| shard.limit(n));
-                remotes.push(shard);
-                remote_shares.push(share);
+                remote_specs.push((other, spec, share));
             } else {
-                let engine = open(spec)?;
-                let m = Member { ready: first.0.event()?, over: engine.0.event()?, engine, ordinal: spec.ordinal, limited: spec.limit.is_some() };
-                m.probe(&first)?;
-                others.push(Rc::new(m));
-                ordered_shares.push(share);
+                same_specs.push((spec, share));
             }
         }
-        ordered_shares.extend(remote_shares);
+        let ordinals: Vec<i32> = same_specs.iter().map(|(s, _)| s.ordinal).collect();
+        let opened = D::open_group(&ordinals)?;
+        let mut engines = opened.into_iter().zip(&same_specs).map(|(dev, (spec, _))| {
+            let e = Engine::<D>(dev);
+            spec.limit.into_iter().for_each(|n| e.0.limit(n));
+            e
+        });
+        let first = engines.next().ok_or_else(|| bad("no GPU"))?;
+        let mut others = Vec::new();
+        let mut ordered_shares = vec![shares[0]];
+        for (engine, &(spec, share)) in engines.zip(&same_specs[1..]) {
+            let link = PeerLink::open(&first, &engine, spec.ordinal)?;
+            others.push(Rc::new(Member { engine, ordinal: spec.ordinal, limited: spec.limit.is_some(), link }));
+            ordered_shares.push(share);
+        }
+        let mut remotes = Vec::new();
+        for (other, spec, share) in remote_specs {
+            let shard = open_shard(other, spec.ordinal)?;
+            spec.limit.into_iter().for_each(|n| shard.limit(n));
+            remotes.push(shard);
+            ordered_shares.push(share);
+        }
         Ok(Self {
             first,
             ordinal: first_spec.ordinal,
@@ -186,15 +191,8 @@ impl<D: Device> Team<D> {
         self.limited = new_lim;
         self.others.clear();
         for (engine, ordinal, limited) in peer_specs.drain(..) {
-            let m = Member {
-                ready: self.first.0.event()?,
-                over: engine.0.event()?,
-                engine,
-                ordinal,
-                limited,
-            };
-            m.probe(&self.first)?;
-            self.others.push(Rc::new(m));
+            let link = PeerLink::open(&self.first, &engine, ordinal)?;
+            self.others.push(Rc::new(Member { engine, ordinal, limited, link }));
         }
         if self.split.shares.len() > peer_idx + 1 {
             self.split.shares.swap(0, peer_idx + 1);
@@ -286,9 +284,9 @@ impl<D: Device> Team<D> {
                 let w = D::matrix(&m.engine, raw.kind, raw.dims, raw.data)?;
                 let out = self.first.output(rows * batch as usize)?;
                 time(&mut || {
-                    self.first.0.mark(&m.ready)?;
+                    m.link.signal_ready(&self.first)?;
                     m.run("", x, batch, &[&w], std::slice::from_ref(&out))?;
-                    self.first.0.after(&m.over)?;
+                    m.link.wait_done(&self.first)?;
                     self.first.synchronize()
                 })
             };
@@ -484,24 +482,23 @@ impl<D: Device> Team<D> {
     ) -> io::Result<Vector<D>> {
         let m = &self.others[i - 1];
         let out = self.first.output(n)?;
-        self.first.0.mark(&m.ready)?;
+        m.link.signal_ready(&self.first)?;
         let go = || {
-            let d = &m.engine.0;
-            d.component(self.first.0.part());
-            d.after(&m.ready)?;
+            m.engine.0.component(self.first.0.part());
+            m.link.wait_ready(&m.engine)?;
             let mut near = Vec::with_capacity(N);
             for x in inputs {
-                near.push(m.near(x)?);
+                near.push(m.link.send(&m.engine, x)?);
             }
             let y = work(near.try_into().map_err(|_| bad("an input is missing"))?)?;
-            d.copy_between(&out.0, &y.0)?;
-            d.mark(&m.over)?;
-            self.first.0.after(&m.over)
+            m.link.recv(&m.engine, &out, &y)?;
+            m.link.signal_done(&m.engine)?;
+            m.link.wait_done(&self.first)
         };
         go().inspect_err(|_| drop(m.engine.synchronize()))?;
         Ok(out)
     }
-    /// Splits a prompt across same-backend peer `i` (prefix `n` rows via peer-copy)
+    /// Splits a prompt across same-backend peer `i` (prefix `n` rows via `PeerLink`)
     /// and the lead GPU (remaining suffix rows) so both execute in parallel.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn visit_split(
@@ -525,25 +522,76 @@ impl<D: Device> Team<D> {
         );
         let out = self.first.output(b)?;
         let sample = beside.wants_peer_sample(i);
-        self.first.0.mark(&m.ready)?;
+        m.link.signal_ready(&self.first)?;
         let start = std::time::Instant::now();
         let go = || {
-            let d = &m.engine.0;
-            d.component(self.first.0.part());
-            d.after(&m.ready)?;
-            let (s, x) = (m.near(&s_head)?, m.near(&x_head)?);
+            m.engine.0.component(self.first.0.part());
+            m.link.wait_ready(&m.engine)?;
+            let (s, x) = (m.link.send(&m.engine, &s_head)?, m.link.send(&m.engine, &x_head)?);
             let y = peer(all, s, x)?;
-            d.copy_between(&out.0, &y.0)?;
-            d.mark(&m.over)
+            m.link.recv(&m.engine, &out, &y)?;
+            m.link.signal_done(&m.engine)
         };
         go().inspect_err(|_| drop(m.engine.synchronize()))?;
         let suffix = local(all, s_tail, x_tail);
-        let local_secs = start.elapsed().as_secs_f64();
-        self.first.0.after(&m.over)?;
         if sample && suffix.is_ok() {
+            // Measure true GPU 0 completion before waiting on the peer so async GPU 0 launches
+            // do not under-report `local_secs` and starve the peer's share.
+            self.first.synchronize()?;
+            let local_secs = start.elapsed().as_secs_f64();
+            m.link.wait_done(&self.first)?;
             m.engine.synchronize()?;
             let total_secs = start.elapsed().as_secs_f64();
             beside.learn_peer(i, n, rows - n, local_secs, total_secs);
+        } else {
+            m.link.wait_done(&self.first)?;
+        }
+        let suffix = suffix?;
+        self.first.join(&[out, suffix])
+    }
+    /// Splits a pre-routed prompt across same-backend peer `i` (prefix `n` rows of `latent` via
+    /// `PeerLink`) and the lead GPU (remaining suffix rows). Because routing already ran once on
+    /// the lead GPU, `scores` never crosses the peer link and the peer launches asynchronously
+    /// without blocking the host before the lead starts its half.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn visit_split_latent(
+        &self,
+        i: usize,
+        beside: &Beside,
+        all: &mut crate::experts::routed::Experts,
+        latent: &Vector<D>,
+        n: usize,
+        peer: impl FnOnce(&mut crate::experts::routed::Experts, Vector<D>) -> io::Result<Vector<D>>,
+        local: impl FnOnce(&mut crate::experts::routed::Experts, Vector<D>) -> io::Result<Vector<D>>,
+    ) -> io::Result<Vector<D>> {
+        let m = &self.others[i - 1];
+        let rows = latent.elements() / all.routing.latent;
+        let b = n * all.routing.latent;
+        let x_head = self.first.part(latent, 0, b)?;
+        let x_tail = self.first.part(latent, b, latent.elements() - b)?;
+        let out = self.first.output(b)?;
+        let sample = beside.wants_peer_sample(i);
+        m.link.signal_ready(&self.first)?;
+        let start = std::time::Instant::now();
+        let go = || {
+            m.engine.0.component(self.first.0.part());
+            m.link.wait_ready(&m.engine)?;
+            let x = m.link.send(&m.engine, &x_head)?;
+            let y = peer(all, x)?;
+            m.link.recv(&m.engine, &out, &y)?;
+            m.link.signal_done(&m.engine)
+        };
+        go().inspect_err(|_| drop(m.engine.synchronize()))?;
+        let suffix = local(all, x_tail);
+        if sample && suffix.is_ok() {
+            self.first.synchronize()?;
+            let local_secs = start.elapsed().as_secs_f64();
+            m.link.wait_done(&self.first)?;
+            m.engine.synchronize()?;
+            let total_secs = start.elapsed().as_secs_f64();
+            beside.learn_peer(i, n, rows - n, local_secs, total_secs);
+        } else {
+            m.link.wait_done(&self.first)?;
         }
         let suffix = suffix?;
         self.first.join(&[out, suffix])
@@ -617,44 +665,13 @@ impl<D: Device> Member<D> {
         weights: &[&Weight<D>],
         results: &[Vector<D>],
     ) -> io::Result<()> {
-        let d = &self.engine.0;
-        d.component(part);
-        d.after(&self.ready)?;
-        for (y, to) in several(&self.engine, weights, &self.near(x)?, rows)?.iter().zip(results) {
-            d.copy_between(&to.0, &y.0)?;
+        self.engine.0.component(part);
+        self.link.wait_ready(&self.engine)?;
+        let x = self.link.send(&self.engine, x)?;
+        for (y, to) in several(&self.engine, weights, &x, rows)?.iter().zip(results) {
+            self.link.recv(&self.engine, to, y)?;
         }
-        d.mark(&self.over)
-    }
-    fn near(&self, x: &Vector<D>) -> io::Result<Vector<D>> {
-        let d = &self.engine.0;
-        let copy = || {
-            let b = Rc::new(d.allocate(x.0.size(), true)?);
-            d.copy_between(&b, &x.0)?;
-            Ok(b)
-        };
-        x.0.mirror(d, copy).map(Vector)
-    }
-    fn probe(&self, first: &Engine<D>) -> io::Result<()> {
-        let x: Vec<f32> = (0..5000).map(|i| i as f32).collect();
-        let (there, back, d) = (first.upload(&x)?, first.output(x.len())?, &self.engine.0);
-        let work = || {
-            first.0.mark(&self.ready)?;
-            d.after(&self.ready)?;
-            let near = d.allocate(there.0.size(), true)?;
-            d.copy_between(&near, &there.0)?;
-            d.copy_between(&back.0, &near)?;
-            d.sync()?;
-            first.download(&back)
-        };
-        let got = work();
-        if got.is_err() {
-            let _ = d.sync();
-        }
-        if got? == x {
-            Ok(())
-        } else {
-            Err(io::Error::other(format!("copies between the GPUs and GPU {} fail", self.ordinal)))
-        }
+        self.link.signal_done(&self.engine)
     }
 }
 fn several<D: Device>(e: &Engine<D>, ws: &[&Weight<D>], x: &Vector<D>, rows: u32) -> io::Result<Vec<Vector<D>>> {
@@ -681,11 +698,11 @@ pub(crate) fn products<D: Device>(all: &[&Linear<D>], e: &Engine<D>, x: &Vector<
     let host_x = if has_remote { Some(e.download(x)?) } else { None };
     let work = || {
         for t in &tasks {
-            e.0.mark(&t.member.ready)?;
+            t.member.link.signal_ready(e)?;
             t.member.run(e.0.part(), x, n, &t.weights, &t.results)?;
         }
         let own = several(e, &all.iter().map(|m| m.own()).collect::<Vec<_>>(), x, n)?;
-        tasks.iter().try_for_each(|t| e.0.after(&t.member.over))?;
+        tasks.iter().try_for_each(|t| t.member.link.wait_done(e))?;
         Ok(own)
     };
     let own = work().inspect_err(|_: &io::Error| {

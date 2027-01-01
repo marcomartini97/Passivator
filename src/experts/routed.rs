@@ -68,6 +68,31 @@ impl Form {
 /// The experts of a pass, each with the rows that use it and their weights.
 pub type Picks = BTreeMap<usize, Vec<(u32, f32)>>;
 
+/// Splits routed expert picks into rows `0..n` and rows `n..` (rebased to `0..`).
+/// Lets a multi-GPU team route once on the lead GPU and dispatch the peer's rows asynchronously
+/// without copying `scores` or stalling the host on a second routing download.
+pub(crate) fn split_picks(picks: &Picks, n: usize) -> (Picks, Picks) {
+    let n = n as u32;
+    let (mut head, mut tail) = (Picks::new(), Picks::new());
+    for (&id, rows) in picks {
+        let (mut h, mut t) = (Vec::new(), Vec::new());
+        for &(row, weight) in rows {
+            if row < n {
+                h.push((row, weight));
+            } else {
+                t.push((row - n, weight));
+            }
+        }
+        if !h.is_empty() {
+            head.insert(id, h);
+        }
+        if !t.is_empty() {
+            tail.insert(id, t);
+        }
+    }
+    (head, tail)
+}
+
 /// An expert, and the rows that use it with their weights.
 pub(crate) type Job<'a> = (usize, &'a [(u32, f32)]);
 

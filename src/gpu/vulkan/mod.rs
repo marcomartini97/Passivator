@@ -62,7 +62,7 @@ pub(crate) fn probe() -> Vec<super::registry::DeviceInfo> {
                 fp8: false,
                 timed: p.timed,
                 exl3: true,
-                peer_copy: false,
+                peer_copy: p.peer_copy,
             },
         })
         .collect()
@@ -89,6 +89,16 @@ impl super::Device for Device {
 
     fn open(ordinal: i32) -> io::Result<Rc<Self>> {
         Device::open(ordinal)
+    }
+    fn open_group(ordinals: &[i32]) -> io::Result<Vec<Rc<Self>>> {
+        Device::open_group(ordinals)
+    }
+    fn peer_mode(a: &Rc<Self>, b: &Rc<Self>) -> super::peer::PeerMode {
+        if a.same_group(b) {
+            super::peer::PeerMode::Direct
+        } else {
+            super::peer::PeerMode::Staged
+        }
     }
     fn readable(kind: u32) -> bool {
         readable(kind)
@@ -266,10 +276,7 @@ impl super::Device for Device {
         Ok(())
     }
     fn copy_between(&self, dst: &Buffer, src: &Buffer) -> io::Result<()> {
-        // Cross-device transfer via host staging.
-        let values = src.owner_read()?;
-        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        dst.owner_write(&bytes)
+        Device::copy_between(self, dst, src)
     }
     fn copy_columns(
         self: &Rc<Self>,

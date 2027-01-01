@@ -43,6 +43,15 @@ pub trait Device: Sized {
     const NAME: &'static str;
 
     fn open(ordinal: i32) -> io::Result<Rc<Self>>;
+    /// Opens several same-backend GPUs together so backends that require a shared logical
+    /// device for direct peer transfers (e.g. Vulkan `VK_KHR_device_group`) can group them.
+    fn open_group(ordinals: &[i32]) -> io::Result<Vec<Rc<Self>>> {
+        ordinals.iter().map(|&o| Self::open(o)).collect()
+    }
+    /// Whether transfers between `a` and `b` use direct peer copies or host staging.
+    fn peer_mode(_a: &Rc<Self>, _b: &Rc<Self>) -> super::peer::PeerMode {
+        super::peer::PeerMode::Staged
+    }
     fn readable(kind: u32) -> bool;
     fn bytes(kind: u32, dims: &[u64]) -> io::Result<u64> {
         crate::quant::blocks::bytes(kind, dims)

@@ -1038,10 +1038,17 @@ impl Compute for Cuda {
         }
         let seat = &self.seats[home];
         if let Some(n) = self.beside.peer_prefix(home, rows) {
-            return self.e.visit_split(
-                home, &self.beside, all, scores, latent, n,
-                |all, s, x| self.experts_on(seat, all, layer, bias, &s, &x, &mut || Ok(())),
-                |all, s, x| self.experts_on(&self.seats[0], all, layer, bias, &s, &x, during),
+            // Route once on the lead GPU (overlapped with `during`) so `scores` never crosses
+            // the peer link and the peer GPU launches its resident experts 100% asynchronously.
+            let (picks, counted) = self.route_on(&self.seats[0], all, layer, bias, scores, rows, during)?;
+            if !counted {
+                routed::count(&mut all.usage, layer, rows, &picks);
+            }
+            let (head_picks, tail_picks) = routed::split_picks(&picks, n);
+            return self.e.visit_split_latent(
+                home, &self.beside, all, latent, n,
+                |all, x| self.experts_with_picks(seat, all, layer, &x, &head_picks, None, true),
+                |all, x| self.experts_with_picks(&self.seats[0], all, layer, &x, &tail_picks, None, true),
             );
         }
         self.e.visit(home, [scores, latent], latent.elements(), |[scores, latent]| {
@@ -1333,6 +1340,32 @@ impl ExpertStore for Cuda {
 }
 
 impl Cuda {
+    /// Runs top-k expert routing on `seat` while executing `during` on the lead GPU.
+    #[allow(clippy::too_many_arguments)]
+    fn route_on(
+        &self,
+        seat: &Seat,
+        all: &mut Experts,
+        layer: usize,
+        bias: &[f32],
+        scores: &Vector,
+        rows: usize,
+        during: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<(routed::Picks, bool)> {
+        let e = &seat.e;
+        let gains = self.bias(seat, all.layers(), layer, bias)?;
+        let best = e.best(scores, gains.as_ref(), &all.routing)?;
+        let scores = if best.is_none() { Some(e.read_later(scores)?) } else { None };
+        during()?;
+        match (best, scores) {
+            (Some(best), _) => {
+                let (best, used) = (best.wait()?, all.routing.used);
+                let of = |(i, p): (usize, &[f32; 2])| ((i / used) as u32, p[0].to_bits() as usize, p[1]);
+                Ok((all.chosen(rows, best.as_chunks::<2>().0.iter().enumerate().map(of)), false))
+            }
+            (None, scores) => Ok((all.route(layer, bias, &scores.ok_or_else(|| bad("no scores"))?.wait()?), true)),
+        }
+    }
     /// `Compute::experts` on the GPU that has the layer, where `scores` and `latent` are. What `during` queues is on the first.
     #[allow(clippy::too_many_arguments)]
     fn experts_on(&self, seat: &Seat, all: &mut Experts, layer: usize, bias: &[f32], scores: &Vector, latent: &Vector, during: &mut dyn FnMut() -> Result<()>) -> Result<Vector> {
@@ -1371,6 +1404,22 @@ impl Cuda {
                 all.route(layer, bias, &scores.ok_or_else(|| bad("no scores"))?.wait()?)
             }
         };
+        self.experts_with_picks(seat, all, layer, latent, &picks, whole, counted)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn experts_with_picks(
+        &self,
+        seat: &Seat,
+        all: &mut Experts,
+        layer: usize,
+        latent: &Vector,
+        picks: &routed::Picks,
+        whole: Option<super::ops::Pending>,
+        counted: bool,
+    ) -> Result<Vector> {
+        let e = &seat.e;
+        let rows = latent.elements() / all.routing.latent;
+        let streamed = self.streamed.get() && rows == 1;
         let (usage, all) = (&mut all.usage, &all.stock);
         let (mut hits, mut misses) = (Vec::new(), Vec::new());
         let mut resident = Vec::new();

@@ -112,9 +112,39 @@ impl Drop for Signal {
     }
 }
 
+/// Shared logical `VkDevice` and pipeline infrastructure owned by a `VK_KHR_device_group`.
+struct SharedDevice {
+    device: Handle,
+    compiled: Handle,
+    layout: Handle,
+    set_layout: Handle,
+    /// True when the driver advertises direct peer copy across all devices in this group.
+    peer_copy: bool,
+}
+impl Drop for SharedDevice {
+    fn drop(&mut self) {
+        // SAFETY: every `Context` (and all its pipelines, batches, and buffers) in the group
+        // has already dropped before this last `Rc<SharedDevice>`.
+        unsafe {
+            if !self.device.is_null() {
+                vkDestroyPipelineCache(self.device, self.compiled, null());
+                vkDestroyPipelineLayout(self.device, self.layout, null());
+                vkDestroyDescriptorSetLayout(self.device, self.set_layout, null());
+                vkDestroyDevice(self.device, null());
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Context {
     device: Handle,
+    /// Shared logical device when opened as part of a `VK_KHR_device_group`.
+    group: Option<Rc<SharedDevice>>,
+    /// Index inside the `VK_KHR_device_group` (0 for standalone devices).
+    device_index: u32,
+    /// Non-zero bitmask `1 << device_index` when part of a `VK_KHR_device_group`; 0 when standalone.
+    device_mask: u32,
     lane: Lane,
     /// A queue that only copies, beside the kernels, if the device has one.
     beside: Option<Lane>,
@@ -156,11 +186,34 @@ pub(super) struct Probe {
     pub name: String,
     pub total_bytes: u64,
     pub timed: bool,
+    /// Whether this device belongs to a multi-GPU `VK_KHR_device_group`.
+    pub peer_copy: bool,
+}
+
+/// Lists all Vulkan physical device groups (`VK_KHR_device_group` / Vulkan 1.1 core).
+fn physical_device_groups(inst: Handle) -> Vec<Vec<Handle>> {
+    let mut count = 0u32;
+    // SAFETY: `inst` is a live VkInstance; two-call pattern uses the advertised group count.
+    unsafe {
+        if vkEnumeratePhysicalDeviceGroups(inst, &mut count, null_mut()) != 0 || count == 0 {
+            return vec![];
+        }
+        let mut groups = vec![PhysicalDeviceGroupProperties::new(); count as usize];
+        if vkEnumeratePhysicalDeviceGroups(inst, &mut count, groups.as_mut_ptr()) != 0 {
+            return vec![];
+        }
+        groups.truncate(count as usize);
+        groups
+            .into_iter()
+            .map(|g| g.devices[..(g.count as usize).min(g.devices.len())].to_vec())
+            .collect()
+    }
 }
 
 /// Lists all Vulkan devices with a compute queue. Returns empty if no Vulkan loader or device is present.
 pub(super) fn enumerate() -> Vec<Probe> {
     let Ok(instance) = instance() else { return vec![] };
+    let groups = physical_device_groups(instance);
     let mut count = 0u32;
     // SAFETY: `instance` is valid; two-call pattern uses the advertised device count.
     let list = unsafe {
@@ -199,11 +252,13 @@ pub(super) fn enumerate() -> Vec<Probe> {
                 .unwrap_or(0);
             let name = props.name.as_flattened().split(|&b| b == 0).next().unwrap_or_default();
             let name = String::from_utf8_lossy(name).trim().to_owned();
+            let peer_copy = groups.iter().any(|g| g.len() > 1 && g.contains(&physical));
             out.push(Probe {
                 ordinal: index as i32,
                 name: if name.is_empty() { format!("Vulkan device {index}") } else { name },
                 total_bytes,
                 timed: family.timestamp_bits != 0,
+                peer_copy,
             });
         }
     }
@@ -211,10 +266,126 @@ pub(super) fn enumerate() -> Vec<Probe> {
 }
 
 impl Context {
+    fn same_group(&self, other: &Self) -> bool {
+        matches!((&self.group, &other.group), (Some(a), Some(b)) if Rc::ptr_eq(a, b) && a.peer_copy)
+    }
+
+    /// Opens several Vulkan ordinals together, grouping any that share a `VK_KHR_device_group`
+    /// into one shared logical `VkDevice` for direct GPU-to-GPU peer copies.
+    fn open_group(ordinals: &[i32]) -> io::Result<Vec<Rc<Self>>> {
+        if ordinals.len() <= 1 {
+            return ordinals.iter().map(|&o| Self::open(o)).collect();
+        }
+        let inst = instance()?;
+        let mut count = 0u32;
+        // SAFETY: `inst` is a live VkInstance; two-call pattern enumerates physical devices.
+        let list = unsafe {
+            check(vkEnumeratePhysicalDevices(inst, &mut count, null_mut()))?;
+            let mut list = vec![null_mut(); count as usize];
+            check(vkEnumeratePhysicalDevices(inst, &mut count, list.as_mut_ptr()))?;
+            list.truncate(count as usize);
+            list
+        };
+        let groups = physical_device_groups(inst);
+        let mut result: Vec<Option<Rc<Self>>> = vec![None; ordinals.len()];
+        for group in groups.iter().filter(|g| g.len() > 1) {
+            let mut members: Vec<(usize, usize, Handle)> = Vec::new();
+            for (slot, &ord) in ordinals.iter().enumerate() {
+                if let Ok(idx) = usize::try_from(ord)
+                    && let Some(&phys) = list.get(idx)
+                    && let Some(pos) = group.iter().position(|&p| p == phys)
+                    && !members.iter().any(|&(_, gpos, _)| gpos == pos)
+                {
+                    members.push((slot, pos, phys));
+                }
+            }
+            if members.len() >= 2 {
+                let phys_list: Vec<Handle> = members.iter().map(|&(_, _, p)| p).collect();
+                if let Ok(ctxs) = Self::open_grouped(&phys_list) {
+                    for ((slot, _, _), ctx) in members.into_iter().zip(ctxs) {
+                        result[slot] = Some(ctx);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(ordinals.len());
+        for (slot, &ord) in ordinals.iter().enumerate() {
+            out.push(match result[slot].take() {
+                Some(ctx) => ctx,
+                None => Self::open(ord)?,
+            });
+        }
+        Ok(out)
+    }
+
+    fn open_grouped(physicals: &[Handle]) -> io::Result<Vec<Rc<Self>>> {
+        let mut first = Self::open_physical(physicals[0], Some(physicals))?;
+        // Check peer copy support across all pairs on the primary device-local heap.
+        let heap = (0..first.memory.heap_count)
+            .find(|&h| first.memory.heaps[h as usize].flags & 1 != 0)
+            .unwrap_or(0);
+        let mut peer_copy = true;
+        for a in 0..physicals.len() as u32 {
+            for b in 0..physicals.len() as u32 {
+                if a == b { continue; }
+                let mut features = 0u32;
+                // SAFETY: `first.device` is a live device-group logical device; `a`, `b`, `heap` are in range.
+                unsafe { vkGetDeviceGroupPeerMemoryFeatures(first.device, heap, a, b, &mut features); }
+                // VK_PEER_MEMORY_FEATURE_COPY_SRC_BIT (0x1) | VK_PEER_MEMORY_FEATURE_COPY_DST_BIT (0x2)
+                if features & 0x3 != 0x3 {
+                    peer_copy = false;
+                }
+            }
+        }
+        let shared = Rc::new(SharedDevice {
+            device: first.device,
+            compiled: first.compiled,
+            layout: first.layout,
+            set_layout: first.set_layout,
+            peer_copy,
+        });
+        first.group = Some(shared.clone());
+        first.device_index = 0;
+        first.device_mask = 1;
+        let mut out = Vec::with_capacity(physicals.len());
+        out.push(Rc::new(first));
+        for (idx, &phys) in physicals.iter().enumerate().skip(1) {
+            let mut c = Self::default();
+            c.device = shared.device;
+            c.compiled = shared.compiled;
+            c.layout = shared.layout;
+            c.set_layout = shared.set_layout;
+            c.group = Some(shared.clone());
+            c.device_index = idx as u32;
+            c.device_mask = 1u32 << idx;
+            c.lane = out[0].lane;
+            c.beside = out[0].beside;
+            c.families = out[0].families.clone();
+            c.shuffle = out[0].shuffle;
+            c.force_wave32 = out[0].force_wave32;
+            c.dot4 = out[0].dot4;
+            c.coop = out[0].coop;
+            c.address_of = out[0].address_of;
+            c.timestamp_bits = out[0].timestamp_bits;
+            c.nvidia = out[0].nvidia;
+            c.budget_device = if out[0].budget_device.is_null() { null_mut() } else { phys };
+            // SAFETY: `phys` is a live physical device belonging to this device group.
+            unsafe {
+                let mut props = Properties::default();
+                vkGetPhysicalDeviceProperties(phys, &mut props);
+                let name = props.name.as_flattened().split(|&b| b == 0).next().unwrap_or_default();
+                c.name = String::from_utf8_lossy(name).into_owned();
+                c.limits = props.limits;
+                vkGetPhysicalDeviceMemoryProperties(phys, &mut c.memory);
+            }
+            out.push(Rc::new(c));
+        }
+        Ok(out)
+    }
+
     fn open(ordinal: i32) -> io::Result<Rc<Self>> {
         let index = usize::try_from(ordinal).map_err(|_| io::Error::other("negative Vulkan device index"))?;
         let instance = instance()?;
-        let mut c = Self::default();
         let mut count = 0;
         // SAFETY: all output handles start null. The two enumeration calls use the
         // advertised capacity, and physical devices stay valid through the instance.
@@ -227,6 +398,13 @@ impl Context {
             check(vkEnumeratePhysicalDevices(instance, &mut count, list.as_mut_ptr()))?;
             *list[..count as usize].get(index).ok_or_else(|| io::Error::other("Vulkan device disappeared"))?
         };
+        Ok(Rc::new(Self::open_physical(physical, None)?))
+    }
+
+    fn open_physical(physical: Handle, group_devices: Option<&[Handle]>) -> io::Result<Self> {
+        let instance = instance()?;
+        let mut count = 0u32;
+        let mut c = Self::default();
 
         // SAFETY: the family list has room for count entries. We request one queue
         // from an advertised compute family with a live priority and no extensions.
@@ -378,6 +556,13 @@ impl Context {
             };
             let address = AddressFeatures { next, address: 1, ..AddressFeatures::new() };
             let next = if c.address_of.is_null() { next } else { std::ptr::from_ref(&address).cast() };
+            let group_info = group_devices.map(|devs| DeviceGroupDeviceCreateInfo {
+                next,
+                count: devs.len() as u32,
+                devices: devs.as_ptr(),
+                ..DeviceGroupDeviceCreateInfo::new()
+            });
+            let next = group_info.as_ref().map_or(next, |g| std::ptr::from_ref(g).cast());
             let info = DeviceInfo {
                 next,
                 count: queues.len() as u32,
@@ -408,7 +593,7 @@ impl Context {
             };
             c.layout = create(|p| vkCreatePipelineLayout(c.device, &layout, null(), p))?;
         }
-        Ok(Rc::new(c))
+        Ok(c)
     }
 
     /// The pipeline of a kernel, for the batch `serial`. The caller keeps it until that batch has ended.
@@ -491,13 +676,17 @@ impl Drop for Context {
     fn drop(&mut self) {
         // SAFETY: this is the last owner, after every batch and buffer. A failed
         // constructor only installs successful handles. Vulkan allows null children.
+        // When `self.group` is `Some`, `SharedDevice::drop` destroys the shared logical
+        // device once every `Context` in the group has cleared its pipelines and dropped.
         unsafe {
             if !self.device.is_null() {
                 self.pipelines.get_mut().clear();
-                vkDestroyPipelineCache(self.device, self.compiled, null());
-                vkDestroyPipelineLayout(self.device, self.layout, null());
-                vkDestroyDescriptorSetLayout(self.device, self.set_layout, null());
-                vkDestroyDevice(self.device, null());
+                if self.group.is_none() {
+                    vkDestroyPipelineCache(self.device, self.compiled, null());
+                    vkDestroyPipelineLayout(self.device, self.layout, null());
+                    vkDestroyDescriptorSetLayout(self.device, self.set_layout, null());
+                    vkDestroyDevice(self.device, null());
+                }
             }
         }
     }
@@ -541,10 +730,16 @@ impl Memory {
         if local > 0 && context.local_bytes.get().saturating_add(local) > context.most.get().unwrap_or(u64::MAX) {
             return Err(io::Error::new(io::ErrorKind::OutOfMemory, "Vulkan: out of the memory that --gpus allows"));
         }
-        // DEVICE_ADDRESS, which the buffers in it ask for.
-        let flags = AllocationFlags { flags: 2, ..AllocationFlags::new() };
-        let far = place == Place::Device && !context.address_of.is_null();
-        let info = AllocationInfo { size, index, next: if far { std::ptr::from_ref(&flags).cast() } else { null() }, ..AllocationInfo::new() };
+        // DEVICE_ADDRESS (0x2) when shaders read by address, plus DEVICE_MASK (0x1) inside a VK_KHR_device_group.
+        let mut flag_bits = 0u32;
+        if place == Place::Device && !context.address_of.is_null() {
+            flag_bits |= 2;
+        }
+        if context.device_mask != 0 {
+            flag_bits |= 1;
+        }
+        let flags = AllocationFlags { flags: flag_bits, devices: context.device_mask, ..AllocationFlags::new() };
+        let info = AllocationInfo { size, index, next: if flag_bits != 0 { std::ptr::from_ref(&flags).cast() } else { null() }, ..AllocationInfo::new() };
         // SAFETY: a live device and one of its memory types. The driver refuses sizes that it does not have.
         let handle = unsafe { create(|p| vkAllocateMemory(context.device, &info, null(), p))? };
         context.allocations.set(context.allocations.get() + 1);
@@ -814,12 +1009,18 @@ impl Batch {
 
     fn begin(&mut self) -> io::Result<()> {
         let d = self.context.device;
+        let group_begin = DeviceGroupBeginInfo { device_mask: self.context.device_mask, ..DeviceGroupBeginInfo::new() };
+        let begin_info = BeginInfo {
+            flags: 1,
+            next: if self.context.device_mask != 0 { std::ptr::from_ref(&group_begin).cast() } else { null() },
+            ..BeginInfo::new()
+        };
         // SAFETY: only new or completed batches are idle. Resetting the pool
         // returns the primary buffer to the initial state for another recording.
         unsafe {
             check(vkResetCommandPool(d, self.pool, 0))?;
             check(vkResetFences(d, 1, &self.fence))?;
-            check(vkBeginCommandBuffer(self.cmd, &BeginInfo { flags: 1, ..BeginInfo::new() }))?;
+            check(vkBeginCommandBuffer(self.cmd, &begin_info))?;
         }
         self.count = 0;
         self.used_sets = 0;
@@ -953,6 +1154,39 @@ impl Batch {
         self.held.extend([src.clone(), dst.clone()]);
         unsafe {
             vkCmdCopyBuffer(self.cmd, src.buffer, dst.buffer, 1, &region);
+            if let Some(query) = query {
+                vkCmdWriteTimestamp(self.cmd, 0x2000, self.queries, query + 1);
+            }
+        }
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Direct GPU-to-GPU copy inside a `VK_KHR_device_group` logical device using `vkCmdSetDeviceMask`.
+    fn copy_peer(
+        &mut self,
+        part: Option<&'static str>,
+        dst: &Rc<Block>,
+        src: &Rc<Block>,
+        size: usize,
+        dst_mask: u32,
+    ) -> io::Result<()> {
+        if size == 0 || size > dst.size || size > src.size || !size.is_multiple_of(4) {
+            return Err(io::Error::other("invalid Vulkan peer copy"));
+        }
+        let writes = [dst.buffer, ANY];
+        self.sync(&[src.buffer], &writes[..1 + usize::from(dst.place == Place::Device)], part.is_some());
+        let query = self.measure(part, "between GPUs", Work::Copy, size)?;
+        let region = CopyRegion { src: 0, dst: 0, size: size as u64 };
+        self.held.extend([src.clone(), dst.clone()]);
+        let own_mask = self.context.device_mask;
+        // SAFETY: `src` and `dst` belong to the same `VK_KHR_device_group` logical device whose
+        // peer memory features include COPY_SRC | COPY_DST; both blocks stay alive in `self.held`
+        // until the fence signals.
+        unsafe {
+            vkCmdSetDeviceMask(self.cmd, dst_mask);
+            vkCmdCopyBuffer(self.cmd, src.buffer, dst.buffer, 1, &region);
+            vkCmdSetDeviceMask(self.cmd, own_mask);
             if let Some(query) = query {
                 vkCmdWriteTimestamp(self.cmd, 0x2000, self.queries, query + 1);
             }
@@ -1314,9 +1548,8 @@ impl Drop for Buffer {
 }
 
 impl Device {
-    pub(super) fn open(ordinal: i32) -> io::Result<Rc<Self>> {
-        let context = Context::open(ordinal)?;
-        Ok(Rc::new(Self {
+    fn from_context(context: Rc<Context>) -> Rc<Self> {
+        Rc::new(Self {
             copies: context.beside.map(|lane| RefCell::new(Queue::new(context.clone(), lane))),
             queue: RefCell::new(Queue::new(context.clone(), context.lane)),
             context,
@@ -1328,7 +1561,44 @@ impl Device {
             stats: Cell::default(),
             part: Cell::new(""),
             timed: Cell::default(),
-        }))
+        })
+    }
+    pub(super) fn open(ordinal: i32) -> io::Result<Rc<Self>> {
+        Ok(Self::from_context(Context::open(ordinal)?))
+    }
+    pub(super) fn open_group(ordinals: &[i32]) -> io::Result<Vec<Rc<Self>>> {
+        Ok(Context::open_group(ordinals)?.into_iter().map(Self::from_context).collect())
+    }
+    /// True when `self` and `other` share a `VK_KHR_device_group` logical device with direct peer copy.
+    pub(super) fn same_group(&self, other: &Self) -> bool {
+        self.context.same_group(&other.context)
+    }
+    /// Copies `src` into `dst` across devices: uses direct `VK_KHR_device_group` peer copy when
+    /// both buffers belong to the same device group, falling back to host staging otherwise.
+    pub(super) fn copy_between(&self, dst: &Buffer, src: &Buffer) -> io::Result<()> {
+        if dst.size != src.size {
+            return Err(io::Error::other("copy between buffers of different sizes"));
+        }
+        if self.same_group(&dst.owner) && self.same_group(&src.owner) {
+            if !std::ptr::eq(&*src.owner, self) {
+                src.owner.sync()?;
+            }
+            dst.owner.invalidate_caches(dst.block.buffer);
+            let stamp = self.stamp();
+            {
+                let mut q = self.queue.borrow_mut();
+                let batch = q.record()?;
+                batch.copy_peer(stamp, &dst.block, &src.block, src.size, dst.owner.context.device_mask)?;
+            }
+            if !std::ptr::eq(&*dst.owner, self) {
+                self.sync()?;
+            }
+            return Ok(());
+        }
+        // Fallback when devices are not in the same Vulkan device group.
+        let values = src.owner_read()?;
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        dst.owner_write(&bytes)
     }
 
     /// Whether lanes of a subgroup of 32 can exchange values.
