@@ -198,10 +198,20 @@ impl Pace {
     }
 }
 
-/// Room to ask for when a text of up to `capacity` tokens needs `tokens`, the most first. Always some more than it needs: each
-/// time that it grows all of its cache moves, which must not happen for every token of a reply.
-fn sizes(tokens: u32, capacity: u32) -> impl Iterator<Item = u32> {
-    let more = std::iter::successors(Some(tokens / 4), |n| Some(n / 2)).take_while(|&n| n > FIRST).chain([FIRST]);
+/// Room to ask for when a text of up to `capacity` tokens needs `tokens`, the most first.
+/// Scales headroom down as shared KV `fillage_pct` rises so high-fillage growth prunes only
+/// the cold experts actually needed instead of over-allocating unused KV slack.
+fn sizes(tokens: u32, capacity: u32, fillage_pct: usize) -> impl Iterator<Item = u32> {
+    let slack = if fillage_pct >= 75 {
+        0
+    } else if fillage_pct >= 50 {
+        tokens / 16
+    } else {
+        tokens / 4
+    };
+    let more = std::iter::successors(Some(slack), |n| Some(n / 2))
+        .take_while(|&n| n > FIRST)
+        .chain([FIRST, 0]);
     more.map(move |n| tokens.saturating_add(n).checked_next_multiple_of(FIRST).unwrap_or(u32::MAX).min(capacity))
 }
 
@@ -863,7 +873,8 @@ impl<C: Compute, M: Decoder<C>> Text<C, M> {
             return Err(io::Error::other("the text is full"));
         };
         loop {
-            for size in sizes(tokens, self.seq.capacity()) {
+            let fillage_pct = share.used.get().saturating_mul(100) / share.limit.max(1);
+            for size in sizes(tokens, self.seq.capacity(), fillage_pct) {
                 if !self.take(self.bytes(&share, size, self.marks.len()))? {
                     continue;
                 }
@@ -974,14 +985,16 @@ mod tests {
         let (limit, mut held, mut moves) = (90000, 0, 0);
         for tokens in 80034.. {
             if tokens > held {
-                let Some(new) = sizes(tokens, 200000).find(|&n| n <= limit) else { break };
-                assert!(new >= tokens + FIRST);
+                let Some(new) = sizes(tokens, 200000, 0).find(|&n| n <= limit) else { break };
+                assert!(new >= tokens);
                 (held, moves) = (new, moves + 1);
             }
         }
         assert!(held > limit - 2 * FIRST && moves < 12, "{held} tokens after {moves} moves");
-        assert_eq!(sizes(80000, 200000).next(), Some(100096));
-        assert!(sizes(199990, 200000).chain(sizes(200000, 200000)).all(|n| n == 200000), "a whole context always fits");
+        assert_eq!(sizes(80000, 200000, 0).next(), Some(100096));
+        assert!(sizes(80000, 200000, 60).next().unwrap() < 90000, "mid fillage trims slack");
+        assert!(sizes(80000, 200000, 80).next().unwrap() <= 80000 + 2 * FIRST, "high fillage avoids over-allocation");
+        assert!(sizes(199990, 200000, 0).chain(sizes(200000, 200000, 80)).all(|n| n == 200000), "a whole context always fits");
     }
     #[test]
     fn a_network_has_to_pay_off() {

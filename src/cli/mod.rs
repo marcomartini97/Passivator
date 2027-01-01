@@ -282,9 +282,17 @@ fn texts<C: Gpu, M: Decoder<C>>(m: &Loaded<M>, f: &Flags, least: usize, or: usiz
     let none = m.model.experts().is_none();
     let free = || m.model.compute().space().map(|s| s[1] as usize);
     // On the CPU, experts will still fill their RAM, which leaves little of what is free now.
-    // On multi-GPU, keys and values live on the lead GPU, so budget from the lead's expert VRAM only.
+    // On GPU with experts, allow KV to dynamically grow by pruning coldest experts down to a
+    // hard 512 MiB pass-scratch floor (RESERVE + LEFT + min prompt scratch), never less than half.
+    const PASS_FLOOR: usize = 512 << 20;
     let lead_experts = m.model.compute().used().first().map_or_else(|| m.model.compute().resident().1, |u| u[1]);
-    let limit = if none { free()? / 2 } else if C::HOST { free()? / 8 } else { lead_experts / 2 };
+    let limit = if none {
+        free()? / 2
+    } else if C::HOST {
+        free()? / 8
+    } else {
+        lead_experts.saturating_sub(PASS_FLOOR).max(lead_experts / 2)
+    };
     eprintln!("{n} replies at a time, contexts of {context} tokens, up to {} MiB of keys and values", limit >> 20);
     Ok(Text::group(m.model.clone(), options, n, limit)?.into_iter().map(|t| m.aid(t)).collect())
 }
