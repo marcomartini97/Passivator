@@ -9,8 +9,9 @@ use super::{
 use crate::cpu::kv::Format;
 use std::io::Result;
 
-/// The most rows whose queries are there at a time. Those of a long prompt would fill the memory.
-const PART: usize = 64;
+/// The most rows whose queries are there at a time. Matches `MANY` (128) so tiled matmuls
+/// fill a full block without inflating prompt scratch memory.
+const PART: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LatentShape {
