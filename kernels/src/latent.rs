@@ -34,29 +34,39 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_head_products(
     let x_base = x.add((row0 * heads_u + head) * apart_u);
     let t_stride = heads_u * apart_u;
     let w = w.add((head * height_u + first) * stride as usize);
-    let (half, pair, blocks) = (lane / 16, lane % 16, cols as usize / 32);
+    let (group, quad, blocks) = (lane / 8, lane % 8, cols as usize / 32);
     let mut total = [[0f32; 4]; 8];
-    let mut b = half;
+    let mut b = group;
     while b < blocks {
-        let (mut w0, mut w1) = ([0f32; 4], [0f32; 4]);
+        let (mut w0, mut w1, mut w2, mut w3) = ([0f32; 4], [0f32; 4], [0f32; 4], [0f32; 4]);
         unrolled!(r < 4, {
             let (s, c) = eights(w.add(r * stride as usize), b, kind);
-            let code = *(c as *const u16).add(pair);
+            let code = if kind == 8 {
+                common::word(c.add(4 * quad))
+            } else {
+                *(c as *const u32).add(quad)
+            };
             let scale = common::half(s);
             w0[r] = scale * (code as u8 as i8) as f32;
             w1[r] = scale * ((code >> 8) as u8 as i8) as f32;
+            w2[r] = scale * ((code >> 16) as u8 as i8) as f32;
+            w3[r] = scale * ((code >> 24) as u8 as i8) as f32;
         });
-        let col = 32 * b + 2 * pair;
+        let col = 32 * b + 4 * quad;
         unrolled!(t < 8, {
             if t < count {
                 let v = x_base.add(t * t_stride + col);
-                let (v0, v1) = (*v, *v.add(1));
+                let [v0, v1, v2, v3] = if apart_u.is_multiple_of(4) {
+                    (*(v as *const Four)).0
+                } else {
+                    [*v, *v.add(1), *v.add(2), *v.add(3)]
+                };
                 unrolled!(r < 4, {
-                    total[t][r] += v0 * w0[r] + v1 * w1[r];
+                    total[t][r] += (v0 * w0[r] + v1 * w1[r]) + (v2 * w2[r] + v3 * w3[r]);
                 });
             }
         });
-        b += 2;
+        b += 4;
     }
     unrolled!(t < 8, {
         if t < count {

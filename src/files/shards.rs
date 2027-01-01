@@ -142,10 +142,17 @@ impl Shards {
         self.at.values().map(|(_, t)| t)
     }
     /// Bytes of all but the experts and the tables of tokens, which stay in RAM or are small. None without experts.
+    /// Accounts for large F32/BF16 dense matrices (> 1 MiB) that loaders quantize to Q8_0 in VRAM.
     pub fn dense(&self) -> Option<u64> {
         let experts = |t: &&Tensor| t.name.contains("_exps.");
         self.tensors().any(|t| experts(&t)).then(|| {
-            self.tensors().filter(|t| !experts(t) && !t.name.contains("token_embd")).map(|t| t.bytes).sum()
+            self.tensors().filter(|t| !experts(t) && !t.name.contains("token_embd")).map(|t| {
+                if matches!(t.kind, 0 | 30) && t.bytes > 1 << 20 {
+                    t.bytes / if t.kind == 0 { 64 } else { 32 } * 17
+                } else {
+                    t.bytes
+                }
+            }).sum()
         })
     }
     pub fn place_of(&self, name: &str) -> Result<(Matrix, &Tensor)> {

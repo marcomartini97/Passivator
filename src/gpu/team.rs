@@ -227,11 +227,11 @@ impl<D: Device> Team<D> {
             floor = floor.max(small * asym);
             shares.push(eff);
         }
-        // Compute whether dense weights exceed the lead GPU's comfortable budget (82% of free VRAM,
-        // leaving ~18% for KV cache, scratch, and staging — keeping dense matmuls off slower peers
+        // Compute whether dense weights exceed the lead GPU's comfortable budget (78% of free VRAM,
+        // leaving ~22% for KV cache, scratch, and staging — keeping dense matmuls off slower peers
         // whenever possible so peers can dedicate their VRAM to 100%-resident sparse experts).
         let free0 = self.free(0, false)? as f64;
-        let budget0 = free0 * 0.82;
+        let budget0 = free0 * 0.78;
         let need_share = dense.map_or(0.0, |d| {
             let d = d as f64;
             if d > budget0 && d > 0.0 {

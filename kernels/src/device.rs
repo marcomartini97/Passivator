@@ -631,8 +631,8 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_convolve(
     silu: u32,
 ) {
     // The first blocks alone read and write the history. More rows than that are cut into parts of `each`.
-    let (tiles, each) = (width.div_ceil(32), ((count - 1) * apart).max(64));
-    let (part, c) = (group_id() / tiles, group_id() % tiles * 32 + local_id());
+    let (tiles, each) = (width.div_ceil(256), ((count - 1) * apart).max(64));
+    let (part, c) = (group_id() / tiles, group_id() % tiles * 256 + local_id());
     if c >= width {
         return;
     }
@@ -643,13 +643,28 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_convolve(
     let input = |i: u32| {
         if i < reach { *h.add((i * total) as usize) } else { *x.add(((i - reach) * width + c) as usize) }
     };
-    let mut t = part * each;
-    while t < rows.min((part + 1) * each) {
-        *out.add((t * width + c) as usize) = portable::convolve(
-            Warp, Offset(count as usize), Offset(apart as usize), silu != 0,
-            |Offset(delta)| input(t + delta as u32), |Offset(j)| *w.add(j),
-        );
-        t += 1;
+    let (mut t, end) = (part * each, rows.min((part + 1) * each));
+    if count == 4 && apart == 1 && t < end {
+        let (w0, w1, w2, w3) = (*w, *w.add(1), *w.add(2), *w.add(3));
+        let (mut x0, mut x1, mut x2) = (input(t), input(t + 1), input(t + 2));
+        while t < end {
+            let x3 = input(t + 3);
+            let mut v = w0 * x0;
+            v += w1 * x1;
+            v += w2 * x2;
+            v += w3 * x3;
+            *out.add((t * width + c) as usize) = if silu != 0 { v * sigmoid(v) } else { v };
+            (x0, x1, x2) = (x1, x2, x3);
+            t += 1;
+        }
+    } else {
+        while t < end {
+            *out.add((t * width + c) as usize) = portable::convolve(
+                Warp, Offset(count as usize), Offset(apart as usize), silu != 0,
+                |Offset(delta)| input(t + delta as u32), |Offset(j)| *w.add(j),
+            );
+            t += 1;
+        }
     }
     if part > 0 {
         return;

@@ -685,7 +685,7 @@ impl Device {
                 blocks(&[count, apart, total])?;
                 let (x, o) = (skip(x, &[at, width]), skip(out, &[at, width]));
                 let (w, h, silu) = (taps.ptr, history.ptr, u32::from(silu));
-                unsafe { self.launch(Kernel::Convolve, blocks(&[rows.div_ceil(((count - 1) * apart).max(64)), width.div_ceil(32)])?, args![x, w, h, o, width, rows, total, offset, count, apart, silu]) }
+                unsafe { self.launch_warps(Kernel::Convolve, blocks(&[rows.div_ceil(((count - 1) * apart).max(64)), width.div_ceil(256)])?, 8, args![x, w, h, o, width, rows, total, offset, count, apart, silu]) }
             }
             Op::ConvolveFew { parts, taps, runs, count, apart, silu } => {
                 let (first, end) = self.run_rows(runs)?;
