@@ -140,10 +140,73 @@ impl<D: Device> Team<D> {
             calibration: None,
         })
     }
+    /// Choose which same-backend GPU is best suited as the lead (holding KV cache, activations,
+    /// dense weights, and the hot-expert cache) from `(gbps, free_vram_bytes)` pairs.
+    /// Prefers cards that fit `dense + 512 MiB` headroom; among cards that fit, the fastest wins.
+    fn choose_lead(candidates: &[(f64, usize)], dense: Option<u64>) -> usize {
+        if candidates.len() <= 1 {
+            return 0;
+        }
+        let need = dense.unwrap_or(0) as usize + (512 << 20);
+        let max_vram = candidates.iter().map(|&(_, v)| v).max().unwrap_or(1);
+        let score = |(gbps, vram): (f64, usize)| {
+            let fit = if dense.is_some() {
+                (vram as f64 / need.max(1) as f64).min(1.0)
+            } else {
+                (vram as f64 / max_vram.max(1) as f64).sqrt()
+            };
+            gbps * fit * fit
+        };
+        let base = score(candidates[0]);
+        let (best_i, best_s) = candidates.iter().enumerate()
+            .map(|(i, &c)| (i, score(c)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap_or((0, base));
+        // Keep the user's first GPU unless another card is >10% better.
+        if best_i > 0 && best_s > base * 1.10 { best_i } else { 0 }
+    }
+    /// Promote `self.others[peer_idx]` to become `self.first` (lead GPU), demoting the previous
+    /// lead into `self.others[peer_idx]` and re-probing peer links/events against the new lead.
+    fn promote_lead(&mut self, peer_idx: usize) -> io::Result<()> {
+        let old_first = self.first.clone();
+        let old_ord = self.ordinal;
+        let old_lim = self.limited;
+        let new_first = self.others[peer_idx].engine.clone();
+        let new_ord = self.others[peer_idx].ordinal;
+        let new_lim = self.others[peer_idx].limited;
+        let mut peer_specs: Vec<(Engine<D>, i32, bool)> = self.others.iter().enumerate().map(|(i, m)| {
+            if i == peer_idx {
+                (old_first.clone(), old_ord, old_lim)
+            } else {
+                (m.engine.clone(), m.ordinal, m.limited)
+            }
+        }).collect();
+        self.first = new_first;
+        self.ordinal = new_ord;
+        self.limited = new_lim;
+        self.others.clear();
+        for (engine, ordinal, limited) in peer_specs.drain(..) {
+            let m = Member {
+                ready: self.first.0.event()?,
+                over: engine.0.event()?,
+                engine,
+                ordinal,
+                limited,
+            };
+            m.probe(&self.first)?;
+            self.others.push(Rc::new(m));
+        }
+        if self.split.shares.len() > peer_idx + 1 {
+            self.split.shares.swap(0, peer_idx + 1);
+        }
+        Ok(())
+    }
     /// Measure each GPU's sustained matrix rate (both single-row decode and batched
     /// prefill) and peer round-trip floor across same-backend peers and cross-backend
-    /// remotes. When `dense` exceeds the lead GPU's comfortable budget (`2/3` of free VRAM),
-    /// offload only the minimum excess share onto peers while keeping small matrices on the lead.
+    /// remotes. Evaluates all same-backend GPUs first to promote the best card to lead
+    /// (for KV cache, dense weights, and hot experts). When `dense` exceeds the lead GPU's
+    /// comfortable budget (`78%` of free VRAM), offload only the minimum excess share onto
+    /// peers while keeping small matrices on the lead.
     pub(crate) fn tune_matrices(&mut self, dense: Option<u64>) -> io::Result<()> {
         if self.others.is_empty() && self.remotes.is_empty() { return Ok(()); }
         const COLS: usize = 4096;
@@ -171,6 +234,33 @@ impl<D: Device> Team<D> {
             samples.sort_by(f64::total_cmp);
             Ok(samples[3])
         };
+        // Evaluate every same-backend GPU standalone so the fastest capable card becomes lead
+        // (holding KV cache, activations, dense weights, and hot experts) even if not listed first.
+        let mut lead_note = None;
+        if !self.others.is_empty() {
+            let mut standalone = Vec::with_capacity(self.count());
+            for i in 0..self.count() {
+                let eng = self.engine(i);
+                let free = self.free(i, false)?;
+                let x = eng.upload(&input)?;
+                let raw = matrix(ROWS);
+                let w = D::matrix(eng, raw.kind, raw.dims, raw.data)?;
+                let s1 = time(&mut || {
+                    let _y = product(eng, &w, &x, 1)?;
+                    eng.synchronize()
+                })?;
+                let gbps = (ROWS * STRIDE) as f64 / s1 / 1e9;
+                standalone.push((gbps, free));
+            }
+            let best = Self::choose_lead(&standalone, dense);
+            if best > 0 {
+                let (gbps, free) = standalone[best];
+                self.promote_lead(best - 1)?;
+                let note = format!("Lead GPU selected: device {} ({gbps:.1} GB/s, {} MiB free)", self.ordinal, free >> 20);
+                eprintln!("{note}");
+                lead_note = Some(note);
+            }
+        }
         let mut shares = Vec::with_capacity(self.count() + self.remotes.len());
         let first_x = self.first.upload(&input)?;
         let first_bx = self.first.upload(&batch_input)?;
@@ -284,7 +374,10 @@ impl<D: Device> Team<D> {
             format!("Matrix warm-up: {shares:.1?} GB/s, shares [{}], splitting from {} MiB", pcts.join(", "), self.least >> 20)
         };
         eprintln!("{line}");
-        self.calibration = Some(line);
+        self.calibration = Some(match lead_note {
+            Some(note) => format!("{note}\n{line}"),
+            None => line,
+        });
         for rate in &mut kept {
             *rate *= (ROWS * STRIDE) as f64 / 1e9;
         }
@@ -816,5 +909,28 @@ mod tests {
         halves_join::<cuda::Device>(BackendKind::Cuda, "cuda:0,vulkan:0,cuda:0", &[1., 2., 1.]);
         halves_join::<vulkan::Device>(BackendKind::Vulkan, "vulkan:0,cuda:0", &[1., 3.]);
         halves_join::<vulkan::Device>(BackendKind::Vulkan, "vulkan:0,cuda:0,vulkan:0", &[1., 2., 1.]);
+    }
+
+    #[test]
+    fn choose_lead_picks_fastest_capable_card() {
+        let gib = 1usize << 30;
+        // 3 GPUs: GPU 0 is slow (120 GB/s), GPU 1 is medium (250 GB/s), GPU 2 is fastest (450 GB/s).
+        let pick = Team::<DefaultDevice>::choose_lead(
+            &[(120.0, 6 * gib), (250.0, 8 * gib), (450.0, 8 * gib)],
+            Some(5 * gib as u64),
+        );
+        assert_eq!(pick, 2);
+        // Fast tiny card (2 GiB) cannot fit 5 GiB dense + headroom; capable 8 GiB card wins.
+        let pick = Team::<DefaultDevice>::choose_lead(
+            &[(600.0, 2 * gib), (400.0, 8 * gib), (150.0, 12 * gib)],
+            Some(5 * gib as u64),
+        );
+        assert_eq!(pick, 1);
+        // Equal cards preserve user order (10% hysteresis).
+        let pick = Team::<DefaultDevice>::choose_lead(
+            &[(400.0, 8 * gib), (420.0, 8 * gib)],
+            Some(4 * gib as u64),
+        );
+        assert_eq!(pick, 0);
     }
 }

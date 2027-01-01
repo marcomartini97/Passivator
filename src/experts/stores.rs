@@ -175,8 +175,12 @@ impl PromptPlan {
         const PEER_ROW: usize = 128 << 10;
 
         let row = row_bytes.max(1);
-        let floor = if self.total_lead_bytes > 0 && shared >= 4 * RESERVE { RESERVE } else { shared / 8 };
-        let usable = shared.saturating_sub(floor);
+        // Keep at least 1/3 of shared VRAM free for resident experts, KV growth, and draft hidden rows.
+        let usable = if self.total_lead_bytes > 0 && shared >= 3 * RESERVE {
+            shared / 3 * 2
+        } else {
+            shared.saturating_sub(shared / 4)
+        };
         let hard_max = usable.saturating_sub(ONCE) / (row / 2 * 3).max(1);
         let feasible: Vec<usize> = Self::CANDIDATES.iter().copied()
             .filter(|&b| chunk_bytes(b, row) <= usable)
@@ -537,11 +541,11 @@ impl Beside {
         self.busy().iter().fold(own.short(), |give, s| s.short() | give)
     }
     pub fn most(&self, own: &dyn ExpertStore) -> usize {
+        let base = self.busy().iter().map(|s| s.most()).fold(own.most(), usize::min);
         if let (Some(plan), Some((shared, row))) = (&*self.plan.borrow(), own.prompt_room()) {
-            let chosen = plan.choose(shared, row);
-            return self.busy().iter().map(|s| s.most()).fold(chosen, usize::min);
+            return plan.choose(shared, row).min(base);
         }
-        self.busy().iter().map(|s| s.most()).fold(own.most(), usize::min)
+        base
     }
     pub fn usage(&self, own: &dyn ExpertStore) -> (usize, usize) {
         self.stores.iter().map(|s| s.usage()).fold(own.usage(), |a, b| (a.0 + b.0, a.1 + b.1))

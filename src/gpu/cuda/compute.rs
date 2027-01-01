@@ -54,6 +54,7 @@ const LEFT: usize = 128 << 20;
 
 #[derive(Clone, Copy)]
 struct Slot {
+    card: usize,
     block: usize,
     at: usize,
 }
@@ -105,7 +106,7 @@ impl vram::Device for Card<'_> {
         let b = self.e.engine(card).block(shape.checked_mul(n)?).ok()?;
         self.blocks.push(Some(b));
         let block = self.blocks.len() - 1;
-        Some((0..n).map(|i| Slot { block, at: i * shape }).collect())
+        Some((0..n).map(|i| Slot { card, block, at: i * shape }).collect())
     }
     fn remove(&mut self, card: usize, slots: &[Slot]) -> Result<()> {
         // They hold the blocks too.
@@ -120,11 +121,11 @@ impl vram::Device for Card<'_> {
         let held = self.all.fetch(layer, &[e], &[true])?;
         let b = self.blocks[s.block].as_ref().ok_or_else(|| bad("expert slot was freed"))?;
         let place = self.all.place(layer, e);
-        let home = self.homes[layer];
-        let gpu = self.e.engine(home);
+        let card = s.card;
+        let gpu = self.e.engine(card);
         match &mut self.late {
             Some(late) => {
-                let late = &mut late[home];
+                let late = &mut late[card];
                 late.ids.push((layer, e));
                 let copies = RefCell::new(&mut late.copies);
                 fill(&|at, held| gpu.fill_later(&mut copies.borrow_mut(), b, at, held), s.at, place, &held[0])?;
@@ -132,7 +133,9 @@ impl vram::Device for Card<'_> {
             None => fill(&|at, held| gpu.fill_held(b, at, held), s.at, place, &held[0])?,
         }
         self.changed(layer);
-        self.all.demote(layer, e);
+        if card == self.homes[layer] {
+            self.all.demote(layer, e);
+        }
         Ok(())
     }
     fn unload(&mut self, _: Slot, (layer, _): Id, _: bool) -> Result<()> {
@@ -528,7 +531,8 @@ impl Cuda {
     /// GPU lookup for a few rows. A layer with recent misses can return a staging
     /// plan while resident kernels and independent work are already queued.
     fn relayed(&self, seat: &Seat, all: &Experts, layer: usize, bias: &[f32], scores: &Vector, latent: &Vector, during: &mut dyn FnMut() -> Result<()>) -> Result<Option<Vector>> {
-        if self.homes.borrow().get(layer).copied().unwrap_or(0) != seat.card {
+        let home = self.homes.borrow().get(layer).copied().unwrap_or(0);
+        if home != seat.card && !(seat.card == 0 && home != AWAY && self.beside.peer_local(home, 1)) {
             return Ok(None);
         }
         let (r, rows) = (&all.routing, latent.elements() / all.routing.latent);
@@ -546,7 +550,7 @@ impl Cuda {
             let exl3 = (0..r.per_layer).all(|e| matches!(all.place(layer, e).form, Form::Exl3 { .. }));
             ahead.slots[layer] = Some(if exl3 {
                 let pieces = |e: usize| {
-                    let Some(s) = vram.get((layer, e)).filter(|_| !late.ids.contains(&(layer, e))) else { return Ok(None) };
+                    let Some(s) = vram.get_on(seat.card, (layer, e)).filter(|_| !late.ids.contains(&(layer, e))) else { return Ok(None) };
                     let (Some(b), Form::Exl3 { up, down }) = (blocks[s.block].as_ref(), &all.place(layer, e).form) else { return Ok(None) };
                     let of = |x: &Exl3Slice, cols, rows| Piece::within(b, [x.trellis_off, x.suh_off, x.svh_off].map(|i| s.at + i), x.k2, cols, rows);
                     Ok(Some((of(up, r.latent, r.width)?, of(down, r.width, r.latent)?)))
@@ -557,7 +561,7 @@ impl Cuda {
                 None
             } else {
                 let unit = |e: usize| {
-                    let s = vram.get((layer, e)).filter(|_| !late.ids.contains(&(layer, e)))?;
+                    let s = vram.get_on(seat.card, (layer, e)).filter(|_| !late.ids.contains(&(layer, e)))?;
                     let (runs, block) = (all.place(layer, e).layout().0, blocks[s.block].as_ref()?.clone());
                     Some(Unit { block, at: [0, runs.len() - 2, runs.len() - 1].map(|i| s.at + runs[i]) })
                 };
@@ -1141,7 +1145,7 @@ impl ExpertStore for Cuda {
         }
         let live = seat.e.stats().live_bytes;
         let experts = self.vram.borrow().as_ref().map_or(0, |v| v.bytes_on(0));
-        let shared = whole.saturating_sub(live.saturating_sub(experts));
+        let shared = whole.saturating_sub(live.saturating_sub(experts).saturating_add(RESERVE + LEFT));
         Some((shared, seat.scratch.get().1))
     }
     fn measure(&self, all: &mut Experts, limit: usize, streamed: bool) -> Result<Vec<usize>> {
@@ -1187,9 +1191,21 @@ impl ExpertStore for Cuda {
         self.allocation.set((0, 0));
         let mut blocks = self.blocks.borrow_mut();
         let card = Card { late: None, room: Room::Any, e: &self.e, homes: &homes, blocks: &mut blocks, all, ahead: &self.ahead };
-        let places = all.ids().filter(|(id, _)| homes[id.0] != AWAY).map(|(id, p)| {
-            (id, vram::Place { card: homes[id.0], shape: p.layout().1, bytes: p.layout().1 })
-        });
+        let lead_takes = self.e.takes_experts(0);
+        let mut places = Vec::new();
+        for (id, p) in all.ids() {
+            let home = homes[id.0];
+            if home == AWAY {
+                continue;
+            }
+            let bytes = p.layout().1;
+            places.push((id, vram::Place { card: home, shape: bytes, bytes }));
+            // When a slower peer is bypassed on short passes, let the lead GPU also cache
+            // its hottest experts so decode hits fast VRAM across all layers.
+            if home > 0 && lead_takes && self.beside.peer_local(home, 1) {
+                places.push((id, vram::Place { card: 0, shape: bytes, bytes }));
+            }
+        }
         *self.vram.borrow_mut() = Vram::new(&card, places, Limits { reserve: RESERVE, promised: 0, card: limit })?;
         *self.homes.borrow_mut() = homes;
         Ok(())
@@ -1312,10 +1328,9 @@ impl Cuda {
         // Skip downloading `latent` altogether when every expert of the layer is resident on this card.
         let streamed = self.streamed.get() && rows == 1;
         let all_here = {
-            let own_slots = self.homes.borrow().get(layer).copied().unwrap_or(0) == seat.card;
             let (vram, late) = (self.vram.borrow(), seat.late.borrow());
-            own_slots && vram.as_ref().is_some_and(|v| {
-                (0..all.routing.per_layer).all(|id| v.get((layer, id)).is_some() && !late.ids.contains(&(layer, id)))
+            vram.as_ref().is_some_and(|v| {
+                (0..all.routing.per_layer).all(|id| v.get_on(seat.card, (layer, id)).is_some() && !late.ids.contains(&(layer, id)))
             })
         };
         let whole = if !streamed && !all_here && latent.elements() < SOME { Some(e.read_later(latent)?) } else { None };
@@ -1337,10 +1352,9 @@ impl Cuda {
         let (mut hits, mut misses) = (Vec::new(), Vec::new());
         let mut resident = Vec::new();
         {
-            let own_slots = self.homes.borrow().get(layer).copied().unwrap_or(0) == seat.card;
             let (vram, blocks, late) = (self.vram.borrow(), self.blocks.borrow(), seat.late.borrow());
             for (index, (&id, rows)) in picks.iter().enumerate() {
-                let slot = own_slots.then(|| vram.as_ref().and_then(|v| v.get((layer, id)))).flatten().filter(|_| !late.ids.contains(&(layer, id)));
+                let slot = vram.as_ref().and_then(|v| v.get_on(seat.card, (layer, id))).filter(|_| !late.ids.contains(&(layer, id)));
                 match slot.and_then(|s| Some((s, blocks[s.block].as_ref()?))) {
                     Some((s, b)) => {
                         let job = (all.place(layer, id), b.clone(), s.at, rows.as_slice());

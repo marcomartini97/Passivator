@@ -251,7 +251,7 @@ impl Resident {
     #[allow(clippy::too_many_arguments)]
     fn local(&self, card: usize, e: &Engine, all: &mut Experts, layer: usize, bias: &[f32], scores: &Vector, latent: &Vector, during: &mut dyn FnMut() -> Result<()>) -> Result<Vector> {
         let (r, vram) = (all.routing, self.vram.borrow());
-        let slot = |id: usize| vram.as_ref().and_then(|v| v.get((layer, id))).filter(|s| s.card == card);
+        let slot = |id: usize| vram.as_ref().and_then(|v| v.get_on(card, (layer, id)));
         let version = vram.as_ref().map_or(0, Vram::version);
         let mut tables = self.tables.borrow_mut();
         if !tables.get(&(card, layer)).is_some_and(|t| t.version == version && t.bias == bias) {
@@ -444,7 +444,7 @@ impl Resident {
     #[allow(clippy::too_many_arguments)]
     fn shares<'j>(&self, card: usize, e: &Engine, all: &Experts, layer: usize, latent: &Vector, here: &[Job<'j>], there: &mut Vec<Job<'j>>, staged: &mut u64) -> Result<Vector> {
         let (r, vram, blocks) = (all.routing, self.vram.borrow(), self.blocks.borrow());
-        let slot = |id: usize| vram.as_ref().and_then(|v| v.get((layer, id))).filter(|s| s.card == card);
+        let slot = |id: usize| vram.as_ref().and_then(|v| v.get_on(card, (layer, id)));
         let n = latent.elements() / r.latent;
         let (many, rest): (Vec<_>, Vec<_>) = here.iter().copied().partition(|j| {
             (n >= GROUPED || j.1.len() >= PANELS_FROM as usize) && fits(e, all.place(layer, j.0), &r)
@@ -567,11 +567,20 @@ impl ExpertStore for Resident {
         self.tables.borrow_mut().clear();
         self.pending.borrow_mut().clear();
         let card = Card { team: &self.team, blocks: &mut blocks, all, shrinks: false };
-        let places = all.ids().filter(|(id, p)| homes[id.0] != AWAY && runs(p)).map(|(id, p)| {
+        let lead_takes = self.team.takes_experts(0);
+        let mut places = Vec::new();
+        for (id, p) in all.ids() {
+            let home = homes[id.0];
+            if home == AWAY || !runs(p) {
+                continue;
+            }
             let shape = shape(p);
             let bytes = (shape & !1) + (shape & 1) * GRID_BYTES;
-            (id, vram::Place { card: homes[id.0], shape, bytes })
-        });
+            places.push((id, vram::Place { card: home, shape, bytes }));
+            if home > 0 && lead_takes && self.beside.peer_local(home, 1) {
+                places.push((id, vram::Place { card: 0, shape, bytes }));
+            }
+        }
         *self.vram.borrow_mut() = Vram::new(&card, places, Limits { reserve: RESERVE, promised: 0, card: limit })?;
         *self.homes.borrow_mut() = homes;
         Ok(())

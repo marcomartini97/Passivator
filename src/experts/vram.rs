@@ -115,7 +115,7 @@ type At = (usize, usize, usize, usize);
 
 pub struct Vram<S> {
     cards: Vec<Card<S>>,
-    table: HashMap<Id, S>,
+    table: HashMap<(usize, Id), S>,
     limits: Limits,
     /// Bytes of the largest slot.
     largest: usize,
@@ -126,10 +126,11 @@ pub struct Vram<S> {
     swaps: usize,
 }
 
-/// The experts of `class` outside VRAM that were used, or all with `unused`, most used first.
+/// The experts of `class` outside `card`'s VRAM that were used, or all with `unused`, most used first.
 fn wanted<S>(
     class: &Class<S>,
-    table: &HashMap<Id, S>,
+    card: usize,
+    table: &HashMap<(usize, Id), S>,
     usage: &Usage,
     limit: usize,
     unused: bool,
@@ -137,7 +138,7 @@ fn wanted<S>(
     let mut v: Vec<(f32, Id)> = class
         .experts
         .iter()
-        .filter(|id| !table.contains_key(id))
+        .filter(|&&id| !table.contains_key(&(card, id)))
         .map(|&id| (usage.score(id.0, id.1), id))
         .filter(|x| unused || x.0 > 0.0)
         .collect();
@@ -213,9 +214,15 @@ impl<S: Copy> Vram<S> {
         }))
     }
 
-    /// The slot of an expert that is in VRAM.
+    /// The slot of an expert that is in VRAM on `card`.
+    pub fn get_on(&self, card: usize, id: Id) -> Option<S> {
+        self.table.get(&(card, id)).copied()
+    }
+    /// The slot of an expert that is in VRAM on any card (preferring card 0).
     pub fn get(&self, id: Id) -> Option<S> {
-        self.table.get(&id).copied()
+        self.table.get(&(0, id)).copied().or_else(|| {
+            self.cards.iter().find_map(|c| self.table.get(&(c.card, id)).copied())
+        })
     }
     /// Changes with every expert that comes or goes.
     pub fn version(&self) -> u64 {
@@ -261,11 +268,12 @@ impl<S: Copy> Vram<S> {
 
     /// The expert leaves its slot. First out of the table, so that nothing finds a slot that is being emptied.
     fn clear(&mut self, dev: &mut impl Device<Slot = S>, (ci, k, b, s): At) -> io::Result<()> {
+        let card = self.cards[ci].card;
         let slot = &mut self.cards[ci].classes[k].blocks[b][s];
         let Some(id) = slot.owner else { return Ok(()) };
         dev.unload(slot.at, id, slot.freed)?;
         (slot.owner, slot.freed) = (None, false);
-        self.table.remove(&id);
+        self.table.remove(&(card, id));
         self.version += 1;
         Ok(())
     }
@@ -273,10 +281,11 @@ impl<S: Copy> Vram<S> {
     /// Puts `new` in a slot. Its table entry appears only after a complete copy.
     fn fill(&mut self, dev: &mut impl Device<Slot = S>, at: At, new: Id) -> io::Result<()> {
         self.clear(dev, at)?;
+        let card = self.cards[at.0].card;
         let slot = &mut self.cards[at.0].classes[at.1].blocks[at.2][at.3];
         dev.load(slot.at, new)?;
         (slot.owner, slot.since) = (Some(new), self.round);
-        self.table.insert(new, slot.at);
+        self.table.insert((card, new), slot.at);
         self.version += 1;
         self.swaps += 1;
         Ok(())
@@ -286,36 +295,50 @@ impl<S: Copy> Vram<S> {
     /// runs.
     pub fn free_proven(&mut self, dev: &mut impl Device<Slot = S>, usage: &Usage, start: bool) {
         let mut left = if start { usize::MAX } else { FREED };
-        for class in self.cards.iter_mut().flat_map(|c| &mut c.classes) {
-            let mut used: Vec<f32> = class
-                .blocks
-                .iter()
-                .flatten()
-                .filter_map(|s| s.owner)
-                .map(|(il, e)| usage.score(il, e))
-                .collect();
-            if used.is_empty() {
-                continue;
-            }
-            let half = used.len() / 2;
-            let middle = used.select_nth_unstable_by(half, f32::total_cmp).1.max(2.0);
-            for slot in class.blocks.iter_mut().flatten() {
-                let Some(id) = slot.owner.filter(|_| !slot.freed) else {
-                    continue;
-                };
-                let age = self.round - slot.since;
-                if left == 0
-                    || !(age >= KEPT
-                        || (start || age >= PROVEN) && usage.score(id.0, id.1) >= middle)
-                {
+        let mirrored = |cards: &[Card<S>], id: Id| {
+            cards.iter().filter(|c| c.classes.iter().any(|cl| cl.experts.contains(&id))).count() > 1
+        };
+        for ci in 0..self.cards.len() {
+            for k in 0..self.cards[ci].classes.len() {
+                let mut used: Vec<f32> = self.cards[ci].classes[k]
+                    .blocks
+                    .iter()
+                    .flatten()
+                    .filter_map(|s| s.owner)
+                    .map(|(il, e)| usage.score(il, e))
+                    .collect();
+                if used.is_empty() {
                     continue;
                 }
-                slot.freed = dev.free_ram(slot.at, id);
-                // Nothing to free: do not ask again soon.
-                if !slot.freed {
-                    slot.since = self.round;
+                let half = used.len() / 2;
+                let middle = used.select_nth_unstable_by(half, f32::total_cmp).1.max(2.0);
+                for b in 0..self.cards[ci].classes[k].blocks.len() {
+                    for s in 0..self.cards[ci].classes[k].blocks[b].len() {
+                        let slot = &self.cards[ci].classes[k].blocks[b][s];
+                        let Some(id) = slot.owner.filter(|_| !slot.freed) else {
+                            continue;
+                        };
+                        if mirrored(&self.cards, id) {
+                            continue;
+                        }
+                        let age = self.round - slot.since;
+                        if left == 0
+                            || !(age >= KEPT
+                                || (start || age >= PROVEN) && usage.score(id.0, id.1) >= middle)
+                        {
+                            continue;
+                        }
+                        let at = slot.at;
+                        let freed = dev.free_ram(at, id);
+                        let entry = &mut self.cards[ci].classes[k].blocks[b][s];
+                        entry.freed = freed;
+                        // Nothing to free: do not ask again soon.
+                        if !freed {
+                            entry.since = self.round;
+                        }
+                        left -= 1;
+                    }
                 }
-                left -= 1;
             }
         }
     }
@@ -441,6 +464,7 @@ impl<S: Copy> Vram<S> {
                 .enumerate()
                 .filter(|(_, k)| k.experts.len() >= k.slots() + k.block)
         };
+        let card = self.cards[ci].card;
         let gain = |k: &Class<S>| {
             let empty = k
                 .blocks
@@ -448,7 +472,7 @@ impl<S: Copy> Vram<S> {
                 .flatten()
                 .filter(|s| s.owner.is_none())
                 .count();
-            wanted(k, &self.table, usage, empty + k.block, false)
+            wanted(k, card, &self.table, usage, empty + k.block, false)
                 .iter()
                 .skip(empty)
                 .map(|x| x.0)
@@ -529,6 +553,7 @@ impl<S: Copy> Vram<S> {
                 let empty = slots.iter().take_while(|x| x.0 < 0.0).count().min(fills);
                 let new = wanted(
                     c,
+                    self.cards[ci].card,
                     &self.table,
                     usage,
                     slots.len().min(left.saturating_add(empty)),
@@ -661,7 +686,7 @@ mod tests {
         assert!(
             v.table
                 .iter()
-                .all(|(id, &s)| dev.slots[s].2 == Some(*id) && dev.slots[s].1 == id.0 % 2)
+                .all(|(&(_, id), &s)| dev.slots[s].2 == Some(id) && dev.slots[s].1 == id.0 % 2)
         );
     }
 
@@ -767,5 +792,30 @@ mod tests {
         v.limits.promised = 90 * MIB;
         v.place(&mut dev, &u, 64, usize::MAX, true).unwrap();
         assert_eq!(v.usage(), (16, 48 * MIB));
+    }
+
+    #[test]
+    fn hot_peer_experts_promote_to_lead_card() {
+        // Card 0 has room for 1 block (16 experts); card 1 holds all 32 experts of layer 1.
+        let mut dev = Fake { free: vec![160 * MIB, 400 * MIB], sizes: vec![3 * MIB], slots: vec![], gone: vec![], broken: None };
+        let mut places = Vec::new();
+        for e in 0..32 {
+            places.push(((0, e), Place { card: 0, shape: 0, bytes: 3 * MIB }));
+            places.push(((1, e), Place { card: 1, shape: 0, bytes: 3 * MIB }));
+            // Mirror peer layer 1 onto lead card 0 so hot peer experts compete for card 0 slots.
+            places.push(((1, e), Place { card: 0, shape: 0, bytes: 3 * MIB }));
+        }
+        let mut v = Vram::new(&dev, places, Limits { reserve: 16 * MIB, promised: 0, card: usize::MAX }).unwrap().unwrap();
+        let mut u = Usage::new(vec![3 * MIB; 2], 32, usize::MAX, true);
+        // Make layer 1's first 8 experts the hottest in the whole model.
+        for _ in 0..20 {
+            u.observe(1, 1, 0..8);
+            u.observe(0, 1, 0..8);
+        }
+        v.place(&mut dev, &u, usize::MAX, usize::MAX, true).unwrap();
+        // All 32 experts of layer 1 stay resident on peer card 1.
+        assert!((0..32).all(|e| v.get_on(1, (1, e)).is_some()));
+        // The hot experts of peer layer 1 are ALSO promoted onto lead card 0!
+        assert!((0..8).all(|e| v.get_on(0, (1, e)).is_some()));
     }
 }
