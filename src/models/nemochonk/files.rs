@@ -32,8 +32,8 @@ pub(super) enum Files {
 /// What the names of a GGUF file depend on.
 pub(super) struct Names {
     pattern: String,
-    /// The block that is the draft layer.
-    draft: Option<usize>,
+    /// The block that is the draft layer, and its sub-prefix (`nextn` or `mtp`).
+    draft: Option<(usize, &'static str)>,
 }
 
 const GGUF_NAMES: [(&str, &str); 41] = [
@@ -83,19 +83,27 @@ const GGUF_NAMES: [(&str, &str); 41] = [
 impl Names {
     /// The GGUF name of a tensor of the pack.
     fn of(&self, name: &str) -> Result<String> {
-        let (block, what) = match name.strip_prefix("blk.").and_then(|n| n.split_once('.')) {
+        let (block, what, draft_prefix) = match name.strip_prefix("blk.").and_then(|n| n.split_once('.')) {
             Some((i, what)) => {
                 let i: usize = i.parse().map_err(|_| bad("invalid block"))?;
                 let mixers = self.pattern.chars().take(i + 1).filter(|k| matches!(k, 'M' | '*')).count();
-                (format!("blk.{}.", mixers.checked_sub(1).ok_or_else(|| bad("invalid block"))?), what)
+                (format!("blk.{}.", mixers.checked_sub(1).ok_or_else(|| bad("invalid block"))?), what, None)
             }
             None => match name.strip_prefix("mtp.") {
-                Some(what) => (format!("blk.{}.", self.draft.ok_or_else(|| bad("no draft layer"))?), what),
-                None => (String::new(), name),
+                Some(what) => {
+                    let (b, prefix) = self.draft.ok_or_else(|| bad("no draft layer"))?;
+                    (format!("blk.{b}."), what, Some(prefix))
+                }
+                None => (String::new(), name, None),
             },
         };
         let what = GGUF_NAMES.iter().find(|n| n.0 == what).map(|n| n.1);
-        Ok(block + what.ok_or_else(|| bad(format!("no GGUF name for {name}")))?)
+        let what = what.ok_or_else(|| bad(format!("no GGUF name for {name}")))?;
+        let what = match (draft_prefix, what.strip_prefix("nextn.")) {
+            (Some(prefix), Some(rest)) if prefix != "nextn" => format!("{prefix}.{rest}"),
+            _ => what.to_string(),
+        };
+        Ok(block + &what)
     }
 }
 
@@ -107,7 +115,8 @@ impl Files {
                 return Err(bad("not a NemoChonk model"));
             }
             let c = gguf_config(&s)?;
-            let names = Names { pattern: c.pattern.clone(), draft: s.draft_block() };
+            let draft = s.draft_block().map(|b| (b, s.draft_prefix(b)));
+            let names = Names { pattern: c.pattern.clone(), draft };
             return Ok((Self::Gguf { names, delta: c.delta, s }, c));
         }
         let pack = Box::new(Pack::open(path)?);
@@ -121,7 +130,8 @@ impl Files {
     pub fn head(path: &Path, c: &Config) -> Result<Self> {
         if path.extension().is_some_and(|e| e == "gguf") {
             let s = Box::new(Shards::open(path)?);
-            let draft = Some(s.head_for("nemochonk", path)?);
+            let b = s.head_for("nemochonk", path)?;
+            let draft = Some((b, s.draft_prefix(b)));
             return Ok(Self::Gguf { names: Names { pattern: c.pattern.clone(), draft }, delta: c.delta, s });
         }
         let pack = Box::new(Pack::open(path)?);
@@ -434,8 +444,10 @@ fn gguf_config(s: &Shards) -> Result<Config> {
     if [kv, dense, routed].iter().any(|l| l.len() != blocks) || kv.iter().any(|&n| n > 1) {
         return Err(bad("unsupported NemoChonk variant"));
     }
+    // If the GGUF includes the MTP draft block inside `block_count`, keep only the backbone blocks in `pattern`.
+    let main_blocks = s.draft_block().map_or(blocks, |b| b.min(blocks));
     let mut pattern = String::new();
-    for i in 0..blocks {
+    for i in 0..main_blocks {
         pattern.push(if kv[i] == 1 { '*' } else { 'M' });
         match (dense[i] > 0, routed[i] > 0) {
             (true, false) => pattern.push('-'),

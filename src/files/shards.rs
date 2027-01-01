@@ -107,20 +107,48 @@ impl Shards {
         v.map(Vec::as_slice).ok_or_else(|| bad(format!("model file has no {key}")))
     }
 
-    /// The block that holds a draft layer: the one with the matrix that joins a hidden row and the next token.
+    /// The first block that holds a draft layer: the one with the matrix that joins a hidden row and the next token.
     pub fn draft_block(&self) -> Option<usize> {
-        self.at.keys().find_map(|n| n.strip_suffix(".nextn.eh_proj.weight")?.strip_prefix("blk.")?.parse().ok())
+        let parse = |name: &str| -> Option<usize> {
+            let rest = name.strip_prefix("blk.")?;
+            let (num, tail) = rest.split_once('.')?;
+            let is_eh = tail == "nextn.eh_proj.weight"
+                || tail == "mtp.eh_proj.weight"
+                || tail.starts_with("nextn.eh_proj.")
+                || tail.starts_with("mtp.eh_proj.");
+            is_eh.then(|| num.parse().ok()).flatten()
+        };
+        self.at.keys().chain(self.odd.keys()).filter_map(|n| parse(n)).min()
+    }
+    /// The sub-prefix (`nextn` or `mtp`) used by the draft layer in `block`.
+    pub fn draft_prefix(&self, block: usize) -> &'static str {
+        if self.has(&format!("blk.{block}.nextn.eh_proj.weight")) {
+            "nextn"
+        } else if self.has(&format!("blk.{block}.mtp.eh_proj.weight")) {
+            "mtp"
+        } else {
+            "nextn"
+        }
     }
     /// Takes the draft layer of another file, a whole model or only that layer, as its own block `to`.
     pub fn graft(&mut self, path: impl AsRef<Path>, to: usize) -> Result<()> {
         let path = path.as_ref();
         let other = if path.is_dir() { Self::bare(path)? } else { Self::open(path)? };
         let (from, files) = (other.head_for(&self.architecture, path)?, self.files.len());
-        self.at.retain(|n, _| !n.starts_with(&format!("blk.{to}.")));
+        let dst = format!("blk.{to}.");
+        let src = format!("blk.{from}.");
+        self.at.retain(|n, _| !n.starts_with(&dst));
+        self.odd.retain(|n, _| !n.starts_with(&dst));
         for (name, (file, t)) in other.at {
-            if let Some(what) = name.strip_prefix(&format!("blk.{from}.")) {
-                let name = format!("blk.{to}.{what}");
+            if let Some(what) = name.strip_prefix(&src) {
+                let name = format!("{dst}{what}");
                 self.at.insert(name.clone(), (files + file, Tensor { name, ..t }));
+            }
+        }
+        for (name, mut odd) in other.odd {
+            if let Some(what) = name.strip_prefix(&src) {
+                odd.at.file += files;
+                self.odd.insert(format!("{dst}{what}"), odd);
             }
         }
         self.paths.extend(other.paths);

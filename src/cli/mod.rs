@@ -465,14 +465,14 @@ fn on<C: Gpu>(command: &str, path: &str, rest: &[&str], kind: Kind, mut f: Flags
 /// Says where drafts come from, and whether the model has a layer for them.
 fn show_drafts<C: Gpu, M: Decoder<C>>(m: &Loaded<M>, f: &Flags) -> Result<()> {
     let most = f.get("drafts", 0usize)?;
-    match (&m.aids.helper, m.model.drafting().is_some()) {
-        (Some((_, most)), _) => eprintln!("drafts: on, up to {most} tokens from the --draft-model"),
-        (_, true) if most > 0 => {
+    match (&m.aids.helper, m.model.drafting().is_some(), m.model.has_draft_layer()) {
+        (Some((_, most)), _, _) => eprintln!("drafts: on, up to {most} tokens from the --draft-model"),
+        (_, true, _) if most > 0 => {
             let from = f.0.get("draft-head").map_or("the draft layer found inside the model".into(), |path| format!("the --draft-head {path}"));
             eprintln!("drafts: on, up to {most} tokens from {from}");
         }
-        (_, false) if most > 0 => eprintln!("drafts: no draft layer found inside the model, so --drafts {most} does nothing"),
-        (_, true) => eprintln!("drafts: off, but the model has a draft layer inside. --drafts 2 turns it on"),
+        (_, false, _) if most > 0 => eprintln!("drafts: no draft layer found inside the model, so --drafts {most} does nothing"),
+        (_, _, true) => eprintln!("drafts: off, but the model has a draft layer inside. --drafts 2 turns it on"),
         _ => {}
     }
     let copies = f.get("copy", 0usize)?;

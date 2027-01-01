@@ -75,7 +75,8 @@ impl Config {
     fn read(s: &Shards, formats: (Format, Format)) -> Result<Self> {
         let int = |key: &str| s.int(key).and_then(|v| if v > 0 && v <= 1 << 24 { Ok(v) } else { Err(bad(format!("invalid {key}"))) });
         let small = |key: &str| int(key).map(|v| v as u32);
-        let recurrent: Vec<bool> = s.list("attention.recurrent_layers")?.iter().map(|&v| v != 0).collect();
+        let block_count = int("block_count")?;
+        let mut recurrent: Vec<bool> = s.list("attention.recurrent_layers")?.iter().map(|&v| v != 0).collect();
         let ratios = s.list("attention.compress_ratios")?;
         let of_attention = || ratios.iter().zip(&recurrent).filter(|(_, r)| !**r).map(|(&v, _)| v);
         let ratio = of_attention().next().filter(|&r| r > 0 && of_attention().all(|v| v == r)).unwrap_or(0) as u32;
@@ -83,6 +84,22 @@ impl Config {
         let width = int("embedding_length")?;
         let vocab = s.place_of("token_embd.weight")?.1.dims.get(1).copied().unwrap_or(0) as usize;
         let ids = &s.metadata.integers;
+        // Detect an embedded MTP draft block from the actual tensors so models work whether `block_count`
+        // includes the MTP layer or appends it after the backbone, and even if `nextn_predict_layers` is absent.
+        let (drafts, draft_ok) = match s.draft_block() {
+            Some(b) if b < block_count && b < recurrent.len() => {
+                // MTP block(s) are included in `block_count`; keep the first one.
+                recurrent.truncate(b + 1);
+                (1, b > 0 && !recurrent[b])
+            }
+            Some(b) if b == block_count && b == recurrent.len() => {
+                // Standard GGUF layout: `block_count` counts backbone layers and MTP is appended at `blk.{block_count}`.
+                recurrent.push(false);
+                (1, b > 0)
+            }
+            Some(_) => (0, false),
+            None => (0, true),
+        };
         let c = Self {
             width,
             vocab,
@@ -105,7 +122,7 @@ impl Config {
             rope: Rope { dims: small("rope.dimension_count")?, pairs: small("rope.dimension_count")? / 2, base: s.real("rope.freq_base")?, sides: sides(s) },
             delta: DeltaShape { heads: small("ssm.time_step_rank")?, keys, values: values as u32, steps: 1 },
             key_heads: int("ssm.group_count")?,
-            drafts: s.int("nextn_predict_layers").unwrap_or(0),
+            drafts,
             routing: Routing {
                 per_layer: int("expert_count")?,
                 used: int("expert_used_count")?,
@@ -124,8 +141,8 @@ impl Config {
             recurrent,
         };
         let a = &c.attention;
-        let fits = c.recurrent.len() == int("block_count")?
-            && ratios.len() == c.recurrent.len()
+        let fits = draft_ok
+            && ratios.len() == block_count
             && c.drafts <= 1
             && c.drafts < c.recurrent.len()
             && !c.recurrent.iter().rev().take(c.drafts).any(|&r| r)
@@ -202,6 +219,7 @@ pub struct Qwen4<C: Compute> {
     head: GatedResidual<C>,
     output: C::Mat,
     drafter: Option<Drafter<C>>,
+    has_draft_layer: bool,
     experts: RefCell<Experts>,
 }
 
@@ -354,7 +372,8 @@ impl<C: Compute> Loader<'_, C> {
     }
     fn drafter(&self) -> Result<Drafter<C>> {
         let (c, i) = (self.c, self.c.layers());
-        let n = |what: &str| format!("blk.{i}.nextn.{what}");
+        let prefix = self.s.draft_prefix(i);
+        let n = |what: &str| format!("blk.{i}.{prefix}.{what}");
         let joined = self.s.raw(&n("eh_proj.weight"), &[2 * c.width, c.width])?;
         // One matrix for the two halves of its input, so each half has its own columns.
         let half = |from: usize| self.o.mat(joined.columns(from..from + c.width)?.smaller()?);
@@ -387,6 +406,7 @@ impl<C: Compute> Qwen4<C> {
             return Err(bad("not a Qwen 4 (qwen4exp) model"));
         }
         let mut c = Config::read(&s, options.formats)?;
+        let has_draft_layer = c.drafts > 0 || options.head.is_some();
         if let Some(head) = &options.head {
             s.graft(head, c.layers())?;
             if c.drafts == 0 {
@@ -408,6 +428,7 @@ impl<C: Compute> Qwen4<C> {
             head: l.residual("output_hc", false)?,
             output: l.matrix("output", c.width, c.vocab)?,
             drafter: if c.drafts > 0 { Some(l.drafter()?) } else { None },
+            has_draft_layer,
             experts: {
                 compute.place(&mut experts, 0)?;
                 RefCell::new(experts)
@@ -554,6 +575,9 @@ impl<C: Compute> Decoder<C> for Qwen4<C> {
     }
     fn drafting(&self) -> Option<&dyn Drafting<C>> {
         self.drafter.as_ref().map(|_| self as _)
+    }
+    fn has_draft_layer(&self) -> bool {
+        self.has_draft_layer
     }
 }
 

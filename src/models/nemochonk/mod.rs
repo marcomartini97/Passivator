@@ -98,6 +98,7 @@ pub struct Nemo<C: Compute> {
     embedding: RowTable,
     /// A draft network of its own kind, and what it reads of the last pass.
     flash: Option<(Flash<C>, RefCell<Vec<C::Row>>)>,
+    has_draft_layer: bool,
     experts: RefCell<Experts>,
 }
 
@@ -143,9 +144,11 @@ impl<C: Compute> Nemo<C> {
         if blocks.is_empty() || routed > experts.layers() {
             return Err(bad("the pack misses layers"));
         }
-        let own = drafts && flash.is_none() && l.has("mtp.eh_proj") && routed < experts.layers();
+        let has_own_draft = flash.is_none() && head.is_none() && l.has("mtp.eh_proj");
+        let own = drafts && has_own_draft && routed < experts.layers();
         let from = head.as_mut().or(own.then_some(&mut l));
         let drafter = from.map(|l| Self::drafter(&compute, l, &c, routed)).transpose()?;
+        let has_draft_layer = drafter.is_some() || flash.is_some() || has_own_draft;
         let readout = compute.gate(&l.reads("readout", c.streams)?)?;
         let norm = compute.row(&l.floats("output_norm", &[c.width])?)?;
         let head = compute.mat(l.raw("output", &[c.width, c.vocab])?)?;
@@ -158,6 +161,7 @@ impl<C: Compute> Nemo<C> {
             head,
             embedding,
             flash,
+            has_draft_layer,
             experts: RefCell::new(experts),
             config: c,
         };
@@ -406,6 +410,9 @@ impl<C: Compute> Decoder<C> for Nemo<C> {
     fn drafting(&self) -> Option<&dyn Drafting<C>> {
         let own = self.drafter.is_some().then_some(self as &dyn Drafting<C>);
         self.flash.as_ref().map(|f| &f.0 as _).or(own)
+    }
+    fn has_draft_layer(&self) -> bool {
+        self.has_draft_layer
     }
     fn notes(&self) -> Option<&RefCell<Vec<C::Row>>> {
         self.flash.as_ref().map(|f| &f.1)

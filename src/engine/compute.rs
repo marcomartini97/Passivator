@@ -981,6 +981,10 @@ pub trait Decoder<C: Compute> {
     fn drafting(&self) -> Option<&dyn Drafting<C>> {
         None
     }
+    /// Whether the model file has a built-in draft layer, even if it was not loaded.
+    fn has_draft_layer(&self) -> bool {
+        self.drafting().is_some()
+    }
 
     /// Where a pass leaves the rows that a draft network from elsewhere reads instead of hidden rows, if there is one.
     fn notes(&self) -> Option<&std::cell::RefCell<Vec<C::Row>>> {

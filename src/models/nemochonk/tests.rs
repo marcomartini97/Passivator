@@ -500,7 +500,12 @@ fn a_draft_layer_can_come_from_another_file<C: Compute>(compute: impl Fn() -> C)
         // It also takes the place of the model's own.
         close(&guesses(&open(&whole.path, Some(head), true).unwrap()), &want, "another draft layer");
     }
-    assert!(open(&bare.path, None, true).unwrap().drafting().is_none());
+    let off = open(&whole.path, None, false).unwrap();
+    assert!(off.drafting().is_none());
+    assert!(off.has_draft_layer());
+    let bare_m = open(&bare.path, None, true).unwrap();
+    assert!(bare_m.drafting().is_none());
+    assert!(!bare_m.has_draft_layer());
     assert!(open(&bare.path, Some(&bare.path), true).is_err());
 }
 /// A DFlash 2 network changes no reply, however wrong its guesses are, and reads the right rows.

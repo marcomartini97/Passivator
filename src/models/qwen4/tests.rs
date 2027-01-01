@@ -629,8 +629,70 @@ fn a_draft_layer_comes_from_another_file<C: Compute>(c: C, loose: f64) {
     let ids = ids(37, 8);
     let want = reply(&mut text(&on(&bare, Cpu, options()), 64, 0), &ids, 30).0;
     assert_eq!(reply(&mut text(&m, 64, 2), &ids, 30).0, want);
-    assert!(on(&f, Cpu, Options { drafts: false, ..options() }).drafting().is_none());
+    let off = on(&f, Cpu, Options { drafts: false, ..options() });
+    assert!(off.drafting().is_none());
+    assert!(off.has_draft_layer());
+    assert!(!on(&bare, Cpu, options()).has_draft_layer());
     assert!(Qwen4::open(&bare.path, Cpu, Options { head: Some(bare.path.clone()), ..options() }).is_err());
+}
+/// An embedded MTP layer appended after `block_count` without `nextn_predict_layers` metadata is still detected.
+#[test]
+fn appended_draft_layer_without_metadata_is_detected() {
+    for prefix in ["nextn", "mtp"] {
+        let mut f = file(1);
+        let s = shards::Shards::open(&f.path).unwrap();
+        let tensors: Vec<(String, Raw)> = s
+            .tensors()
+            .map(|t| {
+                let raw = s.raw(&t.name, &t.dims.iter().map(|&d| d as usize).collect::<Vec<_>>()).unwrap();
+                let name = if prefix == "mtp" { t.name.replace(".nextn.", ".mtp.") } else { t.name.clone() };
+                (name, raw)
+            })
+            .collect();
+        let ints: Vec<(&str, u32)> = s
+            .metadata
+            .integers
+            .iter()
+            .filter_map(|(k, &v)| {
+                let key = k.strip_prefix("qwen4exp.")?;
+                if key == "nextn_predict_layers" {
+                    return None;
+                }
+                let val = if key == "block_count" { LAYERS as u32 } else { v };
+                Some((key, val))
+            })
+            .collect();
+        let floats: Vec<(&str, f32)> = s
+            .metadata
+            .floats
+            .iter()
+            .filter_map(|(k, &v)| Some((k.strip_prefix("qwen4exp.")?, v)))
+            .collect();
+        let lists_owned: Vec<(&str, Vec<i64>)> = s
+            .metadata
+            .arrays
+            .iter()
+            .filter_map(|(k, v)| {
+                let key = k.strip_prefix("qwen4exp.")?;
+                let vals = if matches!(key, "attention.recurrent_layers" | "attention.compress_ratios") {
+                    v[..LAYERS].to_vec()
+                } else {
+                    v.clone()
+                };
+                Some((key, vals))
+            })
+            .collect();
+        let lists: Vec<(&str, &[i64])> = lists_owned.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+        let path = f._dir.path().join(format!("appended_{prefix}.gguf"));
+        shards::write(&path, "qwen4exp", &ints, &floats, &lists, &tensors);
+        f.path = path;
+        let off = on(&f, Cpu, Options { drafts: false, ..options() });
+        assert!(off.drafting().is_none());
+        assert!(off.has_draft_layer());
+        let m = on(&f, Cpu, options());
+        assert!(m.has_draft_layer());
+        guesses_match(&f, &m, 1.0);
+    }
 }
 fn guesses_match<C: Compute>(f: &File, m: &Qwen4<C>, loose: f64) {
     let ids = ids(24, 10);
