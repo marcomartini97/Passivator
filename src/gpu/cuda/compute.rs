@@ -1160,14 +1160,21 @@ impl ExpertStore for Cuda {
         let largest = all.ids().map(|(_, p)| p.layout().1).max().unwrap_or(0);
         self.streamed.set(streamed && all.routing.used <= STAGED);
         if !self.streamed.get() {
-            // How fast copies to each GPU are, from one staging block.
+            // How fast copies to each GPU are, from one page-locked staging block (matching real expert RAM).
             for seat in &self.seats {
-                let (e, data) = (&seat.e, vec![0; largest * STAGED]);
+                let len = largest * STAGED;
+                let e = &seat.e;
+                let pinned = match e.locked_memory(len)(len) {
+                    crate::sys::pool::Supply::Now(mem) => Some(mem),
+                    _ => None,
+                };
+                let fallback = if pinned.is_none() { vec![0u8; len] } else { vec![] };
+                let data = pinned.as_ref().map_or(fallback.as_slice(), |m| m.bytes());
                 let b = e.block(data.len())?;
-                e.fill(&b, 0, &data)?;
+                e.fill(&b, 0, data)?;
                 e.synchronize()?;
                 let t = Instant::now();
-                e.fill(&b, 0, &data)?;
+                e.fill(&b, 0, data)?;
                 e.synchronize()?;
                 let mut pace = seat.pace.get();
                 pace.copy = t.elapsed().as_secs_f64() / data.len() as f64;
@@ -1347,7 +1354,9 @@ impl Cuda {
                 (0..all.routing.per_layer).all(|id| v.get_on(seat.card, (layer, id)).is_some() && !late.ids.contains(&(layer, id)))
             })
         };
-        let whole = if !streamed && !all_here && latent.elements() < SOME { Some(e.read_later(latent)?) } else { None };
+        // Speculatively download `latent` only on short passes (a few KiB); on prompts, wait until `split`
+        // decides whether any misses actually go to CPU so we never waste PCIe D2H bandwidth.
+        let whole = if !streamed && !all_here && rows < 32 && latent.elements() < SOME { Some(e.read_later(latent)?) } else { None };
         // The mixer and the shared expert run while the scores come back.
         during()?;
         let mut counted = false;
@@ -1399,7 +1408,10 @@ impl Cuda {
             let pace = seat.pace.get();
             let uses: Vec<usize> = misses.iter().map(|m| m.1.len()).collect();
             let each = misses.iter().map(|m| all.place(layer, m.0).len()).sum::<usize>() / misses.len().max(1);
-            split(&uses, each as f64 * pace.copy, pace.cpu.0[kind])
+            let xfer = 2.0 * (latent.elements() * 4) as f64 * pace.copy;
+            let take = split(&uses, each as f64 * pace.copy, pace.cpu.0[kind], xfer);
+            self.account(misses.len() - take, take);
+            take
         };
         let (copied, rest) = misses.split_at(take);
         // Only compact the rows when the full latent was too large to send in advance.

@@ -343,7 +343,8 @@ impl Resident {
             let able: Vec<_> = there.iter().map_while(|j| runs(all.place(layer, j.0)).then_some(j.1.len())).collect();
             let each = there.iter().map(|j| all.place(layer, j.0).len()).sum::<usize>() / there.len().max(1);
             let pace = self.pace.get();
-            here.extend(there.drain(..split(&able, each as f64 * pace.copy, pace.cpu.0[kind])));
+            let xfer = 2.0 * (latent.elements() * 4) as f64 * pace.copy;
+            here.extend(there.drain(..split(&able, each as f64 * pace.copy, pace.cpu.0[kind], xfer)));
         }
 
         let mut staged = 0;

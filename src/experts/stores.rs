@@ -62,37 +62,84 @@ fn host_token(all: &Experts, layer: usize) -> Result<f64> {
     Ok(samples[2])
 }
 
-/// Cap peer `card > 0` to complete layers that fit within `limit` bytes (keeping at least one
-/// full layer if it fits in `room[card]`), moving excess layers back to the lead GPU (`0`).
-fn cap_peer(at: &mut [usize], layers: &[usize], card: usize, room: usize, mut left: usize) {
-    let mut first = true;
-    for (home, &bytes) in at.iter_mut().zip(layers) {
-        if *home != card || bytes == 0 { continue; }
-        if bytes <= left || first && bytes <= room {
-            left = left.saturating_sub(bytes);
-            first = false;
-        } else {
-            *home = 0;
-        }
-    }
+/// Maximum ratio of a peer's prompt time to the lead miss path for the peer to be considered
+/// net-positive on prompts (at 3x, the peer still contributes >= 25% of parallel prompt throughput).
+const PEER_PROMPT_MAX_RATIO: f64 = 3.0;
+/// Below this prompt share (< 5% of rows), host/peer staging overhead outweighs the tiny offload,
+/// so prompt passes bypass the peer and run 100% on the lead GPU.
+const MIN_PROMPT_SHARE: f64 = 0.05;
+
+/// Whether a non-lead GPU `card > 0` is net-positive relative to the lead GPU's miss / CPU RAM baseline.
+/// A peer must either beat CPU RAM on single-token decode OR meaningfully accelerate prompts in parallel
+/// with the lead miss path.
+fn peer_beneficial(
+    peer: [f64; 2],
+    lead: Option<[f64; 2]>,
+    host_1: Option<f64>,
+    lead_miss: Option<f64>,
+) -> bool {
+    let beats_decode = host_1.map_or(true, |h| peer[0] < h);
+    let helps_prompt = match (lead_miss, lead) {
+        (Some(miss), _) => peer[1] <= miss * PEER_PROMPT_MAX_RATIO,
+        (None, Some([_, lead_512])) => peer[1] <= lead_512 * 8.0,
+        (None, None) => true,
+    };
+    beats_decode || helps_prompt
 }
 
-/// The lead can serve misses without a round trip to a second device. On slower peers
-/// fit only complete layers within the peer's VRAM budget so peer layers stay 100% resident.
-/// When the model already spills to host RAM or disk and `lead_miss` is measured, use up to
-/// 100% of the peer's VRAM unless it is >4x slower than the lead's miss path; otherwise scale
-/// its budget by relative throughput.
-fn balance(at: &mut [usize], layers: &[usize], room: &[usize], times: &[[f64; 2]], lead_miss: Option<f64>) {
-    for card in 1..room.len() {
-        let faster = times[card][0] <= times[0][0] && times[card][1] <= times[0][1];
-        if faster { continue; }
-        let relative = match lead_miss {
-            Some(miss) if times[card][1] <= miss * 4.0 => 1.0,
-            Some(miss) => (times[0][0] / times[card][0] * miss / times[card][1]).sqrt().min(1.0),
-            None => (times[0][0] / times[card][0] * times[0][1] / times[card][1]).sqrt().min(1.0),
-        };
-        cap_peer(at, layers, card, room[card], (room[card] as f64 * relative) as usize);
+/// Assign layers to GPUs in fastest-first order so every extra GPU is net >= 0:
+/// 1. Fill lead GPU 0 first with complete layers that fit in `room[0]`.
+/// 2. Rank beneficial peer GPUs `1..room.len()` by measured speed (fastest prompt first, then decode).
+///    Peers that are slower than CPU RAM on decode AND too slow to help prompts get 0 layers.
+/// 3. Assign overflow layers to each beneficial peer in fastest-first order, strictly capped to
+///    complete layers that fit 100% resident in `room[card]` (no peer spilling over PCIe).
+/// 4. Any remaining overflow layers stay on lead GPU 0 (which serves them via its dynamic hot-expert
+///    cache + RAM/CPU miss path).
+fn place_by_speed(
+    layers: &[usize],
+    room: &[usize],
+    times: &[Option<[f64; 2]>],
+    host_1: Option<f64>,
+    lead_miss: Option<f64>,
+) -> Vec<usize> {
+    let mut at = vec![0usize; layers.len()];
+    if room.len() <= 1 || layers.iter().sum::<usize>() <= room[0] {
+        return at;
     }
+    // 1. Pin complete layers that fit in lead GPU 0's VRAM first.
+    let mut pinned = vec![false; layers.len()];
+    let mut lead_left = room[0];
+    for (l, &bytes) in layers.iter().enumerate() {
+        if bytes == 0 {
+            pinned[l] = true;
+        } else if bytes <= lead_left {
+            lead_left -= bytes;
+            pinned[l] = true;
+        }
+    }
+    // 2. Collect beneficial peers and sort fastest-first.
+    let lead_time = times.first().copied().flatten();
+    let mut peers: Vec<(usize, [f64; 2])> = (1..room.len())
+        .filter_map(|card| {
+            let t = times.get(card).copied().flatten()?;
+            (room[card] > 0 && peer_beneficial(t, lead_time, host_1, lead_miss)).then_some((card, t))
+        })
+        .collect();
+    peers.sort_by(|a, b| a.1[1].total_cmp(&b.1[1]).then_with(|| a.1[0].total_cmp(&b.1[0])));
+    // 3. Fill each beneficial peer with complete overflow layers within its VRAM budget.
+    for (card, _) in peers {
+        let mut left = room[card];
+        for (l, &bytes) in layers.iter().enumerate() {
+            if pinned[l] || bytes == 0 { continue; }
+            if bytes <= left {
+                left -= bytes;
+                at[l] = card;
+                pinned[l] = true;
+            }
+        }
+    }
+    // 4. Unpinned overflow layers remain at `0` (lead GPU's hot-expert cache + miss path).
+    at
 }
 
 /// The experts that GPUs of one backend have.
@@ -296,17 +343,23 @@ impl Beside {
             *share = (*share * 1.15).min(1.0);
         }
     }
+    fn prompt_bypassed(&self, idx: usize, rows: usize) -> bool {
+        rows >= 32 && self.shares.borrow().get(idx).is_some_and(|&s| s < MIN_PROMPT_SHARE)
+    }
     /// The store of another backend that has a layer.
     pub fn of(&self, layer: usize, rows: usize) -> Option<&dyn ExpertStore> {
         let home = self.homes.borrow().get(layer).copied().unwrap_or(0);
         let i = home.checked_sub(1)?;
         let idx = self.remote_index(i);
+        if self.prompt_bypassed(idx, rows) {
+            return None;
+        }
         (rows > self.local.borrow().get(idx).copied().unwrap_or(0)).then(|| &*self.stores[i])
     }
-    /// Whether a same-backend peer `home > 0` should be bypassed on short passes.
+    /// Whether a same-backend peer `home > 0` should be bypassed on short passes or ineffective prompts.
     pub(crate) fn peer_local(&self, home: usize, rows: usize) -> bool {
         let Some(idx) = home.checked_sub(1) else { return true };
-        rows <= self.local.borrow().get(idx).copied().unwrap_or(0)
+        rows <= self.local.borrow().get(idx).copied().unwrap_or(0) || self.prompt_bypassed(idx, rows)
     }
     /// Equal finish time for a same-backend peer `home > 0` on a prompt pass.
     pub(crate) fn peer_prefix(&self, home: usize, rows: usize) -> Option<usize> {
@@ -371,7 +424,7 @@ impl Beside {
         // Warm up GPUs (single-GPU and multi-GPU), calibrate multi-GPU expert splits,
         // and build the prompt batch size cost model.
         let total = layers.iter().sum::<usize>();
-        let spilling = total > room.iter().sum::<usize>();
+        let lead_spilling = total > room[0];
         if !streamed && total > 0
             && reads.iter().all(|r| r == &layers) && layers == all.bytes(|_| true)
             && let Some(layer) = layers.iter().position(|&n| n > 0)
@@ -397,63 +450,45 @@ impl Beside {
                 }
             }
             all.usage.set_quiet(false);
-            let lead_miss = if spilling { own.time_miss(all, layer).ok().flatten() } else { None };
-            if room.len() > 1 && spilling {
-                if let Some(full) = times.iter().copied().collect::<Option<Vec<_>>>() {
-                    balance(&mut at, &layers, &room, &full, lead_miss);
-                    *self.shares.borrow_mut() = full[1..].iter().map(|t| {
-                        // Always split proportionally against the lead's miss path so both GPUs run
-                        // in parallel instead of idling the lead while the peer runs 100% alone.
-                        match lead_miss {
-                            Some(miss) => miss / (miss + t[1]),
-                            None => full[0][1] / (full[0][1] + t[1]),
-                        }
+            let lead_miss = if lead_spilling { own.time_miss(all, layer).ok().flatten() } else { None };
+            let mut skipped = vec![false; room.len()];
+            if room.len() > 1 && lead_spilling {
+                let host = host_token(all, layer).ok();
+                at = place_by_speed(&layers, &room, &times, host, lead_miss);
+                for card in 1..room.len() {
+                    if let Some(t) = times[card] && !peer_beneficial(t, times[0], host, lead_miss) {
+                        skipped[card] = true;
+                    }
+                }
+                *self.shares.borrow_mut() = (1..room.len()).map(|card| {
+                    let Some([_, many]) = times[card] else { return 0.5 };
+                    match lead_miss {
+                        Some(miss) => miss / (miss + many),
+                        None => times[0].map_or(0.5, |[_, lead]| lead / (lead + many)),
+                    }
+                }).collect();
+                // Only bypass a slower peer on short passes when its weights are also in RAM.
+                // Relayed short passes (1..=ROWS) scale linearly on a slower peer (ProductOne per token),
+                // whereas CPU batches shared experts; bypass the full relayed range when CPU beats the peer.
+                if early && let Some(host) = host {
+                    *self.local.borrow_mut() = times[1..].iter().map(|t| {
+                        t.map_or(0, |[one, _]| if one > host { super::ROWS } else { 0 })
                     }).collect();
-                    // Only bypass a slower peer when its weights are also in RAM.
-                    // Relayed short passes (1..=ROWS) scale linearly on a slower peer (ProductOne per token),
-                    // whereas CPU batches shared experts; bypass the full relayed range when CPU beats the peer.
-                    if early {
-                        let host = host_token(all, layer)?;
-                        *self.local.borrow_mut() = full[1..].iter().map(|t| {
-                            if t[0] > host { super::ROWS } else { 0 }
-                        }).collect();
-                        let shares: Vec<String> = self.shares.borrow().iter().map(|s| format!("{:.1}%", s * 100.)).collect();
-                        let line = format!(
-                            "Expert warm-up: {:.0} us/token in RAM, local row limits {:?}, prompt peer shares [{}]",
-                            host * 1e6, self.local.borrow(), shares.join(", ")
-                        );
-                        eprintln!("{line}");
-                        self.calibration.borrow_mut().push(line);
-                    }
-                } else {
-                    // Lead GPU had less than one full layer free for experts (e.g. heavy dense models):
-                    // still cap every peer to complete layers that fit in its VRAM so peers stay 100%
-                    // resident instead of spilling dozens of layers over PCIe, and calibrate prompt shares.
-                    for card in 1..room.len() {
-                        let keep = match (times[card], lead_miss) {
-                            (Some(t), Some(miss)) if t[1] > miss * 4.0 => (room[card] as f64 * (miss / t[1])).min(room[card] as f64) as usize,
-                            _ => room[card],
-                        };
-                        cap_peer(&mut at, &layers, card, room[card], keep);
-                    }
-                    if let Some(miss) = lead_miss {
-                        *self.shares.borrow_mut() = times[1..].iter().map(|t| {
-                            t.map_or(0.5, |t| miss / (miss + t[1]))
-                        }).collect();
-                    }
-                    if early {
-                        let host = host_token(all, layer)?;
-                        *self.local.borrow_mut() = times[1..].iter().map(|t| {
-                            t.map_or(0, |t| if t[0] > host { super::ROWS } else { 0 })
-                        }).collect();
-                    }
+                    let shares: Vec<String> = self.shares.borrow().iter().map(|s| format!("{:.1}%", s * 100.)).collect();
+                    let line = format!(
+                        "Expert warm-up: {:.0} us/token in RAM, local row limits {:?}, prompt peer shares [{}]",
+                        host * 1e6, self.local.borrow(), shares.join(", ")
+                    );
+                    eprintln!("{line}");
+                    self.calibration.borrow_mut().push(line);
                 }
             }
             for (i, t) in times.iter().enumerate() {
                 let count = at.iter().filter(|&&h| h == i).count();
                 let unit = if count == 1 { "layer" } else { "layers" };
                 if let Some([one, many]) = t {
-                    let line = format!("GPU {i} expert warm-up: {:.0} us/token, {:.2} ms/{PROMPT} rows, {count} {unit}", one * 1e6, many * 1e3);
+                    let note = if skipped[i] { " (skipped: slower than lead/CPU baseline)" } else { "" };
+                    let line = format!("GPU {i} expert warm-up: {:.0} us/token, {:.2} ms/{PROMPT} rows, {count} {unit}{note}", one * 1e6, many * 1e3);
                     eprintln!("{line}");
                     self.calibration.borrow_mut().push(line);
                 }
@@ -569,17 +604,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slower_peers_keep_whole_layers_within_budget() {
-        let mut at = [1, 1, 2, 1, 0, 1, 2, 1];
-        balance(&mut at, &[10; 8], &[10, 40, 20], &[[1., 1.], [2., 2.], [0.5, 0.5]], None);
-        assert_eq!(at, [1, 1, 2, 0, 0, 0, 2, 0]);
-        balance(&mut at, &[10; 8], &[10, 40, 20], &[[1., 1.], [10., 10.], [1., 1.]], None);
-        assert_eq!(at, [1, 0, 2, 0, 0, 0, 2, 0]);
-        // When spilling with prompt splitting, a slower peer keeps all layers that fit in its VRAM,
-        // and demotes excess layers past its VRAM capacity back to the lead.
-        let mut at = [1, 1, 1, 1, 1, 1, 0, 0];
-        balance(&mut at, &[10; 8], &[10, 40], &[[1., 1.], [5., 3.]], Some(2.0));
-        assert_eq!(at, [1, 1, 1, 1, 0, 0, 0, 0]);
+    fn speed_ranked_placement_never_uses_net_negative_peers() {
+        // 3 GPUs: fast lead (2080S, 16 layers), medium peer (P106, 17 layers), huge slow iGPU (610M, 68 layers).
+        // iGPU is slower than CPU on decode (1463 us > 270 us) AND 16x slower than lead miss on prompt (719 ms > 45 ms * 3).
+        let layers = vec![300; 41];
+        let room = [5000, 5200, 21000];
+        let times = [
+            Some([94e-6, 4.2e-3]),
+            Some([377e-6, 20.4e-3]),
+            Some([1463e-6, 719.5e-3]),
+        ];
+        let at = place_by_speed(&layers, &room, &times, Some(270e-6), Some(45e-3));
+        assert_eq!(at.iter().filter(|&&h| h == 0).count(), 24);
+        assert_eq!(at.iter().filter(|&&h| h == 1).count(), 17);
+        assert_eq!(at.iter().filter(|&&h| h == 2).count(), 0);
+
+        // If GPU 2 is fast (beats GPU 1), GPU 0 fills first, then GPU 2, then GPU 1.
+        let fast3 = [
+            Some([94e-6, 4.2e-3]),
+            Some([377e-6, 20.4e-3]),
+            Some([150e-6, 8.0e-3]),
+        ];
+        let at = place_by_speed(&layers, &[5000, 5200, 5200], &fast3, Some(270e-6), Some(45e-3));
+        assert_eq!(at.iter().filter(|&&h| h == 0).count(), 16);
+        assert_eq!(at.iter().filter(|&&h| h == 2).count(), 17);
+        assert_eq!(at.iter().filter(|&&h| h == 1).count(), 8);
+
+        // When lead GPU has room for all layers, peers get 0 layers.
+        let at = place_by_speed(&[300; 10], &[5000, 5200], &times[..2], Some(270e-6), Some(45e-3));
+        assert!(at.iter().all(|&h| h == 0));
+
+        // When lead GPU has < 1 layer free (`times[0] == None`), beneficial peer still gets complete layers
+        // while a net-negative iGPU gets 0.
+        let no_lead = [None, Some([377e-6, 20.4e-3]), Some([1463e-6, 719.5e-3])];
+        let at = place_by_speed(&[300; 10], &[100, 1200, 21000], &no_lead, Some(270e-6), Some(45e-3));
+        assert_eq!(at.iter().filter(|&&h| h == 1).count(), 4);
+        assert_eq!(at.iter().filter(|&&h| h == 2).count(), 0);
+        assert_eq!(at.iter().filter(|&&h| h == 0).count(), 6);
     }
 
     #[test]
