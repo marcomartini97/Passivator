@@ -65,8 +65,9 @@ pub trait Gpu: Eyes + 'static {
     fn open(gpus: &[i32], shares: &[f64]) -> Result<Self::Team>;
     /// Opens a team that may span multiple backends (e.g. `0:cuda,0:vulkan`).
     fn open_specs(specs: &[DeviceSpec], split: &Split) -> Result<Self::Team>;
-    /// Calibrate unweighted matrix shares when the lead has room for dense weights.
-    fn tune_matrices(_team: &mut Self::Team) -> Result<()> { Ok(()) }
+    /// Calibrate unweighted matrix shares. When `dense` exceeds the lead GPU's comfortable budget,
+    /// keep enough peer share to offload the excess while skipping small matrices.
+    fn tune_matrices(_team: &mut Self::Team, _dense: Option<u64>) -> Result<()> { Ok(()) }
     /// Free bytes of each of them.
     fn free(team: &Self::Team) -> Result<Vec<u64>>;
     /// `limit`: the most bytes of experts on each of them.

@@ -62,32 +62,36 @@ fn host_token(all: &Experts, layer: usize) -> Result<f64> {
     Ok(samples[2])
 }
 
+/// Cap peer `card > 0` to complete layers that fit within `limit` bytes (keeping at least one
+/// full layer if it fits in `room[card]`), moving excess layers back to the lead GPU (`0`).
+fn cap_peer(at: &mut [usize], layers: &[usize], card: usize, room: usize, mut left: usize) {
+    let mut first = true;
+    for (home, &bytes) in at.iter_mut().zip(layers) {
+        if *home != card || bytes == 0 { continue; }
+        if bytes <= left || first && bytes <= room {
+            left = left.saturating_sub(bytes);
+            first = false;
+        } else {
+            *home = 0;
+        }
+    }
+}
+
 /// The lead can serve misses without a round trip to a second device. On slower peers
 /// fit only complete layers within the peer's VRAM budget so peer layers stay 100% resident.
-/// When the model already spills to host RAM and a peer has both prompt splitting (`lead_miss`)
-/// and short-pass bypass (`bypass`), use up to 100% of the peer's VRAM unless it is >4x slower
-/// than the lead's miss path; otherwise scale its budget by relative throughput.
-fn balance(at: &mut [usize], layers: &[usize], room: &[usize], times: &[[f64; 2]], lead_miss: Option<f64>, bypass: bool) {
+/// When the model already spills to host RAM or disk and `lead_miss` is measured, use up to
+/// 100% of the peer's VRAM unless it is >4x slower than the lead's miss path; otherwise scale
+/// its budget by relative throughput.
+fn balance(at: &mut [usize], layers: &[usize], room: &[usize], times: &[[f64; 2]], lead_miss: Option<f64>) {
     for card in 1..room.len() {
         let faster = times[card][0] <= times[0][0] && times[card][1] <= times[0][1];
         if faster { continue; }
         let relative = match lead_miss {
-            Some(miss) if bypass && times[card][1] <= miss * 4.0 => 1.0,
+            Some(miss) if times[card][1] <= miss * 4.0 => 1.0,
             Some(miss) => (times[0][0] / times[card][0] * miss / times[card][1]).sqrt().min(1.0),
             None => (times[0][0] / times[card][0] * times[0][1] / times[card][1]).sqrt().min(1.0),
         };
-        let mut left = (room[card] as f64 * relative) as usize;
-        let mut first = true;
-        for (home, &bytes) in at.iter_mut().zip(layers) {
-            if *home != card || bytes == 0 { continue; }
-            // Keep one full layer on a requested peer even when its proportional share is smaller.
-            if bytes <= left || first && bytes <= room[card] {
-                left = left.saturating_sub(bytes);
-                first = false;
-            } else {
-                *home = 0;
-            }
-        }
+        cap_peer(at, layers, card, room[card], (room[card] as f64 * relative) as usize);
     }
 }
 
@@ -262,45 +266,46 @@ impl Beside {
         let total = layers.iter().sum::<usize>();
         if !streamed && room.len() > 1 && total > room.iter().sum::<usize>()
             && reads.iter().all(|r| r == &layers) && layers == all.bytes(|_| true)
-            && let Some(layer) = layers.iter().position(|&n| n > 0 && room.iter().all(|&free| free >= n))
+            && let Some(layer) = layers.iter().position(|&n| n > 0 && room[1..].iter().any(|&free| free >= n))
         {
-            let mut times = Vec::new();
+            let mut times: Vec<Option<[f64; 2]>> = Vec::with_capacity(room.len());
             all.usage.set_quiet(true);
             for (i, &free) in room.iter().enumerate() {
+                if free < layers[layer] {
+                    times.push(None);
+                    continue;
+                }
                 let got = if i < gpus {
                     own.time_layer(i, all, layer, free)
                 } else {
                     self.stores[i - gpus].time_layer(0, all, layer, free)
                 };
                 match got {
-                    Ok(Some(t)) => times.push(t),
-                    Ok(None) => break,
+                    Ok(t) => times.push(t),
                     Err(e) => {
                         eprintln!("GPU {i} expert warm-up failed, using memory placement: {e}");
-                        break;
+                        times.push(None);
                     }
                 }
             }
             all.usage.set_quiet(false);
-            if times.len() == room.len() {
-                // Compare each resident peer against the lead GPU's miss path (0 resident experts),
-                // since splitting a peer's layer sends the remainder through the lead's miss path.
-                let lead_miss = own.time_miss(all, layer).ok().flatten();
-                balance(&mut at, &layers, &room, &times, lead_miss, early);
-                *self.shares.borrow_mut() = times[1..].iter().map(|t| {
+            let lead_miss = own.time_miss(all, layer).ok().flatten();
+            if let Some(full) = times.iter().copied().collect::<Option<Vec<_>>>() {
+                balance(&mut at, &layers, &room, &full, lead_miss);
+                *self.shares.borrow_mut() = full[1..].iter().map(|t| {
                     // Always split proportionally against the lead's miss path so both GPUs run
                     // in parallel instead of idling the lead while the peer runs 100% alone.
                     match lead_miss {
                         Some(miss) => miss / (miss + t[1]),
-                        None => times[0][1] / (times[0][1] + t[1]),
+                        None => full[0][1] / (full[0][1] + t[1]),
                     }
                 }).collect();
                 // Only bypass a slower peer when its weights are also in RAM.
                 // Relayed short passes (1..=ROWS) scale linearly on a slower peer (ProductOne per token),
                 // whereas CPU batches shared experts; bypass the full relayed range when CPU beats the peer.
-                if early && times.len() > 1 {
+                if early && full.len() > 1 {
                     let host = host_token(all, layer)?;
-                    *self.local.borrow_mut() = times[1..].iter().map(|t| {
+                    *self.local.borrow_mut() = full[1..].iter().map(|t| {
                         if t[0] > host { super::ROWS } else { 0 }
                     }).collect();
                     let shares: Vec<String> = self.shares.borrow().iter().map(|s| format!("{:.1}%", s * 100.)).collect();
@@ -311,12 +316,43 @@ impl Beside {
                     eprintln!("{line}");
                     self.calibration.borrow_mut().push(line);
                 }
-                for (i, [one, many]) in times.iter().enumerate() {
+                for (i, [one, many]) in full.iter().enumerate() {
                     let count = at.iter().filter(|&&h| h == i).count();
                     let unit = if count == 1 { "layer" } else { "layers" };
                     let line = format!("GPU {i} expert warm-up: {:.0} us/token, {:.2} ms/{PROMPT} rows, {count} {unit}", one * 1e6, many * 1e3);
                     eprintln!("{line}");
                     self.calibration.borrow_mut().push(line);
+                }
+            } else {
+                // Lead GPU had less than one full layer free for experts (e.g. heavy dense models):
+                // still cap every peer to complete layers that fit in its VRAM so peers stay 100%
+                // resident instead of spilling dozens of layers over PCIe, and calibrate prompt shares.
+                for card in 1..room.len() {
+                    let keep = match (times[card], lead_miss) {
+                        (Some(t), Some(miss)) if t[1] > miss * 4.0 => (room[card] as f64 * (miss / t[1])).min(room[card] as f64) as usize,
+                        _ => room[card],
+                    };
+                    cap_peer(&mut at, &layers, card, room[card], keep);
+                }
+                if let Some(miss) = lead_miss {
+                    *self.shares.borrow_mut() = times[1..].iter().map(|t| {
+                        t.map_or(0.5, |t| miss / (miss + t[1]))
+                    }).collect();
+                }
+                if early && times.len() > 1 {
+                    let host = host_token(all, layer)?;
+                    *self.local.borrow_mut() = times[1..].iter().map(|t| {
+                        t.map_or(0, |t| if t[0] > host { super::ROWS } else { 0 })
+                    }).collect();
+                }
+                for (i, t) in times.iter().enumerate() {
+                    let count = at.iter().filter(|&&h| h == i).count();
+                    let unit = if count == 1 { "layer" } else { "layers" };
+                    if let Some([one, many]) = t {
+                        let line = format!("GPU {i} expert warm-up: {:.0} us/token, {:.2} ms/{PROMPT} rows, {count} {unit}", one * 1e6, many * 1e3);
+                        eprintln!("{line}");
+                        self.calibration.borrow_mut().push(line);
+                    }
                 }
             }
         }
@@ -380,14 +416,14 @@ mod tests {
     #[test]
     fn slower_peers_keep_whole_layers_within_budget() {
         let mut at = [1, 1, 2, 1, 0, 1, 2, 1];
-        balance(&mut at, &[10; 8], &[10, 40, 20], &[[1., 1.], [2., 2.], [0.5, 0.5]], None, false);
+        balance(&mut at, &[10; 8], &[10, 40, 20], &[[1., 1.], [2., 2.], [0.5, 0.5]], None);
         assert_eq!(at, [1, 1, 2, 0, 0, 0, 2, 0]);
-        balance(&mut at, &[10; 8], &[10, 40, 20], &[[1., 1.], [10., 10.], [1., 1.]], None, false);
+        balance(&mut at, &[10; 8], &[10, 40, 20], &[[1., 1.], [10., 10.], [1., 1.]], None);
         assert_eq!(at, [1, 0, 2, 0, 0, 0, 2, 0]);
-        // When spilling with prompt splitting and decode bypass, a slower peer keeps all layers that fit in its VRAM,
+        // When spilling with prompt splitting, a slower peer keeps all layers that fit in its VRAM,
         // and demotes excess layers past its VRAM capacity back to the lead.
         let mut at = [1, 1, 1, 1, 1, 1, 0, 0];
-        balance(&mut at, &[10; 8], &[10, 40], &[[1., 1.], [5., 3.]], Some(2.0), true);
+        balance(&mut at, &[10; 8], &[10, 40], &[[1., 1.], [5., 3.]], Some(2.0));
         assert_eq!(at, [1, 1, 1, 1, 0, 0, 0, 0]);
     }
 

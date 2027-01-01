@@ -142,8 +142,9 @@ impl<D: Device> Team<D> {
     }
     /// Measure each GPU's sustained matrix rate (both single-row decode and batched
     /// prefill) and peer round-trip floor across same-backend peers and cross-backend
-    /// remotes. Only split matrices whose local product covers the peer round trip.
-    pub(crate) fn tune_matrices(&mut self) -> io::Result<()> {
+    /// remotes. When `dense` exceeds the lead GPU's comfortable budget (`2/3` of free VRAM),
+    /// offload only the minimum excess share onto peers while keeping small matrices on the lead.
+    pub(crate) fn tune_matrices(&mut self, dense: Option<u64>) -> io::Result<()> {
         if self.others.is_empty() && self.remotes.is_empty() { return Ok(()); }
         const COLS: usize = 4096;
         const ROWS: usize = 8192;
@@ -226,21 +227,51 @@ impl<D: Device> Team<D> {
             floor = floor.max(small * asym);
             shares.push(eff);
         }
-        // Drop peers whose share is too small to amortize cross-GPU sync and copy overhead
-        // (especially under PCIe contention from expert refills).
-        const MIN_SHARE: f64 = 0.15;
+        // Compute whether dense weights exceed the lead GPU's comfortable budget (82% of free VRAM,
+        // leaving ~18% for KV cache, scratch, and staging — keeping dense matmuls off slower peers
+        // whenever possible so peers can dedicate their VRAM to 100%-resident sparse experts).
+        let free0 = self.free(0, false)? as f64;
+        let budget0 = free0 * 0.82;
+        let need_share = dense.map_or(0.0, |d| {
+            let d = d as f64;
+            if d > budget0 && d > 0.0 {
+                // Account for ~20% of dense weights in small unsplit matrices.
+                ((d - budget0) / (d * 0.80)).clamp(0.0, 0.50)
+            } else {
+                0.0
+            }
+        });
         let raw_sum: f64 = shares.iter().sum();
         let mut kept = shares.clone();
-        for s in &mut kept[1..] {
-            if raw_sum > 0. && *s / raw_sum < MIN_SHARE {
-                *s = 0.0;
+        if need_share == 0.0 {
+            // Drop peers whose share is too small to amortize cross-GPU sync and copy overhead
+            // (especially under PCIe contention from expert refills).
+            const MIN_SHARE: f64 = 0.15;
+            for s in &mut kept[1..] {
+                if raw_sum > 0. && *s / raw_sum < MIN_SHARE {
+                    *s = 0.0;
+                }
+            }
+        } else {
+            // Dense weights exceed GPU 0's budget: ensure peers take at least `need_share`
+            // (distributed proportionally to peer speed) instead of an uncalibrated 50/50 split.
+            let raw_peer: f64 = kept[1..].iter().sum();
+            let cur_share = if raw_sum > 0. { raw_peer / raw_sum } else { 0.0 };
+            if cur_share < need_share && raw_peer > 0.0 {
+                let target_peer = lead_rate * need_share / (1.0 - need_share);
+                let scale = target_peer / raw_peer;
+                for s in &mut kept[1..] {
+                    *s *= scale;
+                }
             }
         }
         let peer_sum: f64 = kept[1..].iter().sum();
         let moved = (peer_sum / (lead_rate + peer_sum)).max(0.01);
         // Splitting breaks even only when the work moved off the lead GPU covers the peer round-trip floor.
         let least = ((ROWS * STRIDE) as f64 * floor * lead_rate / moved) as usize;
-        self.least = least.max(LEAST);
+        // When offloading for capacity, cap the split threshold at 32 MiB so tiny router/stream
+        // matrices stay on GPU 0 while large attention/FFN/output matrices still offload enough VRAM.
+        self.least = if need_share > 0.0 { least.clamp(LEAST, 32 << 20) } else { least.max(LEAST) };
         for rate in &mut shares {
             *rate *= (ROWS * STRIDE) as f64 / 1e9;
         }
@@ -765,7 +796,7 @@ mod tests {
     fn tune_matrices_sets_positive_shares_on_cuda() {
         let specs: Vec<DeviceSpec> = "cuda:0,cuda:0".split(',').map(|s| s.parse().unwrap()).collect();
         let mut team = Team::<crate::gpu::cuda::Device>::open_specs(BackendKind::Cuda, &specs, &Split::default()).unwrap();
-        team.tune_matrices().unwrap();
+        team.tune_matrices(None).unwrap();
         assert_eq!(team.split.shares.len(), 2);
         assert!(team.split.shares.iter().all(|&r| r > 0. && r.is_finite()));
     }

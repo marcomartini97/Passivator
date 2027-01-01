@@ -190,8 +190,8 @@ impl Gpu for Vulkan {
     fn open_specs(specs: &[crate::gpu::DeviceSpec], split: &crate::engine::gpu::Split) -> Result<Team> {
         Team::open_specs(crate::gpu::BackendKind::Vulkan, specs, split)
     }
-    fn tune_matrices(team: &mut Team) -> Result<()> {
-        team.tune_matrices()
+    fn tune_matrices(team: &mut Team, dense: Option<u64>) -> Result<()> {
+        team.tune_matrices(dense)
     }
     fn free(team: &Team) -> Result<Vec<u64>> {
         (0..team.count()).map(|i| team.free(i, false).map(|n| n as u64)).collect()

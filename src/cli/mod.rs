@@ -90,13 +90,13 @@ fn gpus<C: Gpu>(path: &str, f: &Flags) -> Result<C::Team> {
     }
     let split = f.0.get("split").map_or(Ok(Split::default()), |s| s.parse())?;
     let mut team = C::open_specs(&specs, &split)?;
-    // When memory is tight, keep the full capacity split. Explicit proportions
-    // and models that share the team with a draft network also keep their split.
+    // Calibrate matrix shares whenever splitting matrices with default shares, including
+    // heavy models whose dense weights exceed the lead GPU's budget (so slow peers only
+    // take the minimum offload needed instead of an uncalibrated 50/50 split).
     if split.matrices && split.experts && split.shares.is_empty() && specs.len() > 1
         && !f.0.contains_key("draft-model") && path.ends_with(".gguf")
         && let Some(dense) = shards::Shards::open(path)?.dense()
-        && dense <= C::free(&team)?[0] / 3 * 2
-        && let Err(e) = C::tune_matrices(&mut team)
+        && let Err(e) = C::tune_matrices(&mut team, Some(dense))
     {
         eprintln!("Matrix warm-up failed, using equal shares: {e}");
     }

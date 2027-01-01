@@ -1252,10 +1252,10 @@ impl Device {
                 }
                 self.holds(x, &[rows, heads, apart])?;
                 self.holds(out, &[rows, heads, height])?;
-                let (n, stride) = (blocks(&[rows, heads, height / 32])?, stride(w.kind, cols)?);
+                let (n, stride) = (blocks(&[rows.div_ceil(8), heads, height / 32])?, stride(w.kind, cols)?);
                 let (a, x, o, kind) = (w.buffer.ptr, x.ptr, out.ptr, w.kind);
                 // SAFETY: `packed` checked the matrices, and the vectors are inside their buffers.
-                unsafe { self.launch(Kernel::HeadProducts, n, args![a, x, o, kind, stride, cols, apart, height, heads]) }
+                unsafe { self.launch(Kernel::HeadProducts, n, args![a, x, o, kind, stride, cols, apart, height, heads, rows]) }
             }
             Op::LatentRows { x, gain, angles, out, width, still, each, rows, eps } => {
                 out.forget();

@@ -20,37 +20,52 @@ unsafe fn eights(row: *const u8, b: usize, kind: u32) -> (*const u8, *const u8) 
     }
 }
 /// Matrix `h` of a stack times vector `h` of each row: `x` is `[row][head][apart]`, of which `cols` values count, and `out`
-/// `[row][head][height]`. A warp makes four values, from two blocks of 32 weights at a time.
+/// `[row][head][height]`. A warp makes four values for up to eight tokens of the same head, reading each weight block once.
 #[unsafe(no_mangle)]
 pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_head_products(
-    w: *const u8, x: *const f32, out: *mut f32, kind: u32, stride: u32, cols: u32, apart: u32, height: u32, heads: u32,
+    w: *const u8, x: *const f32, out: *mut f32, kind: u32, stride: u32, cols: u32, apart: u32, height: u32, heads: u32, rows: u32,
 ) {
     let (id, each) = (local_id() as usize, height as usize / 4);
     let (lane, unit) = (id % 32, group_id() as usize * 8 + id / 32);
-    let (all, first) = (unit / each, unit % each * 4);
-    let x = x.add(all * apart as usize);
-    let w = w.add((all % heads as usize * height as usize + first) * stride as usize);
+    let (tile, first) = (unit / each, unit % each * 4);
+    let (heads_u, height_u, apart_u) = (heads as usize, height as usize, apart as usize);
+    let (row0, head) = (tile / heads_u * 8, tile % heads_u);
+    let count = (rows as usize - row0).min(8);
+    let x_base = x.add((row0 * heads_u + head) * apart_u);
+    let t_stride = heads_u * apart_u;
+    let w = w.add((head * height_u + first) * stride as usize);
     let (half, pair, blocks) = (lane / 16, lane % 16, cols as usize / 32);
-    let mut total = [0f32; 4];
+    let mut total = [[0f32; 4]; 8];
     let mut b = half;
     while b < blocks {
-        let v = x.add(32 * b + 2 * pair);
-        let (v0, v1) = (*v, *v.add(1));
-        let (mut codes, mut scales) = ([0u16; 4], [0f32; 4]);
+        let (mut w0, mut w1) = ([0f32; 4], [0f32; 4]);
         unrolled!(r < 4, {
             let (s, c) = eights(w.add(r * stride as usize), b, kind);
-            codes[r] = *(c as *const u16).add(pair);
-            scales[r] = common::half(s);
+            let code = *(c as *const u16).add(pair);
+            let scale = common::half(s);
+            w0[r] = scale * (code as u8 as i8) as f32;
+            w1[r] = scale * ((code >> 8) as u8 as i8) as f32;
         });
-        unrolled!(r < 4, {
-            total[r] += scales[r] * (v0 * (codes[r] as u8 as i8) as f32 + v1 * ((codes[r] >> 8) as u8 as i8) as f32);
+        let col = 32 * b + 2 * pair;
+        unrolled!(t < 8, {
+            if t < count {
+                let v = x_base.add(t * t_stride + col);
+                let (v0, v1) = (*v, *v.add(1));
+                unrolled!(r < 4, {
+                    total[t][r] += v0 * w0[r] + v1 * w1[r];
+                });
+            }
         });
         b += 2;
     }
-    let to = out.add(all * height as usize + first);
-    unrolled!(r < 4, {
-        let s = sum(total[r]);
-        if lane == r { *to.add(r) = s; }
+    unrolled!(t < 8, {
+        if t < count {
+            let to = out.add(((row0 + t) * heads_u + head) * height_u + first);
+            unrolled!(r < 4, {
+                let s = sum(total[t][r]);
+                if lane == r { *to.add(r) = s; }
+            });
+        }
     });
 }
 /// Value `i` of neighbouring pairs after their turn. `angles` has a cosine and a sine for each pair.
