@@ -336,6 +336,15 @@ impl Compute for Vulkan {
     fn best(&self, x: &Vector) -> Result<u32> {
         self.e.sample(x, Sampling::default())
     }
+    fn best_rows(&self, x: &Vector, n: usize) -> Result<Vec<u32>> {
+        if n == 0 {
+            return Ok(vec![]);
+        }
+        let width = x.elements() / n;
+        let parts: Vec<Vector> = (0..n).map(|i| self.e.part(x, i * width, width)).collect::<Result<_>>()?;
+        let reqs: Vec<_> = parts.iter().map(|p| (p, Sampling::default())).collect();
+        self.e.sample_each(&reqs)
+    }
     fn size(&self, x: &Vector) -> usize {
         x.elements()
     }

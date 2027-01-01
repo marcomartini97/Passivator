@@ -141,6 +141,14 @@ pub trait Compute: Sized {
     fn best(&self, x: &Self::Row) -> Result<u32> {
         Ok(highest(&self.host(x)?))
     }
+    /// The argmax of each of `n` consecutive rows of `x`.
+    fn best_rows(&self, x: &Self::Row, n: usize) -> Result<Vec<u32>> {
+        if n == 0 {
+            return Ok(vec![]);
+        }
+        let width = self.size(x) / n;
+        (0..n).map(|i| self.best(&self.part(x, i * width, width)?)).collect()
+    }
     /// How many values it has.
     fn size(&self, x: &Self::Row) -> usize;
     fn part(&self, x: &Self::Row, from: usize, n: usize) -> Result<Self::Row>;

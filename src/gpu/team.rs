@@ -226,7 +226,17 @@ impl<D: Device> Team<D> {
             floor = floor.max(small * asym);
             shares.push(eff);
         }
-        let peer_sum: f64 = shares[1..].iter().sum();
+        // Drop peers whose share is too small to amortize cross-GPU sync and copy overhead
+        // (especially under PCIe contention from expert refills).
+        const MIN_SHARE: f64 = 0.15;
+        let raw_sum: f64 = shares.iter().sum();
+        let mut kept = shares.clone();
+        for s in &mut kept[1..] {
+            if raw_sum > 0. && *s / raw_sum < MIN_SHARE {
+                *s = 0.0;
+            }
+        }
+        let peer_sum: f64 = kept[1..].iter().sum();
         let moved = (peer_sum / (lead_rate + peer_sum)).max(0.01);
         // Splitting breaks even only when the work moved off the lead GPU covers the peer round-trip floor.
         let least = ((ROWS * STRIDE) as f64 * floor * lead_rate / moved) as usize;
@@ -234,12 +244,20 @@ impl<D: Device> Team<D> {
         for rate in &mut shares {
             *rate *= (ROWS * STRIDE) as f64 / 1e9;
         }
-        let sum: f64 = shares.iter().sum();
-        let pcts: Vec<String> = shares.iter().map(|r| format!("{:.1}%", if sum > 0. { r / sum * 100. } else { 0. })).collect();
-        let line = format!("Matrix warm-up: {shares:.1?} GB/s, shares [{}], splitting from {} MiB", pcts.join(", "), self.least >> 20);
+        let sum: f64 = kept.iter().sum();
+        let pcts: Vec<String> = kept.iter().map(|r| format!("{:.1}%", if sum > 0. { r / sum * 100. } else { 0. })).collect();
+        let line = if peer_sum == 0.0 {
+            self.split.matrices = false;
+            format!("Matrix warm-up: {shares:.1?} GB/s, dense matrices on lead GPU")
+        } else {
+            format!("Matrix warm-up: {shares:.1?} GB/s, shares [{}], splitting from {} MiB", pcts.join(", "), self.least >> 20)
+        };
         eprintln!("{line}");
         self.calibration = Some(line);
-        self.split.shares = shares;
+        for rate in &mut kept {
+            *rate *= (ROWS * STRIDE) as f64 / 1e9;
+        }
+        self.split.shares = kept;
         Ok(())
     }
     /// Calibration summary for server startup output.

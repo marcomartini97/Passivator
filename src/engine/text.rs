@@ -2,7 +2,7 @@
 //! model's own small network, and several texts in one pass. A model gets all of it by being a `Decoder`.
 use super::{
     Model,
-    compute::{Compute, Decoder, Drafting, Mark, Sequence, Target, highest},
+    compute::{Compute, Decoder, Drafting, Mark, Sequence, Target},
     helper::Helper,
     ngram::{Drafter, Drafts, Passages},
     rows::Area,
@@ -599,13 +599,18 @@ impl<C: Compute, M: Decoder<C>> Drafts for Text<C, M> {
         self.model.compute().within("output", || self.model.each_logits(&hidden, ids.len()))
     }
     fn best_each(&mut self, ids: &[u32]) -> Result<Vec<u32>> {
-        if ids.len() != 1 {
-            return Ok(self.read_each(ids)?.iter().map(|row| highest(row)).collect());
+        if ids.len() == 1 {
+            // The scores stay where they are.
+            let scores = self.next(ids[0])?;
+            let o = self.model.compute();
+            return Ok(vec![o.within("output", || o.best(&scores))?]);
         }
-        // The scores stay where they are.
-        let scores = self.next(ids[0])?;
+        let hidden = self.pass(ids, true)?;
         let o = self.model.compute();
-        Ok(vec![o.within("output", || o.best(&scores))?])
+        o.within("output", || {
+            let scores = self.model.scores(&hidden, 0, ids.len())?;
+            o.best_rows(&scores, ids.len())
+        })
     }
     fn propose(&mut self, last: u32, most: usize) -> Result<Vec<u32>> {
         let copied = self.copied(last, most, 1);

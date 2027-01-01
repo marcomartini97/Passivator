@@ -854,16 +854,21 @@ impl Engine {
         for ((size, shape), kind) in sizes.iter_mut().zip([[cols, rows], [cols, rows], [rows, cols]]).zip(kinds) {
             *size = crate::quant::blocks::bytes(kind, &shape.map(u64::from))? as usize;
         }
+        let alone = if self.0.pre_turing() { 1 } else { ALONE };
+        // On large prompt batches that already dispatch to ProductFew/ProductMany, sending a few
+        // tiny-run experts to ProductOne would force `round_rows` over the entire activation tensor.
+        let batch_has_tiles = jobs.iter().any(|(_, on)| on.len() as u32 > alone);
+        let max_row = jobs.iter().flat_map(|(_, on)| on.iter().copied()).max().unwrap_or(0);
+        let skip_one = batch_has_tiles && max_row >= super::ops::FEW;
         for (u, on) in jobs {
             let mut at = [0; 3];
             for (i, kind) in kinds.into_iter().enumerate() {
                 let known = super::readable(kind) && u.at[i].is_multiple_of(4);
                 at[i] = u.block.address(self, u.at[i], sizes[i]).filter(|_| known).ok_or_else(|| io::Error::other("invalid gated unit"))?;
             }
-            let alone = if self.0.pre_turing() { 8 } else { ALONE };
             for run in on.chunks(super::ops::MANY as usize) {
                 let n = run.len() as u32;
-                let (class, each) = if n <= alone { (0, 1) } else { (if n <= super::ops::FEW { 1 } else { 2 }, run.len()) };
+                let (class, each) = if !skip_one && n <= alone { (0, 1) } else { (if n <= super::ops::FEW { 1 } else { 2 }, run.len()) };
                 for run in run.chunks(each) {
                     at.iter().for_each(|p| parts[class].extend(p.to_ne_bytes()));
                     parts[class].extend((index.len() as u32).to_ne_bytes());
@@ -1487,7 +1492,9 @@ mod tests {
     #[test]
     #[ignore = "requires NVIDIA GPU"]
     fn every_type_matches_the_cpu() {
-        let gpu = Cuda::new(&Engine::new(0).unwrap(), 0);
+        let engine = Engine::new(0).unwrap();
+        let pre_turing = engine.0.pre_turing();
+        let gpu = Cuda::new(&engine, 0);
         let mut seed = 7u32;
         let mut next = || {
             seed = seed.wrapping_mul(0x915F_77F5).wrapping_add(1);
@@ -1515,8 +1522,10 @@ mod tests {
                 let length = |v: &[f32]| v.iter().map(|a| a * a).sum::<f32>().sqrt();
                 // A value rounded to seven bits and a sign is off by a 440th of the largest of 32, which is 1.7 times the typical
                 // one, and the errors of `cols` values add up like their root. Five times that never happens.
-                // FP4 goes by way of bytes for many rows too, where the matrix is tall.
-                let bytes = n <= 8 && !matches!(kind, 0 | 1 | 30 | 43 | 131..=133) || n > 32 && rows >= 1024 && matches!(kind, 39 | 40 | 133);
+                // FP4 goes by way of bytes for many rows too, where the matrix is tall; Pascal uses dp4a for all Coded types.
+                let bytes = n <= 8 && !matches!(kind, 0 | 1 | 30 | 43 | 131..=133)
+                    || n > 32 && rows >= 1024 && matches!(kind, 39 | 40 | 133)
+                    || pre_turing && !matches!(kind, 0 | 1 | 29 | 30 | 43 | 131..=134);
                 // Among the millions of values of many rows, a few are.
                 let times = if n <= 8 { 5.0 } else { 6.5 };
                 let limit = if bytes { times * 1.7 / 440.0 / (cols as f32).sqrt() } else if kind == 19 { 3e-4 } else { 1.5e-4 };

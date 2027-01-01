@@ -742,6 +742,15 @@ impl Compute for Cuda {
     fn best(&self, scores: &Vector) -> Result<u32> {
         self.e.sample(scores, Sampling::default())
     }
+    fn best_rows(&self, scores: &Vector, n: usize) -> Result<Vec<u32>> {
+        if n == 0 {
+            return Ok(vec![]);
+        }
+        let width = scores.elements() / n;
+        let parts: Vec<Vector> = (0..n).map(|i| self.e.part(scores, i * width, width)).collect::<Result<_>>()?;
+        let reqs: Vec<_> = parts.iter().map(|p| (p, Sampling::default())).collect();
+        self.e.sample_each(&reqs)
+    }
     fn host(&self, x: &Vector) -> Result<Vec<f32>> {
         self.e.download(x)
     }

@@ -62,12 +62,20 @@ fn host_token(all: &Experts, layer: usize) -> Result<f64> {
     Ok(samples[2])
 }
 
-/// The lead can serve misses without a round trip to a second device. On slower
-/// peers fit complete layers and scale their share by relative throughput.
-fn balance(at: &mut [usize], layers: &[usize], room: &[usize], times: &[[f64; 2]]) {
+/// The lead can serve misses without a round trip to a second device. On slower peers
+/// fit only complete layers within the peer's VRAM budget so peer layers stay 100% resident.
+/// When the model already spills to host RAM and a peer has both prompt splitting (`lead_miss`)
+/// and short-pass bypass (`bypass`), use up to 100% of the peer's VRAM unless it is >4x slower
+/// than the lead's miss path; otherwise scale its budget by relative throughput.
+fn balance(at: &mut [usize], layers: &[usize], room: &[usize], times: &[[f64; 2]], lead_miss: Option<f64>, bypass: bool) {
     for card in 1..room.len() {
-        let relative = (times[0][0] / times[card][0] * times[0][1] / times[card][1]).sqrt();
-        if relative >= 1.0 { continue; }
+        let faster = times[card][0] <= times[0][0] && times[card][1] <= times[0][1];
+        if faster { continue; }
+        let relative = match lead_miss {
+            Some(miss) if bypass && times[card][1] <= miss * 4.0 => 1.0,
+            Some(miss) => (times[0][0] / times[card][0] * miss / times[card][1]).sqrt().min(1.0),
+            None => (times[0][0] / times[card][0] * times[0][1] / times[card][1]).sqrt().min(1.0),
+        };
         let mut left = (room[card] as f64 * relative) as usize;
         let mut first = true;
         for (home, &bytes) in at.iter_mut().zip(layers) {
@@ -275,23 +283,25 @@ impl Beside {
             }
             all.usage.set_quiet(false);
             if times.len() == room.len() {
-                balance(&mut at, &layers, &room, &times);
                 // Compare each resident peer against the lead GPU's miss path (0 resident experts),
                 // since splitting a peer's layer sends the remainder through the lead's miss path.
                 let lead_miss = own.time_miss(all, layer).ok().flatten();
+                balance(&mut at, &layers, &room, &times, lead_miss, early);
                 *self.shares.borrow_mut() = times[1..].iter().map(|t| {
+                    // Always split proportionally against the lead's miss path so both GPUs run
+                    // in parallel instead of idling the lead while the peer runs 100% alone.
                     match lead_miss {
-                        Some(miss) if t[1] <= miss => 1.0,
                         Some(miss) => miss / (miss + t[1]),
                         None => times[0][1] / (times[0][1] + t[1]),
                     }
                 }).collect();
                 // Only bypass a slower peer when its weights are also in RAM.
-                // Budget for the lead's routing and a full set of misses on every row.
+                // Relayed short passes (1..=ROWS) scale linearly on a slower peer (ProductOne per token),
+                // whereas CPU batches shared experts; bypass the full relayed range when CPU beats the peer.
                 if early && times.len() > 1 {
                     let host = host_token(all, layer)?;
                     *self.local.borrow_mut() = times[1..].iter().map(|t| {
-                        (((t[0] - times[0][0]) / host) as usize).min(super::ROWS)
+                        if t[0] > host { super::ROWS } else { 0 }
                     }).collect();
                     let shares: Vec<String> = self.shares.borrow().iter().map(|s| format!("{:.1}%", s * 100.)).collect();
                     let line = format!(
@@ -370,10 +380,15 @@ mod tests {
     #[test]
     fn slower_peers_keep_whole_layers_within_budget() {
         let mut at = [1, 1, 2, 1, 0, 1, 2, 1];
-        balance(&mut at, &[10; 8], &[10, 40, 20], &[[1., 1.], [2., 2.], [0.5, 0.5]]);
+        balance(&mut at, &[10; 8], &[10, 40, 20], &[[1., 1.], [2., 2.], [0.5, 0.5]], None, false);
         assert_eq!(at, [1, 1, 2, 0, 0, 0, 2, 0]);
-        balance(&mut at, &[10; 8], &[10, 40, 20], &[[1., 1.], [10., 10.], [1., 1.]]);
+        balance(&mut at, &[10; 8], &[10, 40, 20], &[[1., 1.], [10., 10.], [1., 1.]], None, false);
         assert_eq!(at, [1, 0, 2, 0, 0, 0, 2, 0]);
+        // When spilling with prompt splitting and decode bypass, a slower peer keeps all layers that fit in its VRAM,
+        // and demotes excess layers past its VRAM capacity back to the lead.
+        let mut at = [1, 1, 1, 1, 1, 1, 0, 0];
+        balance(&mut at, &[10; 8], &[10, 40], &[[1., 1.], [5., 3.]], Some(2.0), true);
+        assert_eq!(at, [1, 1, 1, 1, 0, 0, 0, 0]);
     }
 
     #[test]

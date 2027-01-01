@@ -565,7 +565,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_row_norm(
 /// Capped squared ReLU in place.
 #[unsafe(no_mangle)]
 pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_capped(x: *mut f32, n: u32, cap: f32, rounded: *mut u8) {
-    let i = group_id() * 32 + local_id();
+    let i = group_id() * 256 + local_id();
     if i < n {
         let p = x.add(i as usize);
         let v = capped_square(*p, cap);
@@ -585,12 +585,13 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_streams_read(
     n: u32,
     streams: u32,
 ) {
-    portable::pointwise(Warp, Offset(n as usize), |i| {
-        *out.add(i.0) = portable::read_streams(
-            Warp, Offset(streams as usize), Offset(n as usize), i,
+    let i = (group_id() * 256 + local_id()) as usize;
+    if i < n as usize {
+        *out.add(i) = portable::read_streams(
+            Warp, Offset(streams as usize), Offset(n as usize), Offset(i),
             |Offset(j)| *x.add(j), |Offset(s)| *weights.add(s),
         );
-    });
+    }
 }
 
 /// x[s] = keep[s] * x[s] + gain[s] * update, with `weights` = [gain | keep].
@@ -602,12 +603,13 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_streams_write(
     n: u32,
     streams: u32,
 ) {
-    portable::pointwise(Warp, Offset(n as usize), |i| {
+    let i = (group_id() * 256 + local_id()) as usize;
+    if i < n as usize {
         portable::write_streams(
-            Warp, Offset(streams as usize), Offset(n as usize), i, None, *update.add(i.0),
+            Warp, Offset(streams as usize), Offset(n as usize), Offset(i), None, *update.add(i),
             |Offset(j)| *x.add(j), |Offset(s)| *weights.add(s), |Offset(j), v| *x.add(j) = v,
         );
-    });
+    }
 }
 
 // ---- Gated DeltaProduct -------------------------------------------------
