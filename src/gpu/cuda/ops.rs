@@ -648,7 +648,7 @@ impl Device {
             Op::Capped { x, n, cap } => {
                 self.holds(x, &[n])?;
                 let (x, r) = (x.ptr, self.beside(x, n)?);
-                unsafe { self.launch_warps(Kernel::Capped, n.div_ceil(256), 8, args![x, n, cap, r]) }
+                unsafe { self.launch(Kernel::Capped, n.div_ceil(32), args![x, n, cap, r]) }
             }
             Op::StreamsRead { x, weights, out, n, streams } => {
                 out.forget();
@@ -657,7 +657,7 @@ impl Device {
                 self.holds(out, &[n])?;
                 blocks(&[streams, n])?;
                 let (x, w, o) = (x.ptr, weights.ptr, out.ptr);
-                unsafe { self.launch_warps(Kernel::StreamsRead, n.div_ceil(256), 8, args![x, w, o, n, streams]) }
+                unsafe { self.launch(Kernel::StreamsRead, n.div_ceil(32), args![x, w, o, n, streams]) }
             }
             Op::StreamsWrite { x, weights, update, n, streams } => {
                 x.forget();
@@ -666,7 +666,7 @@ impl Device {
                 self.holds(update, &[n])?;
                 blocks(&[streams, n])?;
                 let (x, w, u) = (x.ptr, weights.ptr, update.ptr);
-                unsafe { self.launch_warps(Kernel::StreamsWrite, n.div_ceil(256), 8, args![x, w, u, n, streams]) }
+                unsafe { self.launch(Kernel::StreamsWrite, n.div_ceil(32), args![x, w, u, n, streams]) }
             }
             Op::Convolve { x, taps, history, out, width, at, rows, total, offset, count, apart, silu } => {
                 out.forget();

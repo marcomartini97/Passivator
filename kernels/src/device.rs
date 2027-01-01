@@ -543,32 +543,47 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_row_norm(
 ) {
     let (n, row, id) = (width as usize, group_id() as usize, local_id() as usize);
     let (x, sums) = (x.add(row * n), (*(&raw mut WARPS)).as_mut_ptr());
-    let reduce = |v| {
-        let partial = sum(v);
-        if id % 32 == 0 {
-            *sums.add(id / 32) = partial;
-        }
-        barrier();
-        let mut total = 0.;
-        unrolled!(w < 8, { total += *sums.add(w); });
-        total
-    };
-    portable::norm::<_, 4>(
-        Warp, Offset(n), 256, eps, reduce, |Offset(i)| *x.add(i), |Offset(i)| *gain.add(i),
-        false, |_| 0., |Offset(i), v| {
-            *out.add(row * n + i) = v;
-            round(v, row * n + i, rows as usize * n, rounded);
-        },
-    );
+    let mut total = 0.;
+    let mut i = id;
+    while i < n {
+        // Four loads on their way together: waiting for one after the other took most of the time.
+        let mut v = [0f32; 4];
+        unrolled!(j < 4, { if i + 256 * j < n { v[j] = *x.add(i + 256 * j); } });
+        unrolled!(j < 4, { total += v[j] * v[j]; });
+        i += 1024;
+    }
+    total = sum(total);
+    if id % 32 == 0 {
+        *sums.add(id / 32) = total;
+    }
+    barrier();
+    total = 0.;
+    unrolled!(w < 8, { total += *sums.add(w); });
+    let factor = math::rms_scale(total, width as f32, eps);
+    i = id;
+    while i < n {
+        let (mut v, mut g) = ([0f32; 4], [0f32; 4]);
+        unrolled!(j < 4, { if i + 256 * j < n { (v[j], g[j]) = (*x.add(i + 256 * j), *gain.add(i + 256 * j)); } });
+        unrolled!(j < 4, {
+            let at = i + 256 * j;
+            if at < n {
+                v[j] = math::normalize(v[j], factor, g[j]);
+                *out.add(row * n + at) = v[j];
+                round(v[j], row * n + at, rows as usize * n, rounded);
+            }
+        });
+        i += 1024;
+    }
 }
 
 /// Capped squared ReLU in place.
 #[unsafe(no_mangle)]
 pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_capped(x: *mut f32, n: u32, cap: f32, rounded: *mut u8) {
-    let i = group_id() * 256 + local_id();
+    let i = group_id() * 32 + local_id();
     if i < n {
         let p = x.add(i as usize);
-        let v = capped_square(*p, cap);
+        let raw = *p;
+        let v = if raw <= 0. { 0. } else { capped_square(raw, cap) };
         *p = v;
         round(v, i as usize, n as usize, rounded);
     }
@@ -585,7 +600,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_streams_read(
     n: u32,
     streams: u32,
 ) {
-    let i = (group_id() * 256 + local_id()) as usize;
+    let i = (group_id() * 32 + local_id()) as usize;
     if i < n as usize {
         *out.add(i) = portable::read_streams(
             Warp, Offset(streams as usize), Offset(n as usize), Offset(i),
@@ -603,7 +618,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_streams_write(
     n: u32,
     streams: u32,
 ) {
-    let i = (group_id() * 256 + local_id()) as usize;
+    let i = (group_id() * 32 + local_id()) as usize;
     if i < n as usize {
         portable::write_streams(
             Warp, Offset(streams as usize), Offset(n as usize), Offset(i), None, *update.add(i),
@@ -1352,11 +1367,17 @@ fn columns<const M: usize>(lane: usize, format: u32, word: impl Fn(usize) -> u32
         });
     } else {
         let bits = (format >> 8) as usize;
+        let (at, shift) = (lane * bits / 32, lane * bits % 32);
         let uniform = format & 255 == 2;
         let stride = bits + uniform as usize;
         let scale = f32::from_bits(word(0));
         unrolled!(i < M, {
-            let code = device::kv_code(lane, bits as u32, |j| word(1 + i * stride + j));
+            let offset = 1 + i * stride + at;
+            let mut code = word(offset) >> shift;
+            if shift + bits > 32 {
+                code |= word(offset + 1) << (32 - shift);
+            }
+            code &= (1 << bits) - 1;
             values[i] = if uniform {
                 let top = (1 << (bits - 1)) - 1;
                 f32::from_bits(word(i * stride)) * (code as i32 - top) as f32

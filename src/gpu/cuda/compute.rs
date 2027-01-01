@@ -1133,6 +1133,17 @@ impl ExpertStore for Cuda {
         }
         Ok(best.is_finite().then_some(best))
     }
+    fn prompt_room(&self) -> Option<(usize, usize)> {
+        let seat = self.seats.first()?;
+        let whole = seat.whole.get();
+        if whole == 0 {
+            return None;
+        }
+        let live = seat.e.stats().live_bytes;
+        let experts = self.vram.borrow().as_ref().map_or(0, |v| v.bytes_on(0));
+        let shared = whole.saturating_sub(live.saturating_sub(experts));
+        Some((shared, seat.scratch.get().1))
+    }
     fn measure(&self, all: &mut Experts, limit: usize, streamed: bool) -> Result<Vec<usize>> {
         let largest = all.ids().map(|(_, p)| p.layout().1).max().unwrap_or(0);
         self.streamed.set(streamed && all.routing.used <= STAGED);
@@ -1200,8 +1211,8 @@ impl ExpertStore for Cuda {
                 v.make_room(&mut card, &all.usage, i, n)?;
                 if n >= 32 {
                     // Only the lead GPU holds full-model activations and KV scratch; peer GPUs only run
-                    // one expert layer at a time, so don't evict their resident experts for long chunks.
-                    let need = if i == 0 { seat.need(n) } else { RESERVE };
+                    // one expert layer at a time, so reserve proportional expert-layer scratch instead of full-model scratch.
+                    let need = if i == 0 { seat.need(n) } else { RESERVE.max(n * (128 << 10)) };
                     v.shrink(&mut card, &all.usage, i, need)?;
                 }
             }
@@ -1242,14 +1253,13 @@ impl ExpertStore for Cuda {
     }
     fn short(&self) -> bool {
         let vram = self.vram.borrow();
-        let mut give = false;
-        for (i, seat) in self.seats.iter().enumerate() {
-            let (before, row) = seat.scratch.get();
-            seat.scratch.set((before, row / 2 * 3));
-            seat.fits.set((0, 0));
-            give |= vram.as_ref().is_some_and(|v| v.bytes_on(i) > 0);
-        }
-        give
+        let Some(seat) = self.seats.first() else { return false };
+        let (before, row) = seat.scratch.get();
+        // Only retry if the lead GPU still has resident experts to evict; peer GPUs do not
+        // use `seat.scratch` in `make_room`, so counting peer bytes here would loop forever.
+        seat.scratch.set((before, (row / 2).saturating_mul(3).max(row.saturating_add(1))));
+        seat.fits.set((0, 0));
+        vram.as_ref().is_some_and(|v| v.bytes_on(0) > 0)
     }
     fn most(&self) -> usize {
         let vram = self.vram.borrow();

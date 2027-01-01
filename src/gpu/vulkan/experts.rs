@@ -641,6 +641,11 @@ impl ExpertStore for Resident {
         self.scratch.set((before, row / 2 * 3));
         self.bytes() > 0
     }
+    fn prompt_room(&self) -> Option<(usize, usize)> {
+        let (_, bytes) = self.usage();
+        let free = self.team.free(0, false).unwrap_or(0).saturating_add(self.team.engine(0).0.spare());
+        Some((bytes.saturating_add(free).saturating_sub(RESERVE), self.scratch.get().1))
+    }
     fn most(&self) -> usize {
         // Every chunk stages the experts that are not resident, so few long ones are best while enough slots stay.
         let (loaded, bytes) = self.usage();

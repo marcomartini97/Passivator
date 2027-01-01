@@ -275,32 +275,63 @@ pub(crate) fn norm<D: Device, const BATCH: usize>(
     store: impl Fn(D::I, D::F),
 ) {
     let zero = d.number(0.);
-    let reduce = |center: Option<D::F>| {
-        let term = |i| {
-            let v = x(i);
-            if let Some(mean) = center { (v - mean) * (v - mean) } else { v }
+    let reduce = |center: Option<D::F>, square: bool| {
+        let term = |v: D::F| {
+            if let Some(mean) = center {
+                (v - mean) * (v - mean)
+            } else if square {
+                v * v
+            } else {
+                v
+            }
         };
         let mut first = d.lane();
         let mut partial = [zero];
-        if BATCH > 1 {
+        if BATCH == 8 {
+            let stride = d.index(lanes * 8);
+            let end = width / stride * stride;
+            partial = d.fold(first, end, lanes * 8, partial, |i, [s]| {
+                let v0 = x(i);
+                let v1 = x(i + d.index(lanes));
+                let v2 = x(i + d.index(lanes * 2));
+                let v3 = x(i + d.index(lanes * 3));
+                let v4 = x(i + d.index(lanes * 4));
+                let v5 = x(i + d.index(lanes * 5));
+                let v6 = x(i + d.index(lanes * 6));
+                let v7 = x(i + d.index(lanes * 7));
+                [s + term(v0) + term(v1) + term(v2) + term(v3) + term(v4) + term(v5) + term(v6) + term(v7)]
+            });
+            first = first + end;
+        } else if BATCH == 4 {
+            let stride = d.index(lanes * 4);
+            let end = width / stride * stride;
+            partial = d.fold(first, end, lanes * 4, partial, |i, [s]| {
+                let v0 = x(i);
+                let v1 = x(i + d.index(lanes));
+                let v2 = x(i + d.index(lanes * 2));
+                let v3 = x(i + d.index(lanes * 3));
+                [s + term(v0) + term(v1) + term(v2) + term(v3)]
+            });
+            first = first + end;
+        } else if BATCH > 1 {
             let stride = d.index(lanes * BATCH);
             let end = width / stride * stride;
             partial = d.fold(first, end, lanes * BATCH, partial, |i, [s]| {
                 let mut total = s;
                 let mut j = 0;
                 while j < BATCH {
-                    total = total + term(i + d.index(lanes * j));
+                    total = total + term(x(i + d.index(lanes * j)));
                     j += 1;
                 }
                 [total]
             });
             first = first + end;
         }
-        let [part] = d.fold(first, width, lanes, partial, |i, [s]| [s + term(i)]);
+        let [part] = d.fold(first, width, lanes, partial, |i, [s]| [s + term(x(i))]);
         sum(part)
     };
-    let mean = if layer { reduce(None) / d.float(width) } else { zero };
-    let scale = math::rms_scale(reduce(Some(mean)), d.float(width), eps);
+    let mean = if layer { reduce(None, false) / d.float(width) } else { zero };
+    let scale = math::rms_scale(reduce(layer.then_some(mean), true), d.float(width), eps);
     let write = |i| {
         let y = if layer {
             math::layer_norm(x(i), mean, scale, gain(i), bias(i))
@@ -314,10 +345,21 @@ pub(crate) fn norm<D: Device, const BATCH: usize>(
         let stride = d.index(lanes * 4);
         let end = width / stride * stride;
         d.fold(first, end, lanes * 4, [], |i, []| {
-            write(i);
-            write(i + d.index(lanes));
-            write(i + d.index(2 * lanes));
-            write(i + d.index(3 * lanes));
+            let (i0, i1, i2, i3) = (i, i + d.index(lanes), i + d.index(lanes * 2), i + d.index(lanes * 3));
+            let (v0, v1, v2, v3) = (x(i0), x(i1), x(i2), x(i3));
+            let (g0, g1, g2, g3) = (gain(i0), gain(i1), gain(i2), gain(i3));
+            if layer {
+                let (b0, b1, b2, b3) = (bias(i0), bias(i1), bias(i2), bias(i3));
+                store(i0, math::layer_norm(v0, mean, scale, g0, b0));
+                store(i1, math::layer_norm(v1, mean, scale, g1, b1));
+                store(i2, math::layer_norm(v2, mean, scale, g2, b2));
+                store(i3, math::layer_norm(v3, mean, scale, g3, b3));
+            } else {
+                store(i0, math::normalize(v0, scale, g0));
+                store(i1, math::normalize(v1, scale, g1));
+                store(i2, math::normalize(v2, scale, g2));
+                store(i3, math::normalize(v3, scale, g3));
+            }
             []
         });
         first = first + end;

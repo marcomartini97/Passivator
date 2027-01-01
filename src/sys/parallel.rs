@@ -102,7 +102,7 @@ fn all() -> usize {
 fn workers(count: usize) -> &'static Workers {
     static MANY: (OnceLock<Workers>, std::sync::Once) = (OnceLock::new(), std::sync::Once::new());
     static SOME: (OnceLock<Workers>, std::sync::Once) = (OnceLock::new(), std::sync::Once::new());
-    if count <= FEW && all() > FEW { start(&SOME, FEW) } else { start(&MANY, all()) }
+    if cfg!(windows) && count <= FEW && all() > FEW { start(&SOME, FEW) } else { start(&MANY, all()) }
 }
 fn start((workers, started): &'static (OnceLock<Workers>, std::sync::Once), threads: usize) -> &'static Workers {
     let w = workers.get_or_init(|| Workers {

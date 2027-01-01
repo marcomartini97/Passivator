@@ -110,6 +110,10 @@ pub trait ExpertStore {
     fn time_miss(&self, _all: &mut Experts, _layer: usize) -> Result<Option<f64>> {
         Ok(None)
     }
+    /// Current lead-GPU `(shared_vram_bytes, scratch_bytes_per_row)` for prompt batch sizing.
+    fn prompt_room(&self) -> Option<(usize, usize)> {
+        None
+    }
     /// Measures what copies and the CPU take, and allocates what passes need. The bytes for experts on each GPU.
     fn measure(&self, all: &mut Experts, limit: usize, streamed: bool) -> Result<Vec<usize>>;
     /// Bytes of the experts of each layer that its kernels can run.
@@ -142,6 +146,101 @@ pub trait ExpertStore {
     }
 }
 
+/// Calibrated cost model for choosing the optimal prompt batch size from live VRAM and row scratch.
+#[derive(Clone, Debug)]
+struct PromptPlan {
+    per_layer: usize,
+    used: usize,
+    lead_layers: usize,
+    total_lead_bytes: usize,
+    /// Per-peer `(layer_count, peer_headroom_bytes, peer_share, peer_512_secs)`.
+    peers: Vec<(usize, usize, f64, f64)>,
+    /// Resident lead-GPU layer time for 1 token and `PROMPT` (512) tokens.
+    lead_1: f64,
+    lead_512: f64,
+    /// Miss-path lead-GPU layer time for `PROMPT` (512) tokens (PCIe + CPU + compute), if measured.
+    miss_512: Option<f64>,
+    /// Estimated host-to-GPU copy rate (bytes/sec) for post-prompt expert refill cost.
+    copy_bps: f64,
+}
+
+impl PromptPlan {
+    const CANDIDATES: &'static [usize] = &[128, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096];
+
+    /// Pick the prompt batch size minimizing total per-token cost across expert residency,
+    /// PCIe/CPU miss amortization, GPU tile efficiency, peer headroom, and post-prompt refill.
+    fn choose(&self, shared: usize, row_bytes: usize) -> usize {
+        use crate::engine::gpu::{ONCE, chunk_bytes};
+        const RESERVE: usize = 192 << 20;
+        const PEER_ROW: usize = 128 << 10;
+
+        let row = row_bytes.max(1);
+        let floor = if self.total_lead_bytes > 0 && shared >= 4 * RESERVE { RESERVE } else { shared / 8 };
+        let usable = shared.saturating_sub(floor);
+        let hard_max = usable.saturating_sub(ONCE) / (row / 2 * 3).max(1);
+        let feasible: Vec<usize> = Self::CANDIDATES.iter().copied()
+            .filter(|&b| chunk_bytes(b, row) <= usable)
+            .collect();
+        if feasible.is_empty() {
+            return (hard_max / 64 * 64).clamp(64, 4096);
+        }
+
+        let e_f = self.per_layer.max(1) as f64;
+        let k_f = self.used.min(self.per_layer).max(1) as f64;
+        let active = |n: usize| 1.0 - (1.0 - k_f / e_f).powf(n as f64);
+        let active_512 = active(PROMPT).max(1e-9);
+
+        let marginal = (self.lead_512 / PROMPT as f64).max(1e-9);
+        let fixed = (self.lead_1 - marginal).max(0.0);
+        let miss_512 = self.miss_512.unwrap_or(self.lead_512 * 8.0).max(self.lead_512);
+        let miss_transfer_512 = (miss_512 - self.lead_512).max(0.0);
+        let baseline_kept = shared.saturating_sub(chunk_bytes(feasible[0], row)).min(self.total_lead_bytes);
+
+        let cost = |b: usize| -> f64 {
+            let b_f = b as f64;
+            let avg = b_f * k_f / e_f;
+            let eff = 1.0 + 0.15 * (8.0 / avg.max(1.0) - 1.0).max(0.0);
+            let res_per_tok = fixed / b_f + marginal * eff;
+            let active_ratio = active(b) / active_512;
+            let miss_per_tok = res_per_tok + miss_transfer_512 * active_ratio / b_f;
+
+            let vram_left = shared.saturating_sub(chunk_bytes(b, row));
+            let res_frac = if self.total_lead_bytes == 0 {
+                1.0
+            } else {
+                (vram_left as f64 / self.total_lead_bytes as f64).min(1.0)
+            };
+            let lead_layer = res_frac * res_per_tok + (1.0 - res_frac) * miss_per_tok;
+
+            let mut total = self.lead_layers as f64 * lead_layer;
+            for &(count, peer_headroom, share, peer_512) in &self.peers {
+                if count == 0 { continue; }
+                let peer_need = RESERVE.max(b * PEER_ROW);
+                let peer_res = (peer_512 / PROMPT as f64).max(1e-9) * eff;
+                let base_peer = (share * peer_res).max((1.0 - share) * miss_per_tok);
+                let evict_penalty = if peer_need > peer_headroom {
+                    let over = (peer_need - peer_headroom) as f64 / peer_headroom.max(RESERVE) as f64;
+                    over.min(1.0) * miss_per_tok
+                } else {
+                    0.0
+                };
+                total += count as f64 * (base_peer + evict_penalty);
+            }
+            if self.total_lead_bytes > 0 {
+                let kept = vram_left.min(self.total_lead_bytes);
+                let evicted = baseline_kept.saturating_sub(kept);
+                total += (evicted as f64 / self.copy_bps.max(1e9)) / 4096.0;
+            }
+            total
+        };
+
+        let scored: Vec<(usize, f64)> = feasible.iter().map(|&b| (b, cost(b))).collect();
+        let best_cost = scored.iter().map(|&(_, c)| c).fold(f64::INFINITY, f64::min);
+        // Prefer the smallest batch size within 2% of the optimum to preserve VRAM headroom.
+        scored.iter().find(|&&(_, c)| c <= best_cost * 1.02).map_or(feasible[0], |&(b, _)| b)
+    }
+}
+
 /// The stores of other backends beside the first GPU's own.
 #[derive(Default)]
 pub(crate) struct Beside {
@@ -156,6 +255,8 @@ pub(crate) struct Beside {
     peer_samples: RefCell<Vec<u32>>,
     /// Up to this many rows can finish locally before one peer token, indexed like `shares`.
     local: RefCell<Vec<usize>>,
+    /// Calibrated prompt batch size model built during `open`.
+    plan: RefCell<Option<PromptPlan>>,
     /// Warm-up and expert splitting calibration lines recorded during `open`.
     calibration: RefCell<Vec<String>>,
 }
@@ -241,6 +342,7 @@ impl Beside {
         self.shares.borrow_mut().clear();
         self.peer_samples.borrow_mut().clear();
         self.local.borrow_mut().clear();
+        *self.plan.borrow_mut() = None;
         self.calibration.borrow_mut().clear();
         let mut room = own.measure(all, limit, streamed)?;
         let gpus = room.len();
@@ -262,11 +364,13 @@ impl Beside {
         }
         let layers: Vec<usize> = (0..all.layers()).map(|l| reads.iter().map(|r| r[l]).max().unwrap_or(0)).collect();
         let mut at = homes(&layers, &room, |gpu, l| reads[(gpu + 1).saturating_sub(gpus)][l] > 0);
-        // Keep the capacity split if it avoids spilling, or the backends support different formats.
+        // Warm up GPUs (single-GPU and multi-GPU), calibrate multi-GPU expert splits,
+        // and build the prompt batch size cost model.
         let total = layers.iter().sum::<usize>();
-        if !streamed && room.len() > 1 && total > room.iter().sum::<usize>()
+        let spilling = total > room.iter().sum::<usize>();
+        if !streamed && total > 0
             && reads.iter().all(|r| r == &layers) && layers == all.bytes(|_| true)
-            && let Some(layer) = layers.iter().position(|&n| n > 0 && room[1..].iter().any(|&free| free >= n))
+            && let Some(layer) = layers.iter().position(|&n| n > 0)
         {
             let mut times: Vec<Option<[f64; 2]>> = Vec::with_capacity(room.len());
             all.usage.set_quiet(true);
@@ -289,72 +393,115 @@ impl Beside {
                 }
             }
             all.usage.set_quiet(false);
-            let lead_miss = own.time_miss(all, layer).ok().flatten();
-            if let Some(full) = times.iter().copied().collect::<Option<Vec<_>>>() {
-                balance(&mut at, &layers, &room, &full, lead_miss);
-                *self.shares.borrow_mut() = full[1..].iter().map(|t| {
-                    // Always split proportionally against the lead's miss path so both GPUs run
-                    // in parallel instead of idling the lead while the peer runs 100% alone.
-                    match lead_miss {
-                        Some(miss) => miss / (miss + t[1]),
-                        None => full[0][1] / (full[0][1] + t[1]),
-                    }
-                }).collect();
-                // Only bypass a slower peer when its weights are also in RAM.
-                // Relayed short passes (1..=ROWS) scale linearly on a slower peer (ProductOne per token),
-                // whereas CPU batches shared experts; bypass the full relayed range when CPU beats the peer.
-                if early && full.len() > 1 {
-                    let host = host_token(all, layer)?;
-                    *self.local.borrow_mut() = full[1..].iter().map(|t| {
-                        if t[0] > host { super::ROWS } else { 0 }
+            let lead_miss = if spilling { own.time_miss(all, layer).ok().flatten() } else { None };
+            if room.len() > 1 && spilling {
+                if let Some(full) = times.iter().copied().collect::<Option<Vec<_>>>() {
+                    balance(&mut at, &layers, &room, &full, lead_miss);
+                    *self.shares.borrow_mut() = full[1..].iter().map(|t| {
+                        // Always split proportionally against the lead's miss path so both GPUs run
+                        // in parallel instead of idling the lead while the peer runs 100% alone.
+                        match lead_miss {
+                            Some(miss) => miss / (miss + t[1]),
+                            None => full[0][1] / (full[0][1] + t[1]),
+                        }
                     }).collect();
-                    let shares: Vec<String> = self.shares.borrow().iter().map(|s| format!("{:.1}%", s * 100.)).collect();
-                    let line = format!(
-                        "Expert warm-up: {:.0} us/token in RAM, local row limits {:?}, prompt peer shares [{}]",
-                        host * 1e6, self.local.borrow(), shares.join(", ")
-                    );
-                    eprintln!("{line}");
-                    self.calibration.borrow_mut().push(line);
+                    // Only bypass a slower peer when its weights are also in RAM.
+                    // Relayed short passes (1..=ROWS) scale linearly on a slower peer (ProductOne per token),
+                    // whereas CPU batches shared experts; bypass the full relayed range when CPU beats the peer.
+                    if early {
+                        let host = host_token(all, layer)?;
+                        *self.local.borrow_mut() = full[1..].iter().map(|t| {
+                            if t[0] > host { super::ROWS } else { 0 }
+                        }).collect();
+                        let shares: Vec<String> = self.shares.borrow().iter().map(|s| format!("{:.1}%", s * 100.)).collect();
+                        let line = format!(
+                            "Expert warm-up: {:.0} us/token in RAM, local row limits {:?}, prompt peer shares [{}]",
+                            host * 1e6, self.local.borrow(), shares.join(", ")
+                        );
+                        eprintln!("{line}");
+                        self.calibration.borrow_mut().push(line);
+                    }
+                } else {
+                    // Lead GPU had less than one full layer free for experts (e.g. heavy dense models):
+                    // still cap every peer to complete layers that fit in its VRAM so peers stay 100%
+                    // resident instead of spilling dozens of layers over PCIe, and calibrate prompt shares.
+                    for card in 1..room.len() {
+                        let keep = match (times[card], lead_miss) {
+                            (Some(t), Some(miss)) if t[1] > miss * 4.0 => (room[card] as f64 * (miss / t[1])).min(room[card] as f64) as usize,
+                            _ => room[card],
+                        };
+                        cap_peer(&mut at, &layers, card, room[card], keep);
+                    }
+                    if let Some(miss) = lead_miss {
+                        *self.shares.borrow_mut() = times[1..].iter().map(|t| {
+                            t.map_or(0.5, |t| miss / (miss + t[1]))
+                        }).collect();
+                    }
+                    if early {
+                        let host = host_token(all, layer)?;
+                        *self.local.borrow_mut() = times[1..].iter().map(|t| {
+                            t.map_or(0, |t| if t[0] > host { super::ROWS } else { 0 })
+                        }).collect();
+                    }
                 }
-                for (i, [one, many]) in full.iter().enumerate() {
-                    let count = at.iter().filter(|&&h| h == i).count();
-                    let unit = if count == 1 { "layer" } else { "layers" };
+            }
+            for (i, t) in times.iter().enumerate() {
+                let count = at.iter().filter(|&&h| h == i).count();
+                let unit = if count == 1 { "layer" } else { "layers" };
+                if let Some([one, many]) = t {
                     let line = format!("GPU {i} expert warm-up: {:.0} us/token, {:.2} ms/{PROMPT} rows, {count} {unit}", one * 1e6, many * 1e3);
                     eprintln!("{line}");
                     self.calibration.borrow_mut().push(line);
                 }
-            } else {
-                // Lead GPU had less than one full layer free for experts (e.g. heavy dense models):
-                // still cap every peer to complete layers that fit in its VRAM so peers stay 100%
-                // resident instead of spilling dozens of layers over PCIe, and calibrate prompt shares.
-                for card in 1..room.len() {
-                    let keep = match (times[card], lead_miss) {
-                        (Some(t), Some(miss)) if t[1] > miss * 4.0 => (room[card] as f64 * (miss / t[1])).min(room[card] as f64) as usize,
-                        _ => room[card],
-                    };
-                    cap_peer(&mut at, &layers, card, room[card], keep);
-                }
-                if let Some(miss) = lead_miss {
-                    *self.shares.borrow_mut() = times[1..].iter().map(|t| {
-                        t.map_or(0.5, |t| miss / (miss + t[1]))
-                    }).collect();
-                }
-                if early && times.len() > 1 {
-                    let host = host_token(all, layer)?;
-                    *self.local.borrow_mut() = times[1..].iter().map(|t| {
-                        t.map_or(0, |t| if t[0] > host { super::ROWS } else { 0 })
-                    }).collect();
-                }
-                for (i, t) in times.iter().enumerate() {
-                    let count = at.iter().filter(|&&h| h == i).count();
-                    let unit = if count == 1 { "layer" } else { "layers" };
-                    if let Some([one, many]) = t {
-                        let line = format!("GPU {i} expert warm-up: {:.0} us/token, {:.2} ms/{PROMPT} rows, {count} {unit}", one * 1e6, many * 1e3);
-                        eprintln!("{line}");
-                        self.calibration.borrow_mut().push(line);
-                    }
-                }
             }
+            // Build calibrated prompt batch size model from measured rates and placement.
+            let lead_layers = at.iter().filter(|&&h| h == 0).count();
+            let total_lead_bytes: usize = at.iter().zip(&layers).filter(|&(&h, _)| h == 0).map(|(_, &b)| b).sum();
+            let (lead_1, lead_512) = match times.first().copied().flatten() {
+                Some([one, many]) => (one, many),
+                None => {
+                    let miss = lead_miss.unwrap_or(0.05);
+                    (miss / PROMPT as f64, miss * 0.15)
+                }
+            };
+            let shares_ref = self.shares.borrow();
+            let peers: Vec<(usize, usize, f64, f64)> = (1..room.len()).map(|card| {
+                let count = at.iter().filter(|&&h| h == card).count();
+                let used_bytes: usize = at.iter().zip(&layers).filter(|&(&h, _)| h == card).map(|(_, &b)| b).sum();
+                let headroom = room[card].saturating_sub(used_bytes);
+                let share = shares_ref.get(card - 1).copied().unwrap_or(0.5);
+                let peer_512 = times.get(card).copied().flatten().map_or(lead_512, |t| t[1]);
+                (count, headroom, share, peer_512)
+            }).collect();
+            drop(shares_ref);
+            let copy_bps = match lead_miss {
+                Some(miss) if miss > lead_512 && layers[layer] > 0 => {
+                    (layers[layer] as f64 / (miss - lead_512)).clamp(1e9, 64e9)
+                }
+                _ => 6e9,
+            };
+            let plan = PromptPlan {
+                per_layer: all.routing.per_layer,
+                used: all.routing.used,
+                lead_layers,
+                total_lead_bytes,
+                peers,
+                lead_1,
+                lead_512,
+                miss_512: lead_miss,
+                copy_bps,
+            };
+            if let Some((shared, row)) = own.prompt_room() {
+                let optimal = plan.choose(shared, row);
+                let line = format!(
+                    "Prompt batch warm-up: optimal {optimal} tokens (lead room {} MiB, {} KiB/row{})",
+                    shared >> 20, row >> 10,
+                    lead_miss.map_or(String::new(), |m| format!(", miss {:.1} ms/{PROMPT} rows", m * 1e3))
+                );
+                eprintln!("{line}");
+                self.calibration.borrow_mut().push(line);
+            }
+            *self.plan.borrow_mut() = Some(plan);
         }
         *self.homes.borrow_mut() = at.iter().map(|&h| (h + 1).saturating_sub(gpus)).collect();
         own.open(all, limit, at.iter().map(|&h| if h < gpus { h } else { AWAY }).collect())?;
@@ -390,6 +537,10 @@ impl Beside {
         self.busy().iter().fold(own.short(), |give, s| s.short() | give)
     }
     pub fn most(&self, own: &dyn ExpertStore) -> usize {
+        if let (Some(plan), Some((shared, row))) = (&*self.plan.borrow(), own.prompt_room()) {
+            let chosen = plan.choose(shared, row);
+            return self.busy().iter().map(|s| s.most()).fold(chosen, usize::min);
+        }
         self.busy().iter().map(|s| s.most()).fold(own.most(), usize::min)
     }
     pub fn usage(&self, own: &dyn ExpertStore) -> (usize, usize) {
@@ -425,6 +576,57 @@ mod tests {
         let mut at = [1, 1, 1, 1, 1, 1, 0, 0];
         balance(&mut at, &[10; 8], &[10, 40], &[[1., 1.], [5., 3.]], Some(2.0));
         assert_eq!(at, [1, 1, 1, 1, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn prompt_plan_balances_residency_and_amortization() {
+        let mib = 1usize << 20;
+        let kib = 1usize << 10;
+        // Heavily spilling MoE (NemoChonk-like, 1 GPU): large batch amortizes PCIe misses.
+        let spilling = PromptPlan {
+            per_layer: 512,
+            used: 6,
+            lead_layers: 28,
+            total_lead_bytes: 28 * 1000 * mib,
+            peers: vec![],
+            lead_1: 0.0002,
+            lead_512: 0.019,
+            miss_512: Some(0.160),
+            copy_bps: 6e9,
+        };
+        assert_eq!(spilling.choose(2500 * mib, 256 * kib), 4096);
+        // With tight VRAM (e.g. large KV cache active), batch shrinks safely below ceiling.
+        let tight = spilling.choose(800 * mib, 256 * kib);
+        assert!((1024..=1536).contains(&tight), "tight={tight}");
+
+        // Nearly-resident MoE: fits 100% if batch <= 512, spills heavily at 2048/4096.
+        let nearly_fit = PromptPlan {
+            per_layer: 128,
+            used: 4,
+            lead_layers: 8,
+            total_lead_bytes: 2100 * mib,
+            peers: vec![],
+            lead_1: 0.0002,
+            lead_512: 0.015,
+            miss_512: Some(0.200),
+            copy_bps: 6e9,
+        };
+        assert!(nearly_fit.choose(2400 * mib, 256 * kib) <= 512);
+
+        // Multi-GPU with tight peer headroom: caps batch so peer does not evict resident layers.
+        let peer_tight = PromptPlan {
+            per_layer: 512,
+            used: 6,
+            lead_layers: 2,
+            total_lead_bytes: 2000 * mib,
+            peers: vec![(20, 260 * mib, 0.5, 0.080)],
+            lead_1: 0.0002,
+            lead_512: 0.019,
+            miss_512: Some(0.300),
+            copy_bps: 6e9,
+        };
+        let multi = peer_tight.choose(2500 * mib, 256 * kib);
+        assert!(multi <= 2048, "multi={multi}");
     }
 
     #[test]
