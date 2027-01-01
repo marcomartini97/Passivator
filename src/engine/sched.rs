@@ -445,6 +445,17 @@ impl<M: Batch, W: Writer> Sched<M, W> {
         }
         let read = if pass.is_empty() { Ok(vec![]) } else { M::pass(&mut pass) };
         drop(pass);
+        if let Err(ref e) = read && e.kind() == io::ErrorKind::OutOfMemory && now.len() > 1 {
+            // Multiple concurrent prompts exhausted VRAM: preempt the newest one and retry the rest next tick.
+            let mut rest = now;
+            rest.append(&mut self.reading);
+            self.reading = rest;
+            let keep_slot = self.reading[0].slot;
+            if self.preempt(keep_slot) {
+                return;
+            }
+            now = self.reading.drain(..i.min(self.reading.len())).collect();
+        }
         if read.is_ok() {
             self.read.tokens += parts.iter().map(|p| p.len() as u64).sum::<u64>();
         }

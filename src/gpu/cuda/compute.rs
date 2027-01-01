@@ -89,8 +89,8 @@ struct Card<'a> {
 /// What passes of a few rows need (`experts::relay`).
 #[derive(Default)]
 struct Ahead {
-    /// By layer, the tables of slots that are up to date. None inside: this path cannot run the layer.
-    slots: Vec<Option<Option<Slots>>>,
+    /// By layer, `(card, table)` of slots that are up to date. None inside: this path cannot run the layer.
+    slots: Vec<Option<(usize, Option<Slots>)>>,
     misses: Vec<usize>,
 }
 impl vram::Device for Card<'_> {
@@ -274,9 +274,12 @@ impl Seat {
     }
     /// What has to be free for a chunk of `n` rows and how to count it. None while no more is in use than at a time when there
     /// was room: to ask the driver takes long, and to give back what its pools hold much longer.
-    fn wants(&self, n: usize) -> Option<Room> {
+    fn wants(&self, n: usize, driver_free: Option<usize>) -> Option<Room> {
         let used = self.e.stats().live_bytes;
         if n >= 32 {
+            if driver_free.is_some_and(|free| free < self.need(n)) {
+                return Some(Room::Exact);
+            }
             let (rows, before) = self.fits.get();
             // A shorter chunk leaves room for more.
             let most = before + (rows * self.scratch.get().1).saturating_sub(self.need(n));
@@ -294,11 +297,13 @@ impl Seat {
         if (n, before) > self.fits.get() {
             self.fits.set((n, before));
         }
-        // The first pass of some length replaces the guess. A short one says little about longer ones, and a small model may need
-        // no more than `ONCE`.
+        // The first pass of some length replaces the guess. Subsequent passes adapt smoothly
+        // both up and down so a transient spike or OOM bump never permanently crushes chunk size.
         if n >= 128 {
-            let used = ((self.e.stats().peak_bytes - before).saturating_sub(ONCE) / n).max(1 << 10);
-            self.scratch.set((before, if row == ROW { used + used / 16 } else { row.max(used) }));
+            let used = ((self.e.stats().peak_bytes.saturating_sub(before)).saturating_sub(ONCE) / n).clamp(16 << 10, 2 << 20);
+            let target = used + used / 8;
+            let next = if row == ROW || target > row { target } else { (row * 3 + target) / 4 };
+            self.scratch.set((before, next));
         }
     }
 }
@@ -544,11 +549,11 @@ impl Cuda {
         };
         ahead.slots.resize_with(all.layers(), || None);
         ahead.misses.resize(all.layers(), 0);
-        if ahead.slots[layer].is_none() {
+        if !matches!(ahead.slots[layer], Some((c, _)) if c == seat.card) {
             let (kinds, down) = all.place(layer, 0).form.kinds();
             let same = (0..r.per_layer).all(|e| all.place(layer, e).form.kinds() == (kinds.clone(), down));
             let exl3 = (0..r.per_layer).all(|e| matches!(all.place(layer, e).form, Form::Exl3 { .. }));
-            ahead.slots[layer] = Some(if exl3 {
+            ahead.slots[layer] = Some((seat.card, if exl3 {
                 let pieces = |e: usize| {
                     let Some(s) = vram.get_on(seat.card, (layer, e)).filter(|_| !late.ids.contains(&(layer, e))) else { return Ok(None) };
                     let (Some(b), Form::Exl3 { up, down }) = (blocks[s.block].as_ref(), &all.place(layer, e).form) else { return Ok(None) };
@@ -568,9 +573,9 @@ impl Cuda {
                 let at: Vec<_> = (0..r.per_layer).map(unit).collect();
                 let gate = (kinds.len() > 1).then(|| kinds[0]);
                 seat.e.slots(&at, (gate, kinds[kinds.len() - 1], down), r.latent as u32, r.width as u32, r.used as u32)?
-            });
+            }));
         }
-        let Some(slots) = ahead.slots[layer].as_ref().and_then(Option::as_ref) else {
+        let Some(slots) = ahead.slots[layer].as_ref().and_then(|(_, s)| s.as_ref()) else {
             return Ok(None);
         };
         let mut open = seat.open.borrow_mut();
@@ -1145,7 +1150,10 @@ impl ExpertStore for Cuda {
         }
         let live = seat.e.stats().live_bytes;
         let experts = self.vram.borrow().as_ref().map_or(0, |v| v.bytes_on(0));
-        let shared = whole.saturating_sub(live.saturating_sub(experts).saturating_add(RESERVE + LEFT));
+        let logical = whole.saturating_sub(live.saturating_sub(experts));
+        // Account for actual driver free VRAM (pool fragmentation, draft buffers, external load).
+        let actual = self.e.free(0, false).ok().map_or(logical, |free| free.saturating_add(experts));
+        let shared = logical.min(actual).saturating_sub(RESERVE + LEFT);
         Some((shared, seat.scratch.get().1))
     }
     fn measure(&self, all: &mut Experts, limit: usize, streamed: bool) -> Result<Vec<usize>> {
@@ -1222,7 +1230,8 @@ impl ExpertStore for Cuda {
         // Only a block that no copy goes to can give its memory back.
         self.arrived(n >= 32)?;
         for (i, seat) in self.seats.iter().enumerate() {
-            if let Some(room) = seat.wants(n) && let Some(v) = &mut *self.vram.borrow_mut() {
+            let driver_free = if n >= 32 { self.e.free(i, false).ok() } else { None };
+            if let Some(room) = seat.wants(n, driver_free) && let Some(v) = &mut *self.vram.borrow_mut() {
                 let mut card = Card { late: None, room, e: &self.e, homes: &self.homes.borrow(), blocks: &mut self.blocks.borrow_mut(), all, ahead: &self.ahead };
                 v.make_room(&mut card, &all.usage, i, n)?;
                 if n >= 32 {
@@ -1271,10 +1280,15 @@ impl ExpertStore for Cuda {
         let vram = self.vram.borrow();
         let Some(seat) = self.seats.first() else { return false };
         let (before, row) = seat.scratch.get();
+        // Bump scratch estimate (capped at 4 MiB/row so it never overflows or permanently locks chunk size)
+        // and immediately release pooled CUDA memory back to the driver.
+        let bumped = ((row / 2).saturating_mul(3).max(row.saturating_add(1))).min(4 << 20);
+        seat.scratch.set((before, bumped));
+        seat.fits.set((0, 0));
+        seat.asked.set((0, 0));
+        let _ = self.e.trim(0);
         // Only retry if the lead GPU still has resident experts to evict; peer GPUs do not
         // use `seat.scratch` in `make_room`, so counting peer bytes here would loop forever.
-        seat.scratch.set((before, (row / 2).saturating_mul(3).max(row.saturating_add(1))));
-        seat.fits.set((0, 0));
         vram.as_ref().is_some_and(|v| v.bytes_on(0) > 0)
     }
     fn most(&self) -> usize {

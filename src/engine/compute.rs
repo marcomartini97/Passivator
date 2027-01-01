@@ -88,6 +88,7 @@ pub fn bf16(data: &[u8]) -> Vec<f32> {
 }
 
 /// A pass of so many tokens needs much memory for itself. It is tried again when there is too little.
+#[allow(dead_code)]
 pub(crate) const LONG: usize = 32;
 
 /// The arithmetic of a pass. A `Row` holds the rows of all its tokens, one after the other.
@@ -1010,11 +1011,12 @@ fn read_embedded<C: Compute, M: Decoder<C> + ?Sized>(model: &M, on: &mut Batch<C
         rows += new.len() as u32;
     }
     let (rows, width) = (rows as usize, embedded.len() / rows as usize);
-    // A few rows need little, and a pass that can be undone must stay one.
-    let long = rows >= LONG && on.iter().all(|(s, _)| !s.tentative && !s.joined);
+    // A pass that can be undone must stay one; otherwise we can split down to 1 row on OOM.
+    let splittable = rows >= 2 && on.iter().all(|(s, _)| !s.tentative && !s.joined);
+    let mut retried_short = false;
     loop {
         if let Some(all) = experts.as_deref_mut() { o.make_room(all, rows)?; }
-        let before = if long { on.iter().map(|(s, _)| s.recurrent(o)).collect::<Result<Vec<_>>>() } else { Ok(vec![]) };
+        let before = if splittable || !retried_short { on.iter().map(|(s, _)| s.recurrent(o)).collect::<Result<Vec<_>>>() } else { Ok(vec![]) };
         let pass = |on: &mut Batch<C>, experts| {
             on.iter_mut().try_for_each(|(s, new)| s.begin(o, new))?;
             o.within("streams and norms", || model.pass(on, &spans, embedded, experts))
@@ -1029,14 +1031,18 @@ fn read_embedded<C: Compute, M: Decoder<C> + ?Sized>(model: &M, on: &mut Batch<C
             }
             (Err(e), before) => (e, before),
         };
-        if !long || e.kind() != io::ErrorKind::OutOfMemory {
+        if e.kind() != io::ErrorKind::OutOfMemory {
             return Err(e);
         }
         for ((s, _), before) in on.iter_mut().zip(before) {
             s.retry(o, before)?;
         }
-        if o.short() {
+        if o.short() && (splittable || !retried_short) {
+            retried_short = true;
             continue;
+        }
+        if !splittable {
+            return Err(e);
         }
         // In two parts: some of the sequences each, or some tokens of the only one.
         let (a, b) = if let [(s, new)] = on {

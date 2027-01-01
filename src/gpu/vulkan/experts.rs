@@ -625,8 +625,10 @@ impl ExpertStore for Resident {
         let (before, row) = self.scratch.get();
         if n >= 128 {
             // A short pass says little about longer ones, as most of its memory does not depend on its length.
-            let used = (self.team.engine(0).stats().peak_bytes.saturating_sub(before).saturating_sub(ONCE) / n).max(1 << 10);
-            self.scratch.set((before, if row == ROW { used + used / 16 } else { row.max(used) }));
+            let used = (self.team.engine(0).stats().peak_bytes.saturating_sub(before).saturating_sub(ONCE) / n).clamp(16 << 10, 2 << 20);
+            let target = used + used / 8;
+            let next = if row == ROW || target > row { target } else { (row * 3 + target) / 4 };
+            self.scratch.set((before, next));
         }
         Ok(())
     }
@@ -647,7 +649,8 @@ impl ExpertStore for Resident {
     /// A long pass found too little memory. Whether experts can give way to it.
     fn short(&self) -> bool {
         let (before, row) = self.scratch.get();
-        self.scratch.set((before, row / 2 * 3));
+        let bumped = ((row / 2).saturating_mul(3).max(row.saturating_add(1))).min(4 << 20);
+        self.scratch.set((before, bumped));
         self.bytes() > 0
     }
     fn prompt_room(&self) -> Option<(usize, usize)> {

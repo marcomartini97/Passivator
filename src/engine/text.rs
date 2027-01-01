@@ -336,7 +336,17 @@ impl<C: Compute, M: Decoder<C>> Text<C, M> {
             // Hidden rows of a long prompt are not kept.
             let model = self.model.clone();
             if let (Some(d), Some(net)) = (&mut self.draft, model.drafting()) {
-                d.follow(model.compute(), net, self.seq.text())?;
+                if let Err(e) = d.follow(model.compute(), net, self.seq.text()) {
+                    if e.kind() == io::ErrorKind::OutOfMemory {
+                        let _ = model.room(192 << 20);
+                        if d.follow(model.compute(), net, self.seq.text()).is_err() {
+                            d.live = false;
+                            d.known.clear();
+                        }
+                    } else {
+                        return Err(e);
+                    }
+                }
             }
         }
         last
@@ -752,12 +762,24 @@ impl<C: Compute, M: Decoder<C>> Text<C, M> {
         for p in on.iter_mut() {
             let n = p.ids.len();
             if let (Some(d), Some(net)) = (p.text.draft.as_mut().filter(|d| d.live), model.drafting()) {
-                d.known.push_back((o.part(&known, at * net.width(), n * net.width())?, n));
-                let text = p.text.seq.text();
-                if p.scores == 0 {
-                    d.follow(o, net, text)?;
-                } else if p.scores == 1 && d.known.len() > WAIT {
-                    d.commit(o, net, text, text.len() - 1)?;
+                let mut step = || -> Result<()> {
+                    d.known.push_back((o.part(&known, at * net.width(), n * net.width())?, n));
+                    let text = p.text.seq.text();
+                    if p.scores == 0 {
+                        d.follow(o, net, text)?;
+                    } else if p.scores == 1 && d.known.len() > WAIT {
+                        d.commit(o, net, text, text.len() - 1)?;
+                    }
+                    Ok(())
+                };
+                if let Err(e) = step() {
+                    if e.kind() == io::ErrorKind::OutOfMemory {
+                        let _ = model.room(192 << 20);
+                        d.live = false;
+                        d.known.clear();
+                    } else {
+                        return Err(e);
+                    }
                 }
             }
             at += n;
@@ -791,9 +813,12 @@ impl<C: Compute, M: Decoder<C>> Text<C, M> {
         drop(seq);
         let net = model.drafting().filter(|_| options.drafts > 0);
         let size = |tokens| fixed + model.sequence_bytes(tokens) + net.map_or(0, |net| net.sequence_bytes(tokens));
+        let min_empty = n * size(FIRST.min(options.context));
         let least = size(options.context) + (n - 1) * size(FIRST.min(options.context));
         model.room(n * size(FIRST))?;
-        let share = Rc::new(Share { limit: limit.max(least), used: Cell::new(0), fixed });
+        // A positive `limit` is a hard physical VRAM budget; only `limit == 0` falls back to one full context.
+        let share_limit = if limit == 0 { least } else { limit.max(min_empty) };
+        let share = Rc::new(Share { limit: share_limit, used: Cell::new(0), fixed });
         let one = |_| {
             let share = Some((share.clone(), 0));
             let draft = net.map(|net| Draft::new(o, net, &options, 1)).transpose()?;

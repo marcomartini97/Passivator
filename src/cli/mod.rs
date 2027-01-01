@@ -285,7 +285,7 @@ fn texts<C: Gpu, M: Decoder<C>>(m: &Loaded<M>, f: &Flags, least: usize, or: usiz
     // On multi-GPU, keys and values live on the lead GPU, so budget from the lead's expert VRAM only.
     let lead_experts = m.model.compute().used().first().map_or_else(|| m.model.compute().resident().1, |u| u[1]);
     let limit = if none { free()? / 2 } else if C::HOST { free()? / 8 } else { lead_experts / 2 };
-    eprintln!("{n} replies at a time, contexts of {context} tokens, up to {} MiB of keys and values", limit.max(m.model.sequence_bytes(context)) >> 20);
+    eprintln!("{n} replies at a time, contexts of {context} tokens, up to {} MiB of keys and values", limit >> 20);
     Ok(Text::group(m.model.clone(), options, n, limit)?.into_iter().map(|t| m.aid(t)).collect())
 }
 
