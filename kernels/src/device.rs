@@ -2593,3 +2593,133 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_units_out(
         *out.add(block as usize) = dot;
     }
 }
+
+/// Fused 4-stream Sinkhorn-Knopp mHC preparation: one warp per row computes `H_pre`, `H_post`,
+/// and 4×4 Sinkhorn `H_res` in warp registers, writes `factors[row][0..24]`, and outputs
+/// `out[row] = rms_norm(sum_s H_pre[s] * x[s][row], gain, eps)`.
+static mut SINKHORN_HP: SharedArray<f32, 4> = SharedArray::UNINIT;
+
+#[unsafe(no_mangle)]
+pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_sinkhorn_prepare(
+    x: *const f32,
+    raw: *const f32,
+    base: *const f32,
+    scale: *const f32,
+    gain: *const f32,
+    factors: *mut f32,
+    out: *mut f32,
+    width: u32,
+    rows: u32,
+    iters: u32,
+    eps: f32,
+    sinkhorn_eps: f32,
+) {
+    let (row, tid) = (group_id() as usize, local_id() as usize);
+    let (warp, lane) = (tid / 32, tid % 32);
+    let hp_sh = (*(&raw mut SINKHORN_HP)).as_mut_ptr();
+    let warps = (*(&raw mut WARPS)).as_mut_ptr();
+    if warp == 0 {
+        let (raw_r, fac_r) = (raw.add(row * 24), factors.add(row * 24));
+        if lane < 4 {
+            let v = sigmoid(*raw_r.add(lane) * *scale + *base.add(lane));
+            *fac_r.add(lane) = v;
+            *hp_sh.add(lane) = v;
+        } else if lane < 8 {
+            *fac_r.add(lane) = 2.0 * sigmoid(*raw_r.add(lane) * *scale.add(1) + *base.add(lane));
+        }
+        let logit = if lane < 16 {
+            *raw_r.add(8 + lane) * *scale.add(2) + *base.add(8 + lane)
+        } else {
+            f32::NEG_INFINITY
+        };
+        let mut rmax = logit;
+        let o1 = subgroup::shuffle(rmax, lane as u32 ^ 1);
+        if o1 > rmax { rmax = o1; }
+        let o2 = subgroup::shuffle(rmax, lane as u32 ^ 2);
+        if o2 > rmax { rmax = o2; }
+        let mut m = if lane < 16 { exp(logit - rmax) } else { 0.0 };
+        let mut it = 0u32;
+        while it < iters {
+            let mut rs = m + subgroup::shuffle(m, lane as u32 ^ 1);
+            rs += subgroup::shuffle(rs, lane as u32 ^ 2);
+            m /= rs + sinkhorn_eps;
+            let mut cs = m + subgroup::shuffle(m, lane as u32 ^ 4);
+            cs += subgroup::shuffle(cs, lane as u32 ^ 8);
+            m /= cs + sinkhorn_eps;
+            it += 1;
+        }
+        if lane < 16 {
+            *fac_r.add(8 + lane) = m;
+        }
+    }
+    barrier();
+    let (hp0, hp1, hp2, hp3) = (*hp_sh, *hp_sh.add(1), *hp_sh.add(2), *hp_sh.add(3));
+    let (w, stride, at) = (width as usize, rows as usize * width as usize, row * width as usize);
+    let mut sq = 0.0f32;
+    let mut i = tid;
+    while i < w {
+        let v = hp0 * *x.add(at + i)
+            + hp1 * *x.add(stride + at + i)
+            + hp2 * *x.add(2 * stride + at + i)
+            + hp3 * *x.add(3 * stride + at + i);
+        sq += v * v;
+        i += 256;
+    }
+    let ws = sum(sq);
+    if lane == 0 {
+        *warps.add(warp) = ws;
+    }
+    barrier();
+    if warp == 0 {
+        let v = if lane < 8 { *warps.add(lane) } else { 0.0 };
+        let total = sum(v);
+        if lane == 0 {
+            *warps = rsqrt_approx_f32(total / width as f32 + eps);
+        }
+    }
+    barrier();
+    let inv = *warps;
+    let mut i = tid;
+    while i < w {
+        let v = hp0 * *x.add(at + i)
+            + hp1 * *x.add(stride + at + i)
+            + hp2 * *x.add(2 * stride + at + i)
+            + hp3 * *x.add(3 * stride + at + i);
+        *out.add(at + i) = v * inv * *gain.add(i);
+        i += 256;
+    }
+}
+
+/// Fused in-place 4-stream Sinkhorn-Knopp update: `x[s] = sum_j H_res[s, j] * x[j] + H_post[s] * y`.
+#[unsafe(no_mangle)]
+pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_sinkhorn_apply(
+    x: *mut f32,
+    factors: *const f32,
+    y: *const f32,
+    width: u32,
+    rows: u32,
+) {
+    let bands = width.div_ceil(32);
+    let block = group_id();
+    let i = (block % bands * 32 + local_id()) as usize;
+    if i >= width as usize {
+        return;
+    }
+    let row = (block / bands) as usize;
+    let stride = rows as usize * width as usize;
+    let at = row * width as usize + i;
+    let f = factors.add(row * 24);
+    let (x0, x1, x2, x3, yi) = (
+        *x.add(at),
+        *x.add(stride + at),
+        *x.add(2 * stride + at),
+        *x.add(3 * stride + at),
+        *y.add(at),
+    );
+    let mut s = 0usize;
+    while s < 4 {
+        let hr = f.add(8 + s * 4);
+        *x.add(s * stride + at) = *hr * x0 + *hr.add(1) * x1 + *hr.add(2) * x2 + *hr.add(3) * x3 + *f.add(4 + s) * yi;
+        s += 1;
+    }
+}

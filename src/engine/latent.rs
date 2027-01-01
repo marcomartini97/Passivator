@@ -187,7 +187,7 @@ impl<C: Compute> LatentAttention<C> {
     }
 }
 impl<C: Compute> Sequence<C> {
-    fn latent(&mut self, i: usize) -> Option<(Places, &mut C::Latents)> {
+    pub(crate) fn latent(&mut self, i: usize) -> Option<(Places, &mut C::Latents)> {
         let places = self.where_tokens_are().clone();
         match self.layer(i) {
             Some(Memory::Latent(m)) => Some((places, m)),
@@ -208,6 +208,69 @@ pub struct Mixing<R> {
     pub eps: f32,
     pub floor: f32,
     pub magnitude: f32,
+}
+
+/// Sinkhorn-Knopp projection of a 4×4 log-space matrix onto the doubly-stochastic manifold.
+pub fn sinkhorn_4x4(logits: &[f32; 16], iters: usize, eps: f32) -> [f32; 16] {
+    let mut m = [0.0f32; 16];
+    // Subtract per-row max before exp so a large entry in another row never underflows a row below `eps`.
+    for r in 0..4 {
+        let row_max = logits[r * 4..r * 4 + 4].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        for c in 0..4 {
+            m[r * 4 + c] = (logits[r * 4 + c] - row_max).exp();
+        }
+    }
+    for _ in 0..iters {
+        for r in 0..4 {
+            let sum: f32 = m[r * 4..r * 4 + 4].iter().sum::<f32>() + eps;
+            for c in 0..4 {
+                m[r * 4 + c] /= sum;
+            }
+        }
+        for c in 0..4 {
+            let sum: f32 = (0..4).map(|r| m[r * 4 + c]).sum::<f32>() + eps;
+            for r in 0..4 {
+                m[r * 4 + c] /= sum;
+            }
+        }
+    }
+    m
+}
+
+/// Four-stream Manifold-Constrained Hyper-Connection (mHC) with Sinkhorn-Knopp stream mixing:
+/// `H_pre = sigmoid(x_norm @ fn[0..4] * scale[0] + base[0..4])`
+/// `H_post = 2 * sigmoid(x_norm @ fn[4..8] * scale[1] + base[4..8])`
+/// `H_res = sinkhorn(x_norm @ fn[8..24] * scale[2] + base[8..24], iters, sinkhorn_eps)`
+/// Runs fully on-device via [`Compute::sinkhorn_prepare`] and [`Compute::sinkhorn_apply`] with zero host syncs.
+pub struct SinkhornMixing<C: Compute> {
+    pub fn_mat: C::Mat,
+    pub base: C::Row,
+    pub scale: C::Row,
+    pub gain: C::Row,
+    pub eps: f32,
+    pub sinkhorn_iters: usize,
+    pub sinkhorn_eps: f32,
+}
+
+impl<C: Compute> SinkhornMixing<C> {
+    /// Computes `(rms_norm(sum_s H_pre[s] * x[s], gain, eps), factors)` on device.
+    pub fn prepare(
+        &self,
+        o: &C,
+        x: &C::Streams,
+        width: usize,
+        ones_4d: &C::Row,
+    ) -> Result<(C::Row, C::Row)> {
+        let flat = o.stream_rows(x, width)?;
+        let normed = o.rms_norm(&flat, ones_4d, self.sinkhorn_eps)?;
+        let raw = o.mul(&self.fn_mat, &normed)?;
+        o.sinkhorn_prepare(x, &raw, &self.base, &self.scale, &self.gain, self.sinkhorn_iters, self.eps, self.sinkhorn_eps)
+    }
+
+    /// Updates `x` in place to `H_res @ x + H_post * y`.
+    pub fn apply(o: &C, x: &mut C::Streams, factors: &C::Row, y: &C::Row) -> Result<()> {
+        o.sinkhorn_apply(x, factors, y)
+    }
 }
 
 #[cfg(test)]
@@ -400,6 +463,79 @@ pub(crate) mod tests {
                 // Products of Q8_0 round their input to 8 bits here.
                 close(&read(&Cpu, &a, &x, steps), &w.plain(&x), 1.5e-2, &format!("indexed {indexed}, {steps:?}"));
             }
+        }
+    }
+
+    #[test]
+    fn sinkhorn_4x4_doubly_stochastic_with_outliers() {
+        // Includes a +13.44 outlier in row 3 like DeepSeek-V4.1 layer 0.
+        let logits = [
+            0.21, -25.4, -5.1, 0.10,
+            0.51, -0.44, -25.2, -21.6,
+            -25.5, 0.19, -0.11, -22.0,
+            -19.5, -21.7, -22.5, 13.44,
+        ];
+        let m = sinkhorn_4x4(&logits, 20, 1e-6);
+        // No row collapses to zero despite the +13.44 outlier in row 3.
+        for r in 0..4 {
+            let row_sum: f32 = m[r * 4..r * 4 + 4].iter().sum();
+            assert!((row_sum - 1.0).abs() < 0.1, "row {r} sum = {row_sum}");
+        }
+        for c in 0..4 {
+            let col_sum: f32 = (0..4).map(|r| m[r * 4 + c]).sum();
+            assert!((col_sum - 1.0).abs() < 1e-4, "col {c} sum = {col_sum}");
+        }
+        // Well-conditioned logits converge tightly in 20 iterations.
+        let mild = [
+            2.0, -1.0, -1.5, -0.5,
+            -1.0, 2.0, -1.0, -1.5,
+            -1.5, -1.0, 2.0, -1.0,
+            -0.5, -1.5, -1.0, 2.0,
+        ];
+        let mm = sinkhorn_4x4(&mild, 20, 1e-6);
+        for r in 0..4 {
+            let row_sum: f32 = mm[r * 4..r * 4 + 4].iter().sum();
+            assert!((row_sum - 1.0).abs() < 1e-4, "mild row {r} sum = {row_sum}");
+        }
+    }
+
+    #[test]
+    fn sinkhorn_mixing_one_matches_many() {
+        let mut rng = Random(42);
+        let w = 32;
+        let fn_data: Vec<f32> = (0..4 * w * 24).map(|_| rng.unit() * 0.1).collect();
+        let gain_data: Vec<f32> = (0..w).map(|_| 0.5 + rng.unit() * 0.2).collect();
+        let base_v = [1.0, -1.0, -1.0, -1.0, -0.5, -0.5, -0.5, -0.5, 2.0, -2.0, -2.0, -2.0, -2.0, 2.0, -2.0, -2.0, -2.0, -2.0, 2.0, -2.0, -2.0, -2.0, -2.0, 2.0];
+        let scale_v = [0.05, 0.02, 0.05];
+        let mix = SinkhornMixing {
+            fn_mat: Cpu.mat(Raw::of_floats(&fn_data, vec![(4 * w) as u64, 24])).unwrap(),
+            base: Cpu.row(&base_v).unwrap(),
+            scale: Cpu.row(&scale_v).unwrap(),
+            gain: Cpu.row(&gain_data).unwrap(),
+            eps: 1e-6,
+            sinkhorn_iters: 20,
+            sinkhorn_eps: 1e-6,
+        };
+        let ones_4d = Cpu.row(&vec![1.0; 4 * w]).unwrap();
+        let x0: Vec<f32> = (0..w).map(|_| rng.unit()).collect();
+        let x1: Vec<f32> = (0..w).map(|_| rng.unit()).collect();
+        let y0: Vec<f32> = (0..w).map(|_| rng.unit()).collect();
+        let y1: Vec<f32> = (0..w).map(|_| rng.unit()).collect();
+
+        // Batched n=2
+        let mut xb = Cpu.streams(&Cpu.row(&[x0.clone(), x1.clone()].concat()).unwrap(), 4).unwrap();
+        let (hb, sb) = mix.prepare(&Cpu, &xb, w, &ones_4d).unwrap();
+        SinkhornMixing::apply(&Cpu, &mut xb, &sb, &Cpu.row(&[y0.clone(), y1.clone()].concat()).unwrap()).unwrap();
+
+        // Single-token n=1 for each row
+        for (idx, (xi, yi)) in [(x0, y0), (x1, y1)].into_iter().enumerate() {
+            let mut xs = Cpu.streams(&Cpu.row(&xi).unwrap(), 4).unwrap();
+            let (hs, ss) = mix.prepare(&Cpu, &xs, w, &ones_4d).unwrap();
+            SinkhornMixing::apply(&Cpu, &mut xs, &ss, &Cpu.row(&yi).unwrap()).unwrap();
+            close(&hs, &hb[idx * w..(idx + 1) * w], 1e-5, &format!("h_in row {idx}"));
+            let sb_rows = Cpu.stream_rows(&xb, w).unwrap();
+            let ss_rows = Cpu.stream_rows(&xs, w).unwrap();
+            close(&ss_rows, &sb_rows[idx * 4 * w..(idx + 1) * 4 * w], 1e-5, &format!("out row {idx}"));
         }
     }
 }

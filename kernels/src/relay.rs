@@ -60,7 +60,13 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_choose(
     let mut e = lane;
     while e < experts {
         let x = *scores.add(e);
-        *keys.add(e) = if bias.is_null() { x } else { sigmoid(x) + *bias.add(e) };
+        *keys.add(e) = if bias.is_null() {
+            x
+        } else if softmax == 2 {
+            sqrt_softplus(x) + *bias.add(e)
+        } else {
+            sigmoid(x) + *bias.add(e)
+        };
         e += 256;
     }
     barrier();
@@ -104,7 +110,13 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_choose(
         let most = score(*best as usize);
         while i < used {
             let x = score(*best.add(i) as usize);
-            let share = if softmax != 0 { exp(x - most) } else { sigmoid(x) };
+            let share = if softmax == 1 {
+                exp(x - most)
+            } else if softmax == 2 {
+                sqrt_softplus(x)
+            } else {
+                sigmoid(x)
+            };
             total += share;
             if i == lane {
                 mine = share;

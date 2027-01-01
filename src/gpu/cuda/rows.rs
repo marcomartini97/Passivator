@@ -1008,6 +1008,41 @@ impl Streams {
         })?;
         Ok((out, factors))
     }
+    #[allow(clippy::too_many_arguments)]
+    pub fn sinkhorn_prepare(
+        &self,
+        e: &Engine,
+        raw: &Vector,
+        base: &Vector,
+        scale: &Vector,
+        gain: &Vector,
+        iters: usize,
+        eps: f32,
+        sinkhorn_eps: f32,
+    ) -> io::Result<(Vector, Vector)> {
+        let width = gain.elements() as u32;
+        let rows = self.rows(width)?;
+        if self.n != 4 {
+            return Err(io::Error::other("Sinkhorn mixing requires four streams"));
+        }
+        let x = &self.state(e)?.0;
+        let factors = e.output(rows as usize * 24)?;
+        let out = e.output(rows as usize * width as usize)?;
+        e.0.run(Op::SinkhornPrepare {
+            x, raw: &raw.0, base: &base.0, scale: &scale.0, gain: &gain.0,
+            factors: &factors.0, out: &out.0, width, rows, iters: iters as u32, eps, sinkhorn_eps,
+        })?;
+        Ok((out, factors))
+    }
+    pub fn sinkhorn_apply(&self, e: &Engine, factors: &Vector, y: &Vector) -> io::Result<()> {
+        let rows = super::shape_rows(factors.elements(), 24)?;
+        let width = super::shape_rows(y.elements(), rows as usize)?;
+        if self.n != 4 || self.rows(width)? != rows {
+            return Err(io::Error::other("update does not fit Sinkhorn streams"));
+        }
+        let x = &self.state(e)?.0;
+        e.0.run(Op::SinkhornApply { x, factors: &factors.0, y: &y.0, width, rows })
+    }
     /// Rows of so many values.
     fn rows(&self, width: u32) -> io::Result<u32> {
         super::rows(self.x.elements(), width as usize * self.n as usize)

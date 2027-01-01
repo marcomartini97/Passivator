@@ -333,7 +333,7 @@ fn read_directory<R: Read + Seek>(
                         let v = (0..n).map(|_| r.word().map(f32::from_bits)).collect::<io::Result<_>>()?;
                         m.reals.insert(key.clone(), v);
                     } else {
-                        match r.integers(item, n, if key == "hy_v4_flash.engram.token_map" { 131072 } else { 4096 })? {
+                        match r.integers(item, n, if key.ends_with(".engram.token_map") { 262144 } else { 4096 })? {
                             Some(v) => drop(m.arrays.insert(key.clone(), v)),
                             None => r.values(item, n, 1)?,
                         }

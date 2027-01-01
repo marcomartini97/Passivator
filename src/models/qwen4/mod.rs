@@ -130,7 +130,7 @@ impl Config {
                 width: int("expert_feed_forward_length")?,
                 scale: 1.0,
                 cap: 0.0,
-                softmax: true,
+                gating: crate::experts::routed::Gating::Softmax,
             },
             images: ids.get("qwen4exp.ple.image_token_id").map(|&image| {
                 let of = |name: &str| s.metadata.tokens.iter().position(|t| t == name).map(|i| i as u32);

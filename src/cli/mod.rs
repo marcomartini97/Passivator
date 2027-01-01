@@ -9,7 +9,7 @@ use passivator::{
     engine::{Model, compute::{Decoder, highest as best}, flash, gpu::{Gpu, Split}, helper::Helper, ngram::{Passages, step_best}, shelf::Limits, text::{self, Part, Text}},
     gpu::{Filters, Registry, Sampling},
     profile::{self, By, Spent, Work},
-    models::{hy41::{self, resident::Resident}, lfm3::Lfm3, open_directory, nemochonk::Nemo, qwen4::{self, Qwen4}},
+    models::{deepseek41::DeepSeek41, hy41::{self, resident::Resident}, lfm3::Lfm3, open_directory, nemochonk::Nemo, qwen4::{self, Qwen4}},
     shards,
     tokenizer::{Message, PICTURE, Talk, Tokenizer},
     vision::view::{Picture, Viewer, lay},
@@ -203,6 +203,7 @@ enum Kind {
     Qwen4,
     Nemo,
     Lfm3,
+    DeepSeek41,
     /// In a folder that `open_directory` reads.
     Folder,
 }
@@ -218,6 +219,7 @@ fn kind(path: &str) -> Result<Option<Kind>> {
         (_, true) => Err(bad(format!("{path} holds a model of the type {name}. Folders of lfm3 and hy_v4_flash can be opened"))),
         ("qwen4exp", _) => Ok(Some(Kind::Qwen4)),
         ("nemochonk", _) => Ok(Some(Kind::Nemo)),
+        ("deepseek41", _) => Ok(Some(Kind::DeepSeek41)),
         _ => Ok(None),
     }
 }
@@ -290,6 +292,14 @@ fn open_hy41<C: Gpu>(path: &str, team: C::Team, f: &Flags) -> Result<Loaded<Resi
     let model = Resident::open(path, compute, ram::<C>(f)?, formats(f)?)?;
     opened(start, model.compute(), true);
     Ok(Loaded::new(model, hy41::CONTEXT))
+}
+fn open_deepseek41<C: Gpu>(path: &str, team: C::Team, f: &Flags) -> Result<Loaded<DeepSeek41<C>>> {
+    let start = Instant::now();
+    let compute = C::on(team, f.mib("experts-mib", u64::MAX)?);
+    let model = DeepSeek41::open(path, compute, ram::<C>(f)?, formats(f)?)?;
+    opened(start, model.compute(), true);
+    let context = model.config.context;
+    Ok(Loaded::new(model, context))
 }
 fn text<C: Gpu, M: Decoder<C>>(m: &Loaded<M>, f: &Flags, least: usize) -> Result<Text<C, M>> {
     let context = f.get("ctx", 4096u32)?.max(least as u32).min(m.context);
@@ -460,6 +470,7 @@ fn on<C: Gpu>(command: &str, path: &str, rest: &[&str], kind: Kind, mut f: Flags
         }
         Kind::Nemo => with(command, path, rest, &open_nemochonk::<C>(path, team, &f)?.with(&aids), &f, &tokenizer),
         Kind::Qwen4 => with(command, path, rest, &open::<C>(path, team, &f)?.with(&aids), &f, &tokenizer),
+        Kind::DeepSeek41 => with(command, path, rest, &open_deepseek41::<C>(path, team, &f)?.with(&aids), &f, &tokenizer),
     }
 }
 /// Says where drafts come from, and whether the model has a layer for them.

@@ -361,8 +361,10 @@ pub(super) enum Kernel {
     LatentRows,
     GatedPool,
     LatentAttend,
+    SinkhornPrepare,
+    SinkhornApply,
 }
-const KERNELS: usize = Kernel::LatentAttend as usize + 1;
+const KERNELS: usize = Kernel::SinkhornApply as usize + 1;
 const NAMES: [&std::ffi::CStr; KERNELS] = [
     c"matvec",
     c"transform",
@@ -452,6 +454,8 @@ const NAMES: [&std::ffi::CStr; KERNELS] = [
     c"latent_rows",
     c"gated_pool",
     c"latent_attend",
+    c"sinkhorn_prepare",
+    c"sinkhorn_apply",
 ];
 /// One side of a `CUDA_MEMCPY2D`.
 #[repr(C)]
@@ -1590,7 +1594,7 @@ impl Device {
         let warps = match k {
             Kernel::ProductFew | Kernel::ProductMany | Kernel::Choose | Kernel::WriteNorm | Kernel::GatedRead | Kernel::DeltaFew | Kernel::DeltaBlocks | Kernel::RowNorm => 8,
             Kernel::Fetch | Kernel::IndexCut | Kernel::IndexList | Kernel::IndexFilter | Kernel::AttendShared | Kernel::AttendSharedSpans => 8,
-            Kernel::MixedRead | Kernel::HeadProducts | Kernel::LatentAttend => 8,
+            Kernel::MixedRead | Kernel::HeadProducts | Kernel::LatentAttend | Kernel::SinkhornPrepare => 8,
             _ => 1,
         };
         unsafe { self.launch_warps(k, blocks, warps, args) }

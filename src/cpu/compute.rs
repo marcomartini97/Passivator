@@ -275,6 +275,83 @@ impl Compute for Cpu {
         });
         Ok(())
     }
+    fn sinkhorn_prepare(
+        &self,
+        s: &Streams,
+        raw: &Vec<f32>,
+        base: &Vec<f32>,
+        scale: &Vec<f32>,
+        gain: &Vec<f32>,
+        iters: usize,
+        eps: f32,
+        sinkhorn_eps: f32,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let w = gain.len();
+        if s.n != 4 || w == 0 || !s.x.len().is_multiple_of(4 * w) || base.len() != 24 || scale.len() != 3 {
+            return Err(bad("streams do not fit Sinkhorn mixing"));
+        }
+        let rows = s.x.len() / (4 * w);
+        if raw.len() != rows * 24 {
+            return Err(bad("Sinkhorn logits do not fit rows"));
+        }
+        let mut h_in = vec![0.0f32; rows * w];
+        let mut factors = vec![0.0f32; rows * 24];
+        let done: Vec<(Vec<f32>, [f32; 24])> = parallel::map(rows, |row| {
+            let r = &raw[row * 24..][..24];
+            let mut f = [0.0f32; 24];
+            for k in 0..4 {
+                f[k] = sigmoid(r[k] * scale[0] + base[k]);
+                f[4 + k] = 2.0 * sigmoid(r[4 + k] * scale[1] + base[4 + k]);
+            }
+            let mut logits = [0.0f32; 16];
+            for k in 0..16 {
+                logits[k] = r[8 + k] * scale[2] + base[8 + k];
+            }
+            let h_res = crate::engine::latent::sinkhorn_4x4(&logits, iters, sinkhorn_eps);
+            f[8..24].copy_from_slice(&h_res);
+            let mut sum = vec![0.0f32; w];
+            for st in 0..4 {
+                let g = f[st];
+                for (o, &v) in sum.iter_mut().zip(s.row(st, row, w)) {
+                    *o += g * v;
+                }
+            }
+            let mut y = vec![0.0f32; w];
+            super::ops::rms_norm(&sum, gain, eps, &mut y);
+            (y, f)
+        });
+        for (row, (y, f)) in done.into_iter().enumerate() {
+            h_in[row * w..][..w].copy_from_slice(&y);
+            factors[row * 24..][..24].copy_from_slice(&f);
+        }
+        Ok((h_in, factors))
+    }
+    fn sinkhorn_apply(&self, s: &mut Streams, factors: &Vec<f32>, y: &Vec<f32>) -> Result<()> {
+        if s.n != 4 || s.x.len() != 4 * y.len() || !factors.len().is_multiple_of(24) {
+            return Err(bad("update does not fit Sinkhorn streams"));
+        }
+        let rows = factors.len() / 24;
+        if rows == 0 || !y.len().is_multiple_of(rows) {
+            return Err(bad("update does not fit Sinkhorn rows"));
+        }
+        let w = y.len() / rows;
+        let old = s.x.clone();
+        parallel::chunks(&mut s.x, w, |idx, out| {
+            let (out_s, row) = (idx / rows, idx % rows);
+            let f = &factors[row * 24..][..24];
+            let post = f[4 + out_s];
+            let h_row = &f[8 + out_s * 4..][..4];
+            let y_row = &y[row * w..][..w];
+            let s0 = &old[row * w..][..w];
+            let s1 = &old[(rows + row) * w..][..w];
+            let s2 = &old[(2 * rows + row) * w..][..w];
+            let s3 = &old[(3 * rows + row) * w..][..w];
+            for i in 0..w {
+                out[i] = h_row[0] * s0[i] + h_row[1] * s1[i] + h_row[2] * s2[i] + h_row[3] * s3[i] + post * y_row[i];
+            }
+        });
+        Ok(())
+    }
     fn matched(&self, q: &Vec<f32>, k: &Vec<f32>, value: &Vec<f32>, n: usize, width: usize) -> Result<Vec<f32>> {
         if q.len() != k.len() || q.len() != n * value.len() {
             return Err(bad("queries, keys and values do not fit each other"));

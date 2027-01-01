@@ -21,7 +21,17 @@ fn time_layer(store: &dyn ExpertStore, all: &mut Experts, layer: usize, limit: u
     let mut at = vec![AWAY; all.layers()];
     at[layer] = 0;
     store.open(all, limit, at)?;
-    store.fill(all)?;
+    for _ in 0..32 {
+        if (0..r.per_layer).all(|e| store.has((layer, e))) {
+            break;
+        }
+        let before = (0..r.per_layer).filter(|&e| store.has((layer, e))).count();
+        store.fill(all)?;
+        let after = (0..r.per_layer).filter(|&e| store.has((layer, e))).count();
+        if after == before {
+            break;
+        }
+    }
     if !(0..r.per_layer).all(|e| store.has((layer, e))) {
         return Ok(None);
     }

@@ -467,7 +467,7 @@ unsafe fn product<const M: usize, const A: usize, const B: usize, const X: usize
                 }
             };
         }
-        run!(0 1 2 3 6 7 8 10 11 12 13 14 30 39 42 108 114 130 131 132 133 134; 16 17 18 21 22 23 29)
+        run!(0 1 2 3 6 7 8 10 11 12 13 14 30 39 41 42 108 114 130 131 132 133 134; 16 17 18 19 21 22 23 29)
     }
     #[cfg(pascal)]
     {
@@ -480,7 +480,7 @@ unsafe fn product<const M: usize, const A: usize, const B: usize, const X: usize
                 }
             };
         }
-        run!(0 1 29 30 131 132 133 134; 2 3 6 7 8 10 11 12 13 14 16 17 18 21 22 23 39 42 108 114 130)
+        run!(0 1 29 30 131 132 133 134; 2 3 6 7 8 10 11 12 13 14 16 17 18 19 21 22 23 39 41 42 108 114 130)
     }
 }
 #[cfg(few)]

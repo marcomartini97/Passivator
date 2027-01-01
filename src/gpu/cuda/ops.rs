@@ -111,6 +111,8 @@ pub(crate) enum Op<'a> {
     /// What the heads of rows `at..at + rows` find in `cache` after `start` tokens, `LATENT` values each.
     LatentAttend { q: &'a Buffer, near: &'a Buffer, angles: &'a Buffer, cache: &'a Stored, sinks: &'a Buffer, sparse: Option<Keys<'a>>, out: &'a Buffer, heads: u32, apart: u32, at: u32, start: u32, rows: u32, window: u32 },
     WriteEach { x: &'a Buffer, strengths: &'a Buffer, update: &'a Buffer, width: u32, rows: u32, streams: u32 },
+    SinkhornPrepare { x: &'a Buffer, raw: &'a Buffer, base: &'a Buffer, scale: &'a Buffer, gain: &'a Buffer, factors: &'a Buffer, out: &'a Buffer, width: u32, rows: u32, iters: u32, eps: f32, sinkhorn_eps: f32 },
+    SinkhornApply { x: &'a Buffer, factors: &'a Buffer, y: &'a Buffer, width: u32, rows: u32 },
     Matched { q: &'a Buffer, k: &'a Buffer, value: &'a Buffer, out: &'a Buffer, width: u32, rows: u32, streams: u32 },
     /// The two steps of the gated units of a table. `x` has `x_rows` rows.
     UnitsIn { table: &'a Units, x: &'a Buffer, x_rows: u32, out: &'a Buffer },
@@ -118,7 +120,7 @@ pub(crate) enum Op<'a> {
     /// Chooses the experts of each row, fills `parts` and `pairs` with them, and writes a letter for each row at `at`.
     Choose { c: &'a super::relay::Choice<'a>, scores: &'a Buffer, input: &'a Buffer, parts: &'a Buffer, back: Option<&'a Buffer>, pairs: &'a Buffer },
     /// Only the choice, for any number of rows: `out` gets the experts of each row, best first, and their weights.
-    Best { scores: &'a Buffer, bias: Option<&'a Buffer>, out: &'a Buffer, rows: u32, experts: u32, used: u32, softmax: bool, scale: f32 },
+    Best { scores: &'a Buffer, bias: Option<&'a Buffer>, out: &'a Buffer, rows: u32, experts: u32, used: u32, gating: u32, scale: f32 },
     /// The sums of what they gave, `x`, and of the answers.
     Collect { c: &'a super::relay::Choice<'a>, x: &'a Buffer, pairs: &'a Buffer, out: &'a Buffer },
     /// Matrix `which` (gate, up, down) of the parts of a table, times their rows of `x`, on the tensor cores.
@@ -166,7 +168,7 @@ static ZERO: u32 = 0;
 /// Whether `kernels/src/packed.rs` can read rows of this type and length.
 pub(super) fn tensor_cores(kind: u32, cols: u32) -> bool {
     let step = if matches!(kind, 0..=8 | 30 | 42 | 130..=134) { 64 } else { 256 };
-    cols <= 1 << 15 && cols.is_multiple_of(step) && (matches!(kind, 0..=3 | 6..=8 | 10..=14 | 16..=18 | 21..=23 | 29 | 30 | 39 | 42 | 130..=134 | super::EIGHT | super::SIX))
+    cols <= 1 << 15 && cols.is_multiple_of(step) && (matches!(kind, 0..=3 | 6..=8 | 10..=14 | 16..=19 | 21..=23 | 29 | 30 | 39 | 41 | 42 | 130..=134 | super::EIGHT | super::SIX))
 }
 /// Values of a latent, as in `kernels/src/latent.rs`.
 pub(crate) const LATENT: u32 = 512;
@@ -1342,6 +1344,30 @@ impl Device {
                 let (x, s, u) = (x.ptr, strengths.ptr, update.ptr);
                 unsafe { self.launch(Kernel::WriteEach, n, args![x, s, u, width, rows, streams]) }
             }
+            Op::SinkhornPrepare { x, raw, base, scale, gain, factors, out, width, rows, iters, eps, sinkhorn_eps } => {
+                factors.forget();
+                out.forget();
+                self.holds(x, &[4, rows, width])?;
+                self.holds(raw, &[rows, 24])?;
+                self.holds(base, &[24])?;
+                self.holds(scale, &[3])?;
+                self.holds(gain, &[width])?;
+                self.holds(factors, &[rows, 24])?;
+                self.holds(out, &[rows, width])?;
+                let (x, r, b, s, g, f, o) = (x.ptr, raw.ptr, base.ptr, scale.ptr, gain.ptr, factors.ptr, out.ptr);
+                // SAFETY: all buffer extents and row/width bounds are validated by `self.holds` above.
+                unsafe { self.launch(Kernel::SinkhornPrepare, blocks(&[rows])?, args![x, r, b, s, g, f, o, width, rows, iters, eps, sinkhorn_eps]) }
+            }
+            Op::SinkhornApply { x, factors, y, width, rows } => {
+                x.forget();
+                self.holds(x, &[4, rows, width])?;
+                self.holds(factors, &[rows, 24])?;
+                self.holds(y, &[rows, width])?;
+                let n = blocks(&[rows, width.div_ceil(32)])?;
+                let (x, f, y) = (x.ptr, factors.ptr, y.ptr);
+                // SAFETY: all buffer extents and grid bounds are validated by `self.holds` and `blocks` above.
+                unsafe { self.launch(Kernel::SinkhornApply, n, args![x, f, y, width, rows]) }
+            }
             Op::Matched { q, k, value, out, width, rows, streams } => {
                 out.forget();
                 self.holds(q, &[rows, streams, width])?;
@@ -1393,11 +1419,11 @@ impl Device {
                     self.holds(b, &[t.experts])?;
                 }
                 let (s, b, i, a, p, q) = (scores.ptr, c.bias.map_or(0, |b| b.ptr), input.ptr, t.table.ptr, parts.ptr, pairs.ptr);
-                let (l, soft, spacing) = (c.letters(), u32::from(c.softmax), c.spacing());
+                let (l, soft, spacing) = (c.letters(), c.gating, c.spacing());
                 let args = args![s, b, i, a, p, q, l, t.experts, t.used, t.cols, soft, c.scale, c.number, spacing, from, to];
                 unsafe { self.launch(Kernel::Choose, blocks(&[r])?, args) }
             }
-            Op::Best { scores, bias, out, rows, experts, used, softmax, scale } => {
+            Op::Best { scores, bias, out, rows, experts, used, gating, scale } => {
                 out.forget();
                 if !super::relay::fits(experts as usize, used) {
                     return Err(bad("too many experts to choose from"));
@@ -1407,8 +1433,8 @@ impl Device {
                 if let Some(b) = bias {
                     self.holds(b, &[experts])?;
                 }
-                let (s, b, o, soft, no, zero) = (scores.ptr, bias.map_or(0, |b| b.ptr), out.ptr, u32::from(softmax), 0u64, 0u32);
-                unsafe { self.launch(Kernel::Choose, blocks(&[rows])?, args![s, b, no, no, no, o, no, experts, used, zero, soft, scale, zero, zero, no, no]) }
+                let (s, b, o, no, zero) = (scores.ptr, bias.map_or(0, |b| b.ptr), out.ptr, 0u64, 0u32);
+                unsafe { self.launch(Kernel::Choose, blocks(&[rows])?, args![s, b, no, no, no, o, no, experts, used, zero, gating, scale, zero, zero, no, no]) }
             }
             Op::Collect { c, x, pairs, out } => {
                 out.forget();

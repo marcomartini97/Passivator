@@ -191,7 +191,11 @@ impl<'a> blocks::Load<Index<'a>> for Bound<'a> {
 }
 /// Bytes of a block of 256 weights of a type with a grid.
 fn grid_bytes(kind: u32) -> u32 {
-    crate::quant::iq::Kind::from_gguf(kind).map_or(0, |k| k.bytes() as u32)
+    if kind == 19 {
+        50
+    } else {
+        crate::quant::iq::Kind::from_gguf(kind).map_or(0, |k| k.bytes() as u32)
+    }
 }
 
 /// The grids precede the weight buffer. IQ3 stores one word per index,
@@ -247,6 +251,13 @@ pub(super) fn packed<'a>(m: &'a Module, kind: u32, base: Index<'a>, i: Index<'a>
             let block = i / u(32) * u(17);
             let scale = (byte(block) << u(23)).as_float() * m.f(0.5);
             blocks::mxfp4(byte(block + u(1) + i % u(16)), i / u(16) % u(2) * u(4), scale)
+        }
+        41 => {
+            let block = i / u(128) * u(18);
+            let d = half(block);
+            let j = i % u(128);
+            let bit = (byte(block + u(2) + j / u(8)) >> (j % u(8))) & u(1);
+            bit.float() * (d + d) - d
         }
         _ if blocks::in_grid(kind) => blocks::grid_weight(kind, grid_bytes(kind) as usize, i, Bound(base)),
         _ => unreachable!("checked by readable"),
@@ -621,6 +632,15 @@ pub(super) fn packed8<'a>(m: &'a Module, kind: u32, base: Index<'a>, at: Index<'
             let nib = (j0 / u(16)) * u(4);
             let base_off = block + u(1) + (j0 % u(16));
             std::array::from_fn(|i| blocks::mxfp4(byte(base_off + u(i as u32)), nib, scale))
+        }
+        41 => {
+            // Q1_0: 128 weights = 18 bytes (2-byte f16 scale + 16 bytes of 1-bit signs).
+            let (b, j0) = (at / u(128), at % u(128));
+            let block = b * u(18);
+            let d = half_even(block);
+            let two_d = d + d;
+            let bits = byte(block + u(2) + j0 / u(8));
+            std::array::from_fn(|i| ((bits >> u(i as u32)) & u(1)).float() * two_d - d)
         }
         _ => std::array::from_fn(|i| packed(m, kind, base, at + u(i as u32))),
     }

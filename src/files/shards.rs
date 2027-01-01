@@ -88,6 +88,24 @@ impl Shards {
         let architecture = architecture.ok_or_else(|| bad("model file names no architecture"))?;
         Ok(Self { architecture, metadata, paths, files, at, odd: HashMap::new() })
     }
+    /// Attaches an auxiliary GGUF shard (e.g. a companion Engram table file) to this model.
+    pub fn attach(&mut self, path: impl AsRef<Path>) -> Result<()> {
+        let path = path.as_ref();
+        let file = File::open(path).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+        let (model, _) = gguf::read_with_metadata(BufReader::new(&file))?;
+        if let Some(t) = model.tensors.iter().find(|t| model.rotation(t).is_some()) {
+            return Err(bad(format!("rotated tensors such as {} are not supported", t.name)));
+        }
+        let idx = self.files.len();
+        for t in model.tensors {
+            if let Some((_, t)) = self.at.insert(t.name.clone(), (idx, t)) {
+                return Err(bad(format!("{} is in two model files", t.name)));
+            }
+        }
+        self.paths.push(path.to_path_buf());
+        self.files.push(file);
+        Ok(())
+    }
     /// A whole number of the metadata under the architecture's name.
     pub fn int(&self, key: &str) -> Result<usize> {
         let v = self.metadata.integers.get(&format!("{}.{key}", self.architecture));

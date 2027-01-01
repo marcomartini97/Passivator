@@ -97,7 +97,7 @@ pub(crate) unsafe fn round(v: f32, at: usize, n: usize, out: *mut u8) {
 
 #[inline(always)]
 pub(crate) unsafe fn half(p: *const u8) -> f32 {
-    *(p as *const f16) as f32
+    device::f16_to_f32(*(p as *const u16) as u32)
 }
 
 
@@ -109,6 +109,18 @@ pub(crate) fn exp(x: f32) -> f32 {
 #[inline(always)]
 pub(crate) fn sigmoid(x: f32) -> f32 {
     math::sigmoid(x)
+}
+
+#[inline(always)]
+pub(crate) fn sqrt_softplus(x: f32) -> f32 {
+    let sp = if x > 20.0 {
+        x
+    } else if x < -20.0 {
+        exp(x)
+    } else {
+        device::float::lg2_approx_f32(1.0 + exp(x)) * core::f32::consts::LN_2
+    };
+    if sp > 0.0 { sp * device::float::rsqrt_approx_f32(sp) } else { 0.0 }
 }
 
 /// max(0, c * tanh(x / c)) squared.

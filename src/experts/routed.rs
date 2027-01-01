@@ -112,6 +112,14 @@ pub struct Stock {
     ram: HostCache,
     pub(crate) routing: Routing,
 }
+/// How router logits become expert affinities before top-k selection and normalization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Gating {
+    Sigmoid,
+    Softmax,
+    SqrtSoftplus,
+}
+
 /// The shape of the experts, and how a token's scores choose among them.
 #[derive(Clone, Copy, Debug)]
 pub struct Routing {
@@ -121,8 +129,8 @@ pub struct Routing {
     pub width: usize,
     /// Factor of the weights, which sum to one before it.
     pub scale: f32,
-    /// Whether a softmax makes the weights from the scores, or a sigmoid of each.
-    pub softmax: bool,
+    /// How router logits become expert affinities.
+    pub gating: Gating,
     pub cap: f32,
 }
 impl Routing {
@@ -203,19 +211,27 @@ impl Experts {
         let r = self.routing;
         let one = |row: usize| {
             let s = &scores[row * r.per_layer..][..r.per_layer];
-            if !r.softmax && bias.is_empty() {
-                // A sigmoid keeps the order, so only the best need theirs.
+            let sqrt_softplus = |x: f32| {
+                let sp = if x > 20.0 { x } else { x.max(0.0) + (-x.abs()).exp().ln_1p() };
+                sp.sqrt()
+            };
+            if r.gating != Gating::Softmax && bias.is_empty() {
+                // Both sigmoid and sqrt(softplus) are strictly monotone, so only the best need theirs.
                 let mut best = top_k(s, r.used);
-                best.iter_mut().for_each(|b| b.1 = sigmoid(b.1));
+                match r.gating {
+                    Gating::Sigmoid => best.iter_mut().for_each(|b| b.1 = sigmoid(b.1)),
+                    Gating::SqrtSoftplus => best.iter_mut().for_each(|b| b.1 = sqrt_softplus(b.1)),
+                    Gating::Softmax => unreachable!(),
+                }
                 let sum: f32 = best.iter().map(|b| b.1).sum();
                 best.iter_mut().for_each(|b| b.1 = r.scale * b.1 / sum);
                 return best;
             }
             let mut s = s.to_vec();
-            if r.softmax {
-                softmax_in_place(&mut s);
-            } else {
-                s.iter_mut().for_each(|s| *s = sigmoid(*s));
+            match r.gating {
+                Gating::Softmax => softmax_in_place(&mut s),
+                Gating::Sigmoid => s.iter_mut().for_each(|s| *s = sigmoid(*s)),
+                Gating::SqrtSoftplus => s.iter_mut().for_each(|s| *s = sqrt_softplus(*s)),
             }
             let mut keys = s.clone();
             keys.iter_mut().zip(bias).for_each(|(k, b)| *k += b);
@@ -486,7 +502,7 @@ mod tests {
             form: Form::Plain { up: kind, down: kind },
             runs: (2 * e..2 * e + 2).map(|i| Matrix { file: 0, offset: (i * len) as u64, len }).collect(),
         }).collect();
-        let r = Routing { per_layer: n, used: n, latent: a, width: b, scale: 1., softmax: false, cap: 8. };
+        let r = Routing { per_layer: n, used: n, latent: a, width: b, scale: 1., gating: Gating::Sigmoid, cap: 8. };
         let all = Experts::open("decode", &[path.as_path()], places, r, 1 << 26).unwrap();
         let _ = std::fs::remove_file(path);
         let latent: Vec<_> = (0..a).map(|_| random.unit()).collect();
@@ -536,7 +552,7 @@ mod tests {
                 let run = |i: usize| Matrix { file: 0, offset: (i * len) as u64, len };
                 let places = (0..n).map(|e| Place { form, runs: (0..runs).map(|r| run(e * runs + r)).collect() }).collect();
                 let cap = if gated { 0. } else { 8. };
-                let r = Routing { per_layer: n, used: 2, latent: a, width: b, scale: 1., softmax: false, cap };
+                let r = Routing { per_layer: n, used: 2, latent: a, width: b, scale: 1., gating: Gating::Sigmoid, cap };
                 let all = Experts::open("misses", &[path.as_path()], places, r, 1 << 26).unwrap();
                 let _ = std::fs::remove_file(&path);
                 let latent: Vec<f32> = (0..40 * a).map(|_| random.unit()).collect();

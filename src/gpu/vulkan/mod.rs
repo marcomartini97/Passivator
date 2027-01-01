@@ -69,7 +69,7 @@ pub(crate) fn probe() -> Vec<super::registry::DeviceInfo> {
 }
 
 pub(super) fn readable(kind: u32) -> bool {
-    matches!(kind, 0..=3 | 6..=8 | 10..=14 | 23 | 30)
+    matches!(kind, 0..=3 | 6..=8 | 10..=14 | 23 | 30 | 41)
 }
 
 impl super::Buffer<Device> for Buffer {

@@ -78,6 +78,20 @@ impl Raw {
         parallel::chunks(&mut data, cols / 32 * 34, |i, out| kquant::q8_0(&x[i * cols..][..cols], out));
         Ok(Self { kind: 8, dims: self.dims, data })
     }
+    /// Converts any readable quantized/float matrix to Q8_0 (e.g. for `head_mat`).
+    pub fn as_q8(self) -> Result<Self> {
+        if self.kind == 8 {
+            return Ok(self);
+        }
+        let cols = self.dims[0] as usize;
+        if !cols.is_multiple_of(32) {
+            return Err(bad("Q8_0 requires column count multiple of 32"));
+        }
+        let x = self.floats()?;
+        let mut data = vec![0; x.len() / 32 * 34];
+        parallel::chunks(&mut data, cols / 32 * 34, |i, out| kquant::q8_0(&x[i * cols..][..cols], out));
+        Ok(Self { kind: 8, dims: self.dims, data })
+    }
     pub fn of_floats(x: &[f32], dims: Vec<u64>) -> Self {
         Self { kind: 0, dims, data: x.iter().flat_map(|v| v.to_le_bytes()).collect() }
     }
@@ -210,6 +224,22 @@ pub trait Compute: Sized {
     fn write_plain(&self, s: &mut Self::Streams, strengths: &Self::Row, update: &Self::Row) -> Result<()>;
     /// Adds `[row][stream][value]`.
     fn write_all(&self, s: &mut Self::Streams, update: &Self::Row, width: usize) -> Result<()>;
+    /// Computes per-row 4-stream Sinkhorn mHC factors (`[rows][24]`) from `raw = x_norm @ fn_mat`
+    /// and returns `(rms_norm(sum_s H_pre[s] * x[s], gain, eps), factors)`.
+    #[allow(clippy::too_many_arguments)]
+    fn sinkhorn_prepare(
+        &self,
+        s: &Self::Streams,
+        raw: &Self::Row,
+        base: &Self::Row,
+        scale: &Self::Row,
+        gain: &Self::Row,
+        iters: usize,
+        eps: f32,
+        sinkhorn_eps: f32,
+    ) -> Result<(Self::Row, Self::Row)>;
+    /// Updates 4 streams in place: `s[i] = sum_j H_res[i, j] * s[j] + H_post[i] * y`.
+    fn sinkhorn_apply(&self, s: &mut Self::Streams, factors: &Self::Row, y: &Self::Row) -> Result<()>;
     /// `value[row]` for each stream, times the sigmoid of how well its query meets its key: their dot product over the
     /// root of the width, then a square root that keeps the sign. `q`, `k` and the result are `[row][stream][value]`.
     fn matched(&self, q: &Self::Row, k: &Self::Row, value: &Self::Row, n: usize, width: usize) -> Result<Self::Row>;

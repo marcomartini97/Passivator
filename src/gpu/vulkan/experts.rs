@@ -132,7 +132,7 @@ fn runs(p: &Place) -> bool {
         }
         form => {
             let (first, down) = form.kinds();
-            first.into_iter().chain([down]).all(|k| readable(k) || shader::tabled(k) || k == 39)
+            first.into_iter().chain([down]).all(|k| readable(k) || shader::tabled(k) || k == 39 || k == 41)
         }
     }
 }
@@ -736,7 +736,7 @@ impl Table {
     fn plan(&self, e: &Engine, r: &Routing, scores: &Vector) -> Result<Vector> {
         let rows = super::standard::rows(scores.elements(), r.per_layer)?;
         let plan = e.output(rows as usize * r.used * 4)?;
-        let shader = Shader::Picks { softmax: r.softmax, biased: !self.bias.is_empty() };
+        let shader = Shader::Picks { gating: r.gating, biased: !self.bias.is_empty() };
         e.run(shader, &plan.0, [&scores.0, &self.data.0, &scores.0], rows,
             &[small(r.per_layer)?, small(r.used)?, r.scale.to_bits()])?;
         Ok(plan)
@@ -863,7 +863,8 @@ mod tests {
         let scores = e.upload(&[0., 1., 1., -2., 0., 0.]).unwrap();
         for softmax in [true, false] {
             for biased in [true, false] {
-                let r = Routing { per_layer: 3, used: 2, latent: 1, width: 1, scale: 2., softmax, cap: 0. };
+                let gating = if softmax { crate::experts::routed::Gating::Softmax } else { crate::experts::routed::Gating::Sigmoid };
+                let r = Routing { per_layer: 3, used: 2, latent: 1, width: 1, scale: 2., gating, cap: 0. };
                 let bias = if biased { vec![1., 0., 0.] } else { vec![] };
                 let data = e.upload(&[0., 0., f32::from(biased), 0., 0., 0., 0., 0., 0.]).unwrap();
                 let t = Table { version: 0, whole: true, alike: false, blocks: vec![], data, bias };
@@ -889,7 +890,7 @@ mod tests {
         let (a, b, n, used) = (256, 512, 70, 3);
         let run = |kind: u32| crate::experts::host::Matrix { file: 0, offset: 0, len: a * b / 32 * if kind == 8 { 34 } else { 18 } };
         for (form, cap) in [(Form::Plain { up: 2, down: 8 }, 8.), (Form::Gated { gate: 8, up: 2, down: 8 }, 0.)] {
-            let r = Routing { per_layer: 5, used, latent: a, width: b, scale: 1., softmax: false, cap };
+            let r = Routing { per_layer: 5, used, latent: a, width: b, scale: 1., gating: crate::experts::routed::Gating::Sigmoid, cap };
             let (first, down) = form.kinds();
             let p = Place { runs: first.into_iter().chain([down]).map(run).collect(), form };
             if !fits(&e, &p, &r) { return }
@@ -945,16 +946,16 @@ mod tests {
             return;
         }
         let used = 4;
-        for (latent, kinds) in [256, 1024].into_iter().flat_map(|l| [[8, 2, 8], [3, 6, 7], [10, 11, 13], [16, 17, 18], [21, 22, 21], [23, 29, 22], [12, 14, 39], [1, 13, 10]].map(|k| (l, k))) {
+        for (latent, kinds) in [256, 1024].into_iter().flat_map(|l| [[8, 2, 8], [3, 6, 7], [10, 11, 13], [16, 17, 18], [19, 41, 19], [21, 22, 21], [23, 29, 22], [12, 14, 39], [1, 13, 10]].map(|k| (l, k))) {
             for (form, cap) in [
                 (Form::Gated { gate: kinds[0], up: kinds[1], down: kinds[2] }, 0.),
                 (Form::Plain { up: kinds[0], down: kinds[2] }, 8.),
             ] {
-                let r = Routing { per_layer: 5, used, latent, width: 512, scale: 1., softmax: false, cap };
+                let r = Routing { per_layer: 5, used, latent, width: 512, scale: 1., gating: crate::experts::routed::Gating::Sigmoid, cap };
                 let (first, down) = form.kinds();
                 let all: Vec<u32> = first.into_iter().chain([down]).collect();
                 let len = |kind: u32| latent * 512 / 256 * match kind {
-                    1 => 512, 2 => 144, 3 => 160, 6 => 176, 7 => 192, 8 => 272, 10 => 84, 11 => 110, 12 => 144, 13 => 176, 14 => 210, 39 => 136,
+                    1 => 512, 2 => 144, 3 => 160, 6 => 176, 7 => 192, 8 => 272, 10 => 84, 11 => 110, 12 => 144, 13 => 176, 14 => 210, 19 => 50, 39 => 136, 41 => 36,
                     k => iq::Kind::from_gguf(k).unwrap().bytes(),
                 };
                 let p = Place { runs: all.iter().map(|&k| crate::experts::host::Matrix { file: 0, offset: 0, len: len(k) }).collect(), form };
@@ -978,7 +979,9 @@ mod tests {
                             12 => (144, &[0, 2]),
                             13 => (176, &[0, 2]),
                             14 => (210, &[208]),
+                            19 => (50, &[0]),
                             39 => (17, &[]),
+                            41 => (18, &[0]),
                             k => {
                                 let k = iq::Kind::from_gguf(k).unwrap();
                                 run.chunks_exact_mut(k.bytes()).for_each(|b| iq::ordinary(k, b));

@@ -316,9 +316,17 @@ impl Compute for Vulkan {
         if heads == 0 || !all.is_multiple_of(heads) || cols > apart || !x.elements().is_multiple_of(heads * apart) {
             return Err(bad("vectors do not fit their heads"));
         }
-        let out = self.e.output(x.elements() / (heads * apart) * all)?;
-        let params = [cols, all / heads, heads, apart].map(|v| v as u32);
-        self.e.run(Shader::Heads(w.kind), &out.0, [&w.buffer, &x.0, &x.0], small(out.elements())?, &params)?;
+        let rows = x.elements() / (heads * apart);
+        let height = all / heads;
+        let out = self.e.output(rows * all)?;
+        let params = [cols, height, heads, apart, rows].map(|v| v as u32);
+        if cols.is_multiple_of(8) && height.is_multiple_of(4) {
+            let tokens = if rows >= 4 { 8 } else { 1 };
+            let groups = rows.div_ceil(tokens) * heads * (height / 4);
+            self.e.run(Shader::Heads { kind: w.kind, tokens: tokens as u32 }, &out.0, [&w.buffer, &x.0, &x.0], small(groups)?, &params)?;
+        } else {
+            self.e.run(Shader::Heads { kind: w.kind, tokens: 0 }, &out.0, [&w.buffer, &x.0, &x.0], small(out.elements())?, &params)?;
+        }
         Ok(out)
     }
     fn row(&self, x: &[f32]) -> Result<Vector> {
@@ -466,6 +474,57 @@ impl Compute for Vulkan {
     }
     fn write_all(&self, s: &mut Streams, update: &Vector, width: usize) -> Result<()> {
         s.x = self.e.add(&s.x, &self.from_rows(update, s.n, width)?.x)?;
+        Ok(())
+    }
+    fn sinkhorn_prepare(
+        &self,
+        s: &Streams,
+        raw: &Vector,
+        base: &Vector,
+        scale: &Vector,
+        gain: &Vector,
+        iters: usize,
+        eps: f32,
+        sinkhorn_eps: f32,
+    ) -> Result<(Vector, Vector)> {
+        let w = gain.elements();
+        if s.n != 4 || w == 0 || !s.x.elements().is_multiple_of(4 * w) || base.elements() != 24 || scale.elements() != 3 {
+            return Err(bad("streams do not fit Sinkhorn mixing"));
+        }
+        let rows = s.x.elements() / (4 * w);
+        if raw.elements() != rows * 24 {
+            return Err(bad("Sinkhorn logits do not fit rows"));
+        }
+        let factors = self.e.output(rows * 24)?;
+        self.e.run(
+            Shader::SinkhornFactors,
+            &factors.0,
+            [&raw.0, &base.0, &scale.0],
+            small(rows)?,
+            &[small(iters)?, sinkhorn_eps.to_bits()],
+        )?;
+        let all = self.stream_rows(s, w)?;
+        let sum = self.e.each(Shader::Weigh, rows * w, [&all, &factors, &all], &[4, small(w)?, 24])?;
+        Ok((self.e.rms_norm(&sum, gain, eps)?, factors))
+    }
+    fn sinkhorn_apply(&self, s: &mut Streams, factors: &Vector, y: &Vector) -> Result<()> {
+        if s.n != 4 || s.x.elements() != 4 * y.elements() || !factors.elements().is_multiple_of(24) {
+            return Err(bad("update does not fit Sinkhorn streams"));
+        }
+        let rows = factors.elements() / 24;
+        if rows == 0 || !y.elements().is_multiple_of(rows) {
+            return Err(bad("update does not fit Sinkhorn rows"));
+        }
+        let w = y.elements() / rows;
+        let out = self.e.output(s.x.elements())?;
+        self.e.run(
+            Shader::SinkhornApply,
+            &out.0,
+            [&s.x.0, &factors.0, &y.0],
+            small(y.elements().div_ceil(super::spirv::LANES as usize))?,
+            &[small(y.elements())?, small(w)?],
+        )?;
+        s.x = out;
         Ok(())
     }
     fn matched(&self, q: &Vector, k: &Vector, value: &Vector, n: usize, width: usize) -> Result<Vector> {

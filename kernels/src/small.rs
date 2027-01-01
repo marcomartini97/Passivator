@@ -210,7 +210,7 @@ unsafe fn tile<const KIND: u32>(w: *const u8, x: *const u8, [steps, tall, high]:
                 }
                 #[cfg(not(pascal))]
                 {
-                    size[k] = if KIND == HALVES { [f16::from_bits(by[k] as u16) as f32, f16::from_bits((by[k] >> 16) as u16) as f32] } else { [f32::from_bits(by[k]), 0.] };
+                    size[k] = if KIND == HALVES { [crate::common::device::f16_to_f32(by[k] & 0xffff), crate::common::device::f16_to_f32(by[k] >> 16)] } else { [f32::from_bits(by[k]), 0.] };
                 }
             });
             across[j] = scales(j, on);

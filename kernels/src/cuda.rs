@@ -25,7 +25,6 @@ pub(crate) mod subgroup {
     }
 }
 
-#[cfg(pascal)]
 #[inline(always)]
 pub(crate) fn f16_to_f32(h: u32) -> f32 {
     // Branchless IEEE-754 f16 -> f32, exact for zero, subnormals, and normals.

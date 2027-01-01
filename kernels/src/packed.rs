@@ -33,7 +33,7 @@ impl Packed for Type<1> {
         let mut v = [0.; 8];
         each!(I < 4, {
             let two = *p.add(I);
-            (v[2 * I], v[2 * I + 1]) = (f16::from_bits(two as u16) as f32, f16::from_bits((two >> 16) as u16) as f32);
+            (v[2 * I], v[2 * I + 1]) = (float(two), float(two >> 16));
         });
         v
     }
@@ -274,13 +274,32 @@ impl Packed for Type<21> {
         signed::<3>(codes, d, signs, |c| 2 * c + 1)
     }
 }
+/// The table's entry for eight weights of a block of type 19 (`IQ1_S`) at `p`, their scale, and what to add to each code.
+#[inline(always)]
+unsafe fn ones_s(p: *const u8, w: usize) -> (usize, f32, f32) {
+    let (g, k) = (w / 4, w % 4);
+    let bits = *(p.add(34 + 2 * g) as *const u16) as usize;
+    let entry = *p.add(2 + w) as usize | ((bits >> (3 * k)) & 7) << 8;
+    let d = float(*(p as *const u16) as u32) * (2 * ((bits >> 12) & 7) + 1) as f32;
+    (entry, d, if bits >> 15 == 0 { -0.875 } else { -1.125 })
+}
+impl Packed for Type<19> {
+    #[inline(always)]
+    unsafe fn eight(row: *const u8, b: usize, w: usize) -> [f32; 8] {
+        let (entry, d, shift) = ones_s(row.add(b * 50), w);
+        let codes = grids::ONE_2048[entry] as u32;
+        let mut v = [0.; 8];
+        each!(I < 8, { v[I] = d * (((codes >> (2 * I)) & 3) as f32 + shift); });
+        v
+    }
+}
 /// The table's entry for eight weights of a block of type 29 at `p`, their scale, and what to add to each code.
 #[inline(always)]
 unsafe fn ones(p: *const u8, w: usize) -> (usize, f32, f32) {
     let s = p.add(48) as *const u16;
     let bits = *s >> 12 | *s.add(1) >> 12 << 4 | *s.add(2) >> 12 << 8 | *s.add(3) >> 12 << 12;
     let high = *p.add(32 + w / 2) >> (4 * (w % 2));
-    let d = f16::from_bits(bits) as f32 * (2 * ((*s.add(w / 8) >> (3 * (w / 2 % 4))) & 7) + 1) as f32;
+    let d = float(bits as u32) * (2 * ((*s.add(w / 8) >> (3 * (w / 2 % 4))) & 7) + 1) as f32;
     (*p.add(w) as usize | ((high & 7) as usize) << 8, d, if high & 8 == 0 { -0.875 } else { -1.125 })
 }
 impl Packed for Type<29> {
@@ -531,10 +550,10 @@ impl Packed for Type<108> {
         v
     }
 }
-/// The half float in the low bits.
+/// The half float in the low bits, using the hardware `cvt.f32.f16` intrinsic (no scalar `f16` IR).
 #[inline(always)]
 fn float(bits: u32) -> f32 {
-    f16::from_bits(bits as u16) as f32
+    crate::common::device::f16_to_f32(bits & 0xffff)
 }
 /// `coefficient` from words that are already here: the ones of the first four groups with the top bits of the last four,
 /// and the rest of those.
@@ -768,6 +787,19 @@ impl Coded for Type<39> {
         Bytes { codes: [four_floats(two[0] >> half), four_floats(two[1] >> half)], scale, min: 0. }
     }
 }
+impl Coded for Type<19> {
+    const TABLE: usize = size_of_val(&TWO_29);
+    #[inline(always)]
+    fn table() -> *const u8 {
+        (&raw const TWO_29).cast()
+    }
+    const MIN: bool = true;
+    #[inline(always)]
+    unsafe fn bytes(row: *const u8, b: usize, l: usize, table: *const u8) -> Bytes {
+        let (entry, d, shift) = ones_s(row.add(b * 50), l);
+        Bytes { codes: two_bits(table, entry), scale: d, min: -shift * d }
+    }
+}
 impl Coded for Type<29> {
     const TABLE: usize = size_of_val(&TWO_29);
     #[inline(always)]
@@ -829,6 +861,11 @@ small! {
     3 32 20 true |p, q| Bytes { codes: pairs(p.add(4), q), scale: half(p), min: -half(p.add(2)) };
     6 32 22 false |p, q| Bytes { codes: less(fives(p.add(6), p.add(2), q), 16), scale: half(p), min: 0. };
     7 32 24 true |p, q| Bytes { codes: fives(p.add(8), p.add(4), q), scale: half(p), min: -half(p.add(2)) };
+    41 128 18 false |p, q| {
+        let c = *p.add(2 + q) as u32;
+        let of = |b: u32| (b & 15).wrapping_mul(0x00204081) & 0x01010101;
+        Bytes { codes: less([of(c) << 1, of(c >> 4) << 1], 1), scale: half(p), min: 0. }
+    };
     42 64 18 false |p, q| {
         let c = *(p.add(2 + 2 * q) as *const u16) as u32;
         let of = |c: u32| {
@@ -849,7 +886,7 @@ impl Packed for Type<131> {
         let mut v = [0.; 8];
         each!(I < 8, {
             let c = c[I / 4] >> (8 * (I % 4));
-            v[I] = d * f16::from_bits(((c & 0x80) << 8 | (c & 0x7f) << 7) as u16) as f32;
+            v[I] = d * float((c & 0x80) << 8 | (c & 0x7f) << 7);
         });
         v
     }

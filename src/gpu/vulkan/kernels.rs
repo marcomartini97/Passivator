@@ -4,7 +4,7 @@ use super::{
     math::{self, Real},
     nucleus::Search,
     portable,
-    shader::{Epilogue, apply_epilogue, dot_row, packed},
+    shader::{Epilogue, apply_epilogue, dot_row, packed, packed8},
     spirv::{Float, Index, LANES, Module},
 };
 use crate::cpu::kv::{Format, levels};
@@ -26,8 +26,10 @@ pub(super) enum Shader {
     Strengthen,
     Matched,
     Factors,
+    SinkhornFactors,
+    SinkhornApply,
     Turn { near: bool },
-    Heads(u32),
+    Heads { kind: u32, tokens: u32 },
     Transposed(u32),
     Capped,
     /// A matrix of EXL3 at so many half bits a weight, between its transforms.
@@ -60,7 +62,7 @@ pub(super) enum Shader {
     Best,
     Bend(u32),
     /// The rows that an expert reads, its products, and its share of their results.
-    Picks { softmax: bool, biased: bool },
+    Picks { gating: crate::experts::routed::Gating, biased: bool },
     Routed { kind: u32, down: bool, wide: bool },
     Mix,
     /// The rows of experts that a token uses, by a table of rows and weights.
@@ -286,16 +288,95 @@ impl Shader {
                 let y = math::sigmoid(m.load(1, i) * m.load(2, f / u(4)) + m.load(3, f));
                 m.store(i, y * f.lt(u(4)).pick(m.f(1.), real(3)) + real(4));
             }),
+            // raw[rows][24], base[24], scale[3]. [iters, sinkhorn_eps_bits]
+            Self::SinkhornFactors => {
+                let row_off = group * u(24);
+                let iters = p(1);
+                let sink_eps = real(2);
+                m.when_less(lane, u(4), || {
+                    let v = math::sigmoid(m.load(1, row_off + lane) * m.load(3, u(0)) + m.load(2, lane));
+                    m.store(row_off + lane, v);
+                });
+                m.when_less(lane, u(8), || {
+                    m.when_less(u(3), lane, || {
+                        let v = m.f(2.) * math::sigmoid(m.load(1, row_off + lane) * m.load(3, u(1)) + m.load(2, lane));
+                        m.store(row_off + lane, v);
+                    });
+                });
+                m.when_less(lane, u(16), || {
+                    let logit = m.load(1, row_off + u(8) + lane) * m.load(3, u(2)) + m.load(2, u(8) + lane);
+                    m.share(lane, logit);
+                });
+                m.barrier();
+                let r0 = (lane / u(4)) * u(4);
+                let c0 = lane % u(4);
+                let exp_val = m.guarded(lane, u(16), || {
+                    let a = m.shared(r0);
+                    let b = m.shared(r0 + u(1));
+                    let c = m.shared(r0 + u(2));
+                    let d = m.shared(r0 + u(3));
+                    let m0 = a.gt(b).pick(a, b);
+                    let m1 = c.gt(d).pick(c, d);
+                    let rmax = m0.gt(m1).pick(m0, m1);
+                    math::exp(m.shared(lane) - rmax)
+                });
+                m.barrier();
+                m.when_less(lane, u(16), || m.share(lane, exp_val));
+                m.barrier();
+                m.fold(u(0), iters, 1, [zero], |_, acc| {
+                    let row_val = m.guarded(lane, u(16), || {
+                        let s = m.shared(r0) + m.shared(r0 + u(1)) + m.shared(r0 + u(2)) + m.shared(r0 + u(3)) + sink_eps;
+                        m.shared(lane) / s
+                    });
+                    m.barrier();
+                    m.when_less(lane, u(16), || m.share(lane, row_val));
+                    m.barrier();
+                    let col_val = m.guarded(lane, u(16), || {
+                        let s = m.shared(c0) + m.shared(c0 + u(4)) + m.shared(c0 + u(8)) + m.shared(c0 + u(12)) + sink_eps;
+                        m.shared(lane) / s
+                    });
+                    m.barrier();
+                    m.when_less(lane, u(16), || m.share(lane, col_val));
+                    m.barrier();
+                    acc
+                });
+                m.when_less(lane, u(16), || {
+                    m.store(row_off + u(8) + lane, m.shared(lane));
+                });
+            }
+            // old_x[4][rows][width], factors[rows][24], y[rows][width]. [n = rows*width, width]
+            Self::SinkhornApply => portable::pointwise(m, n, |i| {
+                let row = i / p(2);
+                let f = row * u(24);
+                let x0 = m.load(1, i);
+                let x1 = m.load(1, n + i);
+                let x2 = m.load(1, n * u(2) + i);
+                let x3 = m.load(1, n * u(3) + i);
+                let yi = m.load(3, i);
+                for s in 0..4u32 {
+                    let hr = f + u(8 + s * 4);
+                    let v = m.load(2, hr) * x0
+                        + m.load(2, hr + u(1)) * x1
+                        + m.load(2, hr + u(2)) * x2
+                        + m.load(2, hr + u(3)) * x3
+                        + m.load(2, f + u(4 + s)) * yi;
+                    m.store(n * u(s) + i, v);
+                }
+            }),
             // x, cosines and sines. [width, vectors per row, unchanged prefix, rotated values]
             Self::Turn { near } => portable::turn(
                 m, n, p(2), p(3), p(4), !near, |i| m.load(1, i), |i| m.load(2, i), |i, v| m.store(i, v),
             ),
-            // matrices, x. [columns, rows of a matrix, heads, values of a vector]
-            Self::Heads(kind) => {
-                let (row, vector) = (group % p(2), group / p(2));
-                let w = ((vector % p(3)) * p(2) + row) * n;
-                portable::product(m, n, |i| packed(m, kind, u(0), w + i), |i| m.load(2, vector * p(4) + i), |y| m.store(group, y));
-            }
+            // matrices, x. [columns, rows of a matrix, heads, values of a vector, tokens]
+            Self::Heads { kind, tokens } => match tokens {
+                1 => heads_tiled::<1, 4>(m, kind),
+                8 => heads_tiled::<8, 32>(m, kind),
+                _ => {
+                    let (row, vector) = (group % p(2), group / p(2));
+                    let w = ((vector % p(3)) * p(2) + row) * n;
+                    portable::product(m, n, |i| packed(m, kind, u(0), w + i), |i| m.load(2, vector * p(4) + i), |y| m.store(group, y));
+                }
+            },
             // blocks of 32 outputs, x. [inputs]
             Self::Transposed(kind) => {
                 let first = group * n;
@@ -534,7 +615,9 @@ impl Shader {
             Self::Best => best(m),
             // x, rows with their weights. [n, width, first of the rows]
             // The plan holds the block, word offset, normalized weight and ID of each choice.
-            Self::Picks { softmax, biased } => {
+            Self::Picks { gating, biased } => {
+                use crate::experts::routed::Gating;
+                let softmax = gating == Gating::Softmax;
                 let (used, base) = (p(2), group * p(2) * u(4));
                 let score = |i| m.load(1, group * n + i);
                 // Bias changes ranking only. Softmax must normalize across all
@@ -547,9 +630,14 @@ impl Shader {
                     let [sum] = m.reduce(local, |[a], [b]| [a + b]);
                     (peak, sum)
                 });
-                let probability = |i| match norm {
-                    Some((peak, sum)) => math::exp(score(i) - peak) / sum,
-                    None => math::sigmoid(score(i)),
+                let probability = |i| match (gating, norm) {
+                    (Gating::Softmax, Some((peak, sum))) => math::exp(score(i) - peak) / sum,
+                    (Gating::SqrtSoftplus, _) => {
+                        let x = score(i);
+                        let sp = x.gt(m.f(20.)).pick(x, (m.f(1.) + math::exp(x)).ln());
+                        sp.sqrt()
+                    }
+                    _ => math::sigmoid(score(i)),
                 };
                 let initial = [m.f(f32::INFINITY), m.f(-1.), zero, zero];
                 let state = m.fold(u(0), used, 1, initial, |rank, [previous, last, peak, total]| {
@@ -639,6 +727,43 @@ impl Shader {
 
 fn packed_half<'a>(m: &'a Module, base: I<'a>, i: I<'a>) -> F<'a> {
     (m.word(2, base + i / m.u(2)) >> ((i % m.u(2)) * m.u(16))).low_half()
+}
+
+/// Tiled head projection: 4 output rows × up to `T` tokens per workgroup, decoding 8 weights at once
+/// and reusing each weight read across all `T` tokens. Params: `[cols, height, heads, apart, rows]`.
+fn heads_tiled<const T: usize, const N: usize>(m: &Module, kind: u32) {
+    debug_assert_eq!(N, 4 * T);
+    let (u, group, lane, zero) = (|n| m.u(n), m.group(), m.lane(), m.f(0.));
+    let (cols, height, heads, apart, rows) = (m.param(1), m.param(2), m.param(3), m.param(4), m.param(5));
+    let each = height / u(4);
+    let (tile, first) = (group / each, (group % each) * u(4));
+    let (row0, head) = ((tile / heads) * u(T as u32), tile % heads);
+    let w_head = (head * height + first) * cols;
+    let last_row = rows - u(1);
+    let acc = m.fold(lane * u(8), cols, LANES * 8, [zero; N], |i, mut acc| {
+        let w: [[F; 8]; 4] = std::array::from_fn(|r| packed8(m, kind, u(0), w_head + u(r as u32) * cols + i));
+        for t in 0..T {
+            let tok = if T == 1 { row0 } else { (row0 + u(t as u32)).min(last_row) };
+            let x_at = (tok * heads + head) * apart + i;
+            let x: [F; 8] = std::array::from_fn(|k| m.load(2, x_at + u(k as u32)));
+            for r in 0..4 {
+                let d = ((x[0] * w[r][0] + x[1] * w[r][1]) + (x[2] * w[r][2] + x[3] * w[r][3]))
+                    + ((x[4] * w[r][4] + x[5] * w[r][5]) + (x[6] * w[r][6] + x[7] * w[r][7]));
+                acc[t * 4 + r] = acc[t * 4 + r] + d;
+            }
+        }
+        acc
+    });
+    for t in 0..T {
+        let tok = row0 + u(t as u32);
+        m.when_less(tok, rows, || {
+            let out_base = (tok * heads + head) * height + first;
+            for r in 0..4 {
+                let s = m.sum(acc[t * 4 + r]);
+                m.when_less(lane, u(1), || m.store(out_base + u(r as u32), s));
+            }
+        });
+    }
 }
 /// `x`, or `-x` if `odd` is one.
 fn flip<'a>(m: &'a Module, odd: I<'a>, x: F<'a>) -> F<'a> {
@@ -823,8 +948,10 @@ impl Shader {
             Self::Strengthen => "Strengthen",
             Self::Matched => "Matched",
             Self::Factors => "Factors",
+            Self::SinkhornFactors => "Sinkhorn factors",
+            Self::SinkhornApply => "Sinkhorn apply",
             Self::Turn { .. } => "Turn",
-            Self::Heads(..) => "Heads",
+            Self::Heads { .. } => "Heads",
             Self::Transposed(..) => "Transposed",
             Self::Capped => "Capped",
             Self::Exl3(..) => "Exl3",

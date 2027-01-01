@@ -159,7 +159,7 @@ unsafe fn shared_table(kind: u32, warps: u32) -> *const u8 {
             }
         };
     }
-    let (from, bytes) = tables!(16 17 18 21 22 23 29);
+    let (from, bytes) = tables!(16 17 18 19 21 22 23 29);
     let (mut own, threads) = (local_id() as usize, 32 * warps as usize);
     while 16 * own < bytes {
         *table.add(own) = *(from as *const Four).add(own);
@@ -271,6 +271,7 @@ unsafe fn products<const SMALL: bool>(
             3 |w| coded_four::<Type<3>>(table, w, rounded, scales, cols, lane),
             6 |w| coded_four::<Type<6>>(table, w, rounded, scales, cols, lane),
             7 |w| coded_four::<Type<7>>(table, w, rounded, scales, cols, lane),
+            41 |w| coded_four::<Type<41>>(table, w, rounded, scales, cols, lane),
             42 |w| coded_four::<Type<42>>(table, w, rounded, scales, cols, lane),
             130 |w| coded_four::<Type<130>>(table, w, rounded, scales, cols, lane),
             8 |w| coded_four::<Type<8>>(table, w, rounded, scales, cols, lane),
@@ -285,6 +286,7 @@ unsafe fn products<const SMALL: bool>(
             21 |w| coded_four::<Type<21>>(table, w, rounded, scales, cols, lane),
             22 |w| coded_four::<Type<22>>(table, w, rounded, scales, cols, lane),
             23 |w| grouped_four::<Type<23>>(table, w, rounded, scales, sums, cols, lane),
+            19 |w| coded_four::<Type<19>>(table, w, rounded, scales, cols, lane),
             29 |w| coded_four::<Type<29>>(table, w, rounded, scales, cols, lane),
             39 |w| coded_four::<Type<39>>(table, w, rounded, scales, cols, lane),
             108 |w| coded_four::<Type<108>>(table, w, rounded, scales, cols, lane),
@@ -531,6 +533,7 @@ unsafe fn products_of_rows<const R: usize>(rounded: *const u8, n: u32, cols: u32
         3 |w| coded_rows::<Type<3>, R>(table, w, rounded, scales, cols as usize, rows as usize, lane),
         6 |w| coded_rows::<Type<6>, R>(table, w, rounded, scales, cols as usize, rows as usize, lane),
         7 |w| coded_rows::<Type<7>, R>(table, w, rounded, scales, cols as usize, rows as usize, lane),
+        41 |w| coded_rows::<Type<41>, R>(table, w, rounded, scales, cols as usize, rows as usize, lane),
         42 |w| coded_rows::<Type<42>, R>(table, w, rounded, scales, cols as usize, rows as usize, lane),
         130 |w| coded_rows::<Type<130>, R>(table, w, rounded, scales, cols as usize, rows as usize, lane),
         8 |w| coded_rows::<Type<8>, R>(table, w, rounded, scales, cols as usize, rows as usize, lane),
@@ -545,6 +548,7 @@ unsafe fn products_of_rows<const R: usize>(rounded: *const u8, n: u32, cols: u32
         21 |w| coded_rows::<Type<21>, R>(table, w, rounded, scales, cols as usize, rows as usize, lane),
         22 |w| coded_rows::<Type<22>, R>(table, w, rounded, scales, cols as usize, rows as usize, lane),
         23 |w| grouped_rows::<Type<23>, R>(table, w, rounded, scales, sums, cols as usize, rows as usize, lane),
+        19 |w| coded_rows::<Type<19>, R>(table, w, rounded, scales, cols as usize, rows as usize, lane),
         29 |w| coded_rows::<Type<29>, R>(table, w, rounded, scales, cols as usize, rows as usize, lane),
         39 |w| coded_rows::<Type<39>, R>(table, w, rounded, scales, cols as usize, rows as usize, lane),
         108 |w| coded_rows::<Type<108>, R>(table, w, rounded, scales, cols as usize, rows as usize, lane),

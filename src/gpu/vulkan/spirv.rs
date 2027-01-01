@@ -634,6 +634,7 @@ impl<'a> Float<'a> {
     pub fn floor(self) -> Self { self.glsl(8) }
     pub fn tanh(self) -> Self { self.glsl(21) }
     pub fn sqrt(self) -> Self { self.glsl(31) }
+    pub fn ln(self) -> Self { self.glsl(28) }
     fn glsl(self, op: u32) -> Self {
         Self(self.0, self.0.value(12, FLOAT, &[GLSL, op, self.1]))
     }

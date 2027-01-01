@@ -1,4 +1,5 @@
 //! Parts of model families that need no GPU.
+pub mod deepseek41;
 pub mod hy41;
 pub mod lfm3;
 pub mod nemochonk;

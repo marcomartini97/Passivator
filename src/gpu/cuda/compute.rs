@@ -544,7 +544,10 @@ impl Cuda {
         let (vram, blocks, late) = (self.vram.borrow(), self.blocks.borrow(), seat.late.borrow());
         let gains = self.bias(seat, all.layers(), layer, bias)?;
         let ahead = &mut *self.ahead.borrow_mut();
-        let Some(vram) = vram.as_ref().filter(|_| rows <= relay::ROWS && (bias.is_empty() || !r.softmax)) else {
+        let Some(vram) = vram.as_ref().filter(|_| {
+            rows <= relay::ROWS
+                && (bias.is_empty() || r.gating != crate::experts::routed::Gating::Softmax)
+        }) else {
             return Ok(None);
         };
         ahead.slots.resize_with(all.layers(), || None);
@@ -609,7 +612,7 @@ impl Cuda {
             let jobs: Vec<_> = batch.iter().map(|(id, rows)| (*id, rows.as_slice())).collect();
             self.stage(seat, all, layer, latent, &jobs, &[], seat.zeros(latent.elements())?).map(Some)
         };
-        let how = (r.softmax, r.scale, r.cap);
+        let how = (super::relay::gating_code(r.gating), r.scale, r.cap);
         seat.e.relayed(slots, post, (at, number), gains.as_ref(), how, scores, latent, sent, stage, during).map(Some)
     }
     /// Shows the experts that have arrived. With `wait`, all that are on their way.
@@ -854,6 +857,22 @@ impl Compute for Cuda {
     fn write_all(&self, s: &mut Streams, update: &Vector, width: usize) -> Result<()> {
         s.add_rows(&self.e, update, width)
     }
+    fn sinkhorn_prepare(
+        &self,
+        s: &Streams,
+        raw: &Vector,
+        base: &Vector,
+        scale: &Vector,
+        gain: &Vector,
+        iters: usize,
+        eps: f32,
+        sinkhorn_eps: f32,
+    ) -> Result<(Vector, Vector)> {
+        s.sinkhorn_prepare(&self.e, raw, base, scale, gain, iters, eps, sinkhorn_eps)
+    }
+    fn sinkhorn_apply(&self, s: &mut Streams, factors: &Vector, y: &Vector) -> Result<()> {
+        s.sinkhorn_apply(&self.e, factors, y)
+    }
     fn matched(&self, q: &Vector, k: &Vector, value: &Vector, n: usize, width: usize) -> Result<Vector> {
         Streams::matched(&self.e, q, k, value, n, width)
     }
@@ -1085,7 +1104,17 @@ impl ExpertStore for Cuda {
         let mut at = vec![AWAY; all.layers()];
         at[layer] = 0;
         trial.open(all, limit, at)?;
-        trial.fill(all)?;
+        for _ in 0..32 {
+            if (0..r.per_layer).all(|e| trial.has((layer, e))) {
+                break;
+            }
+            let before = (0..r.per_layer).filter(|&e| trial.has((layer, e))).count();
+            trial.fill(all)?;
+            let after = (0..r.per_layer).filter(|&e| trial.has((layer, e))).count();
+            if after == before {
+                break;
+            }
+        }
         if !(0..r.per_layer).all(|e| trial.has((layer, e))) {
             return Ok(None);
         }

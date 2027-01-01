@@ -94,7 +94,10 @@ struct Class<S> {
 }
 impl<S> Class<S> {
     fn slots(&self) -> usize {
-        self.blocks.len() * self.block
+        self.blocks.iter().map(Vec::len).sum()
+    }
+    fn next_block(&self) -> usize {
+        self.block.min(self.experts.len().saturating_sub(self.slots()))
     }
 }
 
@@ -347,10 +350,14 @@ impl<S: Copy> Vram<S> {
     fn grow(&mut self, dev: &mut impl Device<Slot = S>, ci: usize, k: usize) -> bool {
         let c = &mut self.cards[ci];
         let class = &mut c.classes[k];
-        let Some(slots) = dev.add(c.card, class.shape, class.block) else {
+        let add = class.next_block();
+        if add == 0 {
+            return false;
+        }
+        let Some(slots) = dev.add(c.card, class.shape, add) else {
             return false;
         };
-        assert_eq!(slots.len(), class.block, "slots of a new block");
+        assert_eq!(slots.len(), add, "slots of a new block");
         class.blocks.push(
             slots
                 .into_iter()
@@ -372,7 +379,8 @@ impl<S: Copy> Vram<S> {
         k: usize,
         b: usize,
     ) -> io::Result<()> {
-        for s in 0..self.cards[ci].classes[k].block {
+        let len = self.cards[ci].classes[k].blocks[b].len();
+        for s in 0..len {
             self.clear(dev, (ci, k, b, s))?;
         }
         let block = self.cards[ci].classes[k].blocks.swap_remove(b);
@@ -462,7 +470,7 @@ impl<S: Copy> Vram<S> {
                 .classes
                 .iter()
                 .enumerate()
-                .filter(|(_, k)| k.experts.len() >= k.slots() + k.block)
+                .filter(|(_, k)| k.slots() < k.experts.len())
         };
         let card = self.cards[ci].card;
         let gain = |k: &Class<S>| {
@@ -472,7 +480,8 @@ impl<S: Copy> Vram<S> {
                 .flatten()
                 .filter(|s| s.owner.is_none())
                 .count();
-            wanted(k, card, &self.table, usage, empty + k.block, false)
+            let add = k.next_block();
+            wanted(k, card, &self.table, usage, empty + add, false)
                 .iter()
                 .skip(empty)
                 .map(|x| x.0)
@@ -485,7 +494,7 @@ impl<S: Copy> Vram<S> {
         if best.0 > 0.0 {
             return Some(best);
         }
-        let share = |k: &Class<S>| (k.slots() + k.block) as f32 / k.experts.len() as f32;
+        let share = |k: &Class<S>| (k.slots() + k.next_block()) as f32 / k.experts.len() as f32;
         open()
             .min_by(|(_, a), (_, b)| share(a).total_cmp(&share(b)))
             .map(|(i, _)| (0.0, i))
@@ -509,7 +518,7 @@ impl<S: Copy> Vram<S> {
                 let Some((_, k)) = self.hungriest(ci, usage) else {
                     break;
                 };
-                let need = self.cards[ci].classes[k].block * self.cards[ci].classes[k].bytes;
+                let need = self.cards[ci].classes[k].next_block() * self.cards[ci].classes[k].bytes;
                 // One block of slack, or a chunk's scratch would make the next check drop what this one added.
                 let free = dev.free(self.cards[ci].card)?;
                 if free < self.floor(ci, free).saturating_add(2 * need)

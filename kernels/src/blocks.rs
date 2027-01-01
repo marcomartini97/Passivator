@@ -121,7 +121,7 @@ pub(crate) trait Load<I: Bits>: Copy {
 }
 /// Whether `grid` reads a type.
 pub(crate) const fn in_grid(kind: u32) -> bool {
-    matches!(kind, 21..=23 | 29)
+    matches!(kind, 19 | 21..=23 | 29)
 }
 
 /// IQ3_S (21), IQ2_S (22), IQ4_XS (23) and IQ1_M (29); `src/quant/iq.rs` has the layouts. Of the eight weights from the `j`th
@@ -179,6 +179,16 @@ pub(crate) fn grid<I: Bits, const N: usize>(kind: u32, block: I, j: I, halves: [
             });
             let d = load.half(head & c(0xffff));
             (d * (scale.unsigned() - d.number(32.)), words, None)
+        }
+        19 => {
+            let bits = load.short(block + c(34) + group * c(2));
+            let high = bits.right((at % c(4)) * c(3)) & c(7);
+            let entry = load.entry(Grid::OneM, load.byte(block + c(2) + at) | high.left(c(8)));
+            let words = halves.map(|h| twos(entry.right(h * c(8)) & c(255)) * c(8));
+            let d = load.half(load.short(block));
+            let scale = bits.right(c(12)) & c(7);
+            let shift = d.number(-7.) - (bits.right(c(15)) & c(1)).unsigned() * d.number(2.);
+            (d * d.number(0.125) * odd(scale), words, Some(shift))
         }
         _ => {
             let (a, b) = (load.word(block + c(48)), load.word(block + c(52)));

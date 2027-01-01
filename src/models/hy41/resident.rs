@@ -192,7 +192,7 @@ pub(super) fn places(s: &Shards) -> Result<(Vec<Place>, Routing)> {
         places.extend(g.into_iter().zip(u).zip(d).map(|((g, u), d)| Place { runs: vec![g, u, d], form }));
     }
     let scale = s.real("expert_weights_scale")?;
-    Ok((places, Routing { per_layer: 512, used: 16, latent: 1536, width: 1536, scale, softmax: false, cap: 10.0 }))
+    Ok((places, Routing { per_layer: 512, used: 16, latent: 1536, width: 1536, scale, gating: crate::experts::routed::Gating::Sigmoid, cap: 10.0 }))
 }
 
 impl<C: Compute> Resident<C> {

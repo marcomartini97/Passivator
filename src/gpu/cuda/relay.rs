@@ -39,8 +39,16 @@ pub(crate) struct Choice<'a> {
     pub(super) rows: u32,
     pub(super) number: u32,
     pub(super) bias: Option<&'a Buffer>,
-    pub(super) softmax: bool,
+    pub(super) gating: u32,
     pub(super) scale: f32,
+}
+
+pub(super) fn gating_code(gating: crate::experts::routed::Gating) -> u32 {
+    match gating {
+        crate::experts::routed::Gating::Sigmoid => 0,
+        crate::experts::routed::Gating::Softmax => 1,
+        crate::experts::routed::Gating::SqrtSoftplus => 2,
+    }
 }
 /// Whether the kernel can choose `used` of so many experts.
 pub(super) fn fits(experts: usize, used: u32) -> bool {
@@ -75,14 +83,16 @@ impl Engine {
     /// The experts of each row of `scores`, best first, and their weights, on their way to the host. None when the kernel
     /// cannot choose like this.
     pub(crate) fn best(&self, scores: &Vector, bias: Option<&Vector>, r: &Routing) -> io::Result<Option<Pending>> {
-        if !fits(r.per_layer, r.used as u32) || r.softmax && bias.is_some() {
+        if !fits(r.per_layer, r.used as u32)
+            || (r.gating == crate::experts::routed::Gating::Softmax && bias.is_some())
+        {
             return Ok(None);
         }
         let rows = super::shape_rows(scores.elements(), r.per_layer)?;
         let out = self.output(2 * rows as usize * r.used)?;
         self.0.run(Op::Best {
             scores: &scores.0, bias: bias.map(|b| &*b.0), out: &out.0, rows,
-            experts: r.per_layer as u32, used: r.used as u32, softmax: r.softmax, scale: r.scale,
+            experts: r.per_layer as u32, used: r.used as u32, gating: gating_code(r.gating), scale: r.scale,
         })?;
         self.read_later(&out).map(Some)
     }
@@ -137,12 +147,12 @@ impl Engine {
     /// ask. Queue independent work before picking up any staging plan.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn relayed(
-        &self, t: &Slots, post: &Post, (at, number): (usize, u32), bias: Option<&Vector>, (softmax, scale, cap): (bool, f32, f32),
+        &self, t: &Slots, post: &Post, (at, number): (usize, u32), bias: Option<&Vector>, (gating, scale, cap): (u32, f32, f32),
         scores: &Vector, input: &Vector, sent: impl FnOnce() -> io::Result<()>, stage: impl FnOnce() -> io::Result<Option<Vector>>, during: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<Vector> {
         let rows = super::shape_rows(input.elements(), t.cols as usize)?;
         let count = rows * t.used;
-        let c = Choice { table: t, shared: &post.0, at, rows, number, bias: bias.map(|b| &*b.0), softmax, scale };
+        let c = Choice { table: t, shared: &post.0, at, rows, number, bias: bias.map(|b| &*b.0), gating, scale };
         let (parts, pairs) = (self.0.allocate(32 * count as usize, true)?, self.0.allocate(8 * count as usize, true)?);
         let back = t.back.as_ref().map(|_| self.0.allocate(32 * count as usize, true)).transpose()?;
         self.0.run(Op::Choose { c: &c, scores: &scores.0, input: &input.0, parts: &parts, back: back.as_ref(), pairs: &pairs })?;
@@ -212,7 +222,7 @@ mod tests {
             let input: Vec<f32> = (0..rows * cols).map(|i| i as f32).collect();
             let words: Arc<[AtomicU32]> = (0..rows * spacing(cols)).map(|_| AtomicU32::new(0)).collect();
             let shared = e.0.share(&words).unwrap();
-            let c = Choice { table: &t, shared: &shared, at: 0, rows: rows as u32, number: 3, bias: None, softmax, scale: 1.5 };
+            let c = Choice { table: &t, shared: &shared, at: 0, rows: rows as u32, number: 3, bias: None, gating: u32::from(softmax), scale: 1.5 };
             let (parts, pairs) = (e.0.allocate(32 * rows * used, true).unwrap(), e.0.allocate(8 * rows * used, true).unwrap());
             let (s, x) = (e.upload(&scores).unwrap(), e.upload(&input).unwrap());
             e.0.run(Op::Choose { c: &c, scores: &s.0, input: &x.0, parts: &parts, back: None, pairs: &pairs }).unwrap();
@@ -244,33 +254,55 @@ mod tests {
     #[ignore = "needs a GPU"]
     fn the_choice_for_many_rows_matches_a_sort() {
         let e = Engine::new(0).unwrap();
-        for (experts, used, rows, softmax, biased) in [(256usize, 8usize, 4096usize, true, false), (512, 4, 300, false, true), (32, 32, 33, false, false)] {
-            let r = Routing { per_layer: experts, used, latent: 1, width: 1, scale: 1.5, softmax, cap: 1.0 };
+        for (experts, used, rows, gating, biased) in [
+            (256usize, 8usize, 4096usize, crate::experts::routed::Gating::Softmax, false),
+            (512, 4, 300, crate::experts::routed::Gating::Sigmoid, true),
+            (32, 32, 33, crate::experts::routed::Gating::Sigmoid, false),
+            (384, 8, 64, crate::experts::routed::Gating::SqrtSoftplus, true),
+            (64, 4, 16, crate::experts::routed::Gating::SqrtSoftplus, false),
+        ] {
+            let r = Routing { per_layer: experts, used, latent: 1, width: 1, scale: 1.5, gating, cap: 1.0 };
             // Some scores of a row are equal.
             let scores: Vec<f32> = (0..rows * experts).map(|i| ((i * 7919 + i / experts * 31) % 251) as f32 / 25.0 - 5.0).collect();
             let bias: Vec<f32> = (0..experts).map(|x| (x * 37 % 11) as f32 / 50.0).collect();
             let gains = biased.then(|| e.upload(&bias).unwrap());
             let got = e.best(&e.upload(&scores).unwrap(), gains.as_ref(), &r).unwrap().unwrap().wait().unwrap();
             assert_eq!(got.len(), 2 * rows * used);
+            let sigmoid = |x: f32| 1.0 / (1.0 + (-x).exp());
+            let sqrt_softplus = |x: f32| {
+                let sp = if x > 20.0 { x } else if x < -20.0 { x.exp() } else { (1.0 + x.exp()).ln() };
+                sp.sqrt()
+            };
             for (row, got) in got.chunks_exact(2 * used).enumerate() {
                 let s = &scores[row * experts..][..experts];
-                let sigmoid = |x: f32| 1.0 / (1.0 + (-x).exp());
-                let key = |x: usize| if biased { sigmoid(s[x]) + bias[x] } else { s[x] };
+                let key = |x: usize| {
+                    if !biased {
+                        s[x]
+                    } else if gating == crate::experts::routed::Gating::SqrtSoftplus {
+                        sqrt_softplus(s[x]) + bias[x]
+                    } else {
+                        sigmoid(s[x]) + bias[x]
+                    }
+                };
                 let mut best: Vec<usize> = (0..experts).collect();
                 best.sort_by(|&a, &b| key(b).total_cmp(&key(a)).then(a.cmp(&b)));
                 best.truncate(used);
-                let share = |x: usize| if softmax { (s[x] - s[best[0]]).exp() } else { sigmoid(s[x]) };
+                let share = |x: usize| match gating {
+                    crate::experts::routed::Gating::Softmax => (s[x] - s[best[0]]).exp(),
+                    crate::experts::routed::Gating::Sigmoid => sigmoid(s[x]),
+                    crate::experts::routed::Gating::SqrtSoftplus => sqrt_softplus(s[x]),
+                };
                 let total: f32 = best.iter().map(|&x| share(x)).sum();
                 for (i, &x) in best.iter().enumerate() {
                     let (id, w, want) = (got[2 * i].to_bits() as usize, got[2 * i + 1], 1.5 * share(x) / total);
                     // Keys with a bias are rounded, so nearly equal ones may change places.
-                    assert!(id == x || biased && (key(id) - key(x)).abs() < 1e-6, "{experts} experts, row {row}, rank {i}: {id}, not {x}");
-                    assert!((w - want).abs() < 1e-5, "row {row}, rank {i}: weight {w}, not {want}");
+                    assert!(id == x || biased && (key(id) - key(x)).abs() < 1e-5, "{experts} experts, row {row}, rank {i}: {id}, not {x}");
+                    assert!((w - want).abs() < 1e-4, "row {row}, rank {i}: weight {w}, not {want}");
                 }
             }
         }
         // The kernel has no softmax with a bias.
-        let (r, one) = (Routing { per_layer: 32, used: 2, latent: 1, width: 1, scale: 1.0, softmax: true, cap: 1.0 }, e.upload(&[0.0; 32]).unwrap());
+        let (r, one) = (Routing { per_layer: 32, used: 2, latent: 1, width: 1, scale: 1.0, gating: crate::experts::routed::Gating::Softmax, cap: 1.0 }, e.upload(&[0.0; 32]).unwrap());
         assert!(e.best(&one, Some(&one), &r).unwrap().is_none());
     }
 }

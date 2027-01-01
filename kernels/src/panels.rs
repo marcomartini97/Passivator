@@ -72,7 +72,7 @@ pub unsafe fn cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_weight_panels(
             }
         })* _ => {} } };
     }
-    run!(0 1 2 3 6 7 8 10 11 12 13 14 16 17 18 21 22 23 29 30 39 42 108 114 130 131 132 133 134)
+    run!(0 1 2 3 6 7 8 10 11 12 13 14 16 17 18 19 21 22 23 29 30 39 41 42 108 114 130 131 132 133 134)
 }
 
 /// The products of tile `top`, `left` over some steps of 16 columns.

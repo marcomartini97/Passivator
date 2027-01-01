@@ -421,7 +421,7 @@ fn pack_config(pack: &Pack) -> Result<(Config, f32)> {
             latent: int("expert_latent_length")? as usize,
             scale: real("expert_weights_scale")?,
             cap: real("activation_clamp")?,
-            softmax: false,
+            gating: crate::experts::routed::Gating::Sigmoid,
         },
         taps: vec![],
         stop: pack.metadata.get("tokenizer.ggml.eos_token_id").and_then(Value::number).unwrap_or(2),
@@ -493,7 +493,7 @@ fn gguf_config(s: &Shards) -> Result<Config> {
             scale: s.real("expert_weights_scale")?,
             // GGUF files leave it out. The model's own configuration has it.
             cap: 16.0,
-            softmax: false,
+            gating: crate::experts::routed::Gating::Sigmoid,
         },
         taps: vec![],
         stop: s.metadata.integers.get("tokenizer.ggml.eos_token_id").map_or(2, |&v| v as u32),
