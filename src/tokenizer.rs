@@ -432,11 +432,8 @@ impl Tokenizer {
     /// functions begin with those too.
     pub fn opened(&self, talk: Talk, style: &Chat) -> io::Result<(Vec<u32>, usize)> {
         let mut settings = match talk.effort {
+            Some(name) => style.efforts.iter().find(|e| e.0 == name).or_else(|| style.efforts.first()),
             None => style.efforts.first(),
-            Some(name) => Some(style.efforts.iter().find(|e| e.0 == name).ok_or_else(|| {
-                let names: Vec<_> = style.efforts.iter().map(|e| e.0).collect();
-                io::Error::other(format!("the model knows these reasoning efforts: [{}]", names.join(", ")))
-            })?),
         };
         let (mut w, mut shared) = (Writing { t: self, ids: vec![], text: String::new() }, None);
         w.format(style.start)?;
@@ -883,7 +880,12 @@ mod tests {
         let all = |e| format!("{{<s>}}{{[SYSTEM_PROMPT]}}s{{[/SYSTEM_PROMPT]}}{{[SET]}}{e}{{[INST]}}[INST]{{[/INST]}}b{{</s>}}{{[INST]}}c{{[/INST]}}");
         assert_eq!(read(t.chat(talk(None), &style).unwrap()), all("h"));
         assert_eq!(read(t.chat(talk(Some("low")), &style).unwrap()), all("l"));
-        assert!(t.chat(talk(Some("off")), &style).is_err());
+        assert_eq!(read(t.chat(talk(Some("off")), &style).unwrap()), all("h"));
+        let plain = Chat { efforts: &[], ..Chat::INST };
+        assert_eq!(
+            read(t.chat(talk(Some("medium")), &plain).unwrap()),
+            "{<s>}{[SYSTEM_PROMPT]}s{[/SYSTEM_PROMPT]}{[INST]}[INST]{[/INST]}b{</s>}{[INST]}c{[/INST]}"
+        );
         assert!(t.chat(talk(None), &Chat::IM).is_err(), "tags of another format");
         assert_eq!(read(t.text("a").unwrap()), "{<s>}a");
     }
